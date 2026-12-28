@@ -1,0 +1,331 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/wirefuse/wirefuse/internal/audit"
+	"github.com/wirefuse/wirefuse/internal/ca"
+	"github.com/wirefuse/wirefuse/internal/demo"
+	"github.com/wirefuse/wirefuse/internal/hitl"
+	"github.com/wirefuse/wirefuse/internal/policy"
+	"github.com/wirefuse/wirefuse/internal/proxy"
+	"github.com/wirefuse/wirefuse/internal/secrets"
+)
+
+const version = "0.1.0-dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch cmd {
+	case "serve":
+		err = runServe(args)
+	case "demo":
+		err = demo.Run(os.Stdout)
+	case "ca":
+		err = runCA(args)
+	case "policy":
+		err = runPolicy(args)
+	case "audit":
+		err = runAudit(args)
+	case "approve":
+		err = runApprovalAction("approve", args)
+	case "deny":
+		err = runApprovalAction("deny", args)
+	case "approvals":
+		err = runListApprovals(args)
+	case "version", "-v", "--version":
+		fmt.Printf("wirefuse %s\n", version)
+		return
+	case "-h", "--help", "help":
+		printUsage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+		printUsage()
+		os.Exit(2)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Print(`wirefuse — single-binary transparent HTTPS proxy firewall for AI agent payments
+
+Usage:
+  wirefuse serve -c <policy.yaml> [flags]    Start transparent MITM proxy + approval admin server
+  wirefuse demo                              Run live 7-case adversarial Bank + Stripe demo
+  wirefuse ca init [--ca-dir .wirefuse/ca]   Generate local Root CA & print client env exports
+  wirefuse policy check -c <policy.yaml>     Strictly validate YAML policy rules
+  wirefuse approvals [flags]                 List pending per-intent approval tickets
+  wirefuse approve <id> [flags]              Approve one exact intent (single-use grant)
+  wirefuse deny <id> [flags]                 Deny a pending approval ticket
+  wirefuse audit verify <audit.jsonl>        Verify tamper-evident SHA-256 audit chain
+  wirefuse version                           Print version
+`)
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "path to policy.yaml (required)")
+	listenAddr := fs.String("listen", "127.0.0.1:8080", "proxy listen address")
+	adminAddr := fs.String("admin", "127.0.0.1:8081", "loopback approval admin API address")
+	adminToken := fs.String("admin-token", os.Getenv("WIREFUSE_ADMIN_TOKEN"), "bearer token for admin API (auto-generated if empty)")
+	caDir := fs.String("ca-dir", ".wirefuse/ca", "directory for Root CA cert and key")
+	auditPath := fs.String("audit", ".wirefuse/audit.jsonl", "tamper-evident JSONL audit log path")
+	statePath := fs.String("state", ".wirefuse/state.json", "rolling spend state file path")
+	webhookURL := fs.String("webhook-url", os.Getenv("WIREFUSE_WEBHOOK_URL"), "optional webhook URL for approval notifications")
+	webhookSecret := fs.String("webhook-secret", os.Getenv("WIREFUSE_WEBHOOK_SECRET"), "optional HMAC-SHA256 signing secret for webhook")
+	allowPrivate := fs.Bool("allow-private-upstream", false, "allow dialing private/loopback upstreams (testing only)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cfgPath == "" {
+		return errors.New("serve requires -c <policy.yaml>")
+	}
+
+	cfg, err := policy.LoadFile(*cfgPath)
+	if err != nil {
+		return err
+	}
+	secStore, err := secrets.Load(cfg.Secrets)
+	if err != nil {
+		return err
+	}
+	rootCA, err := ca.LoadOrCreate(*caDir)
+	if err != nil {
+		return err
+	}
+	auditLog, err := audit.Open(*auditPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = auditLog.Close() }()
+
+	stateStore, err := policy.OpenState(*statePath)
+	if err != nil {
+		return err
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	token := strings.TrimSpace(*adminToken)
+	if token == "" {
+		token = randomHex(16)
+	}
+
+	var webhook *hitl.WebhookNotifier
+	if *webhookURL != "" {
+		webhook = &hitl.WebhookNotifier{URL: *webhookURL, Secret: *webhookSecret}
+	}
+	notifier := hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
+		fmt.Fprintf(os.Stderr, "\n[APPROVAL REQUIRED] id=%s service=%s %s %s%s amount=%s payee=%s intent=%s\n  -> Run: wirefuse approve %s --token %s\n\n",
+			t.ID, t.Service, t.Method, t.Host, t.Path, t.AmountDisplay, t.Payee, t.IntentHash[:19], t.ID, token)
+		if webhook != nil {
+			if werr := webhook.Notify(ctx, t); werr != nil {
+				logger.Warn("approval webhook notification failed", "err", werr)
+			}
+		}
+		return nil
+	})
+
+	gate := hitl.NewGate(cfg.ApprovalTTLDuration(), cfg.Defaults.ApprovalMode, notifier)
+	gate.SetAdminToken(token)
+
+	engine := policy.NewEngine(cfg, stateStore)
+	proxySrv := proxy.New(*listenAddr, proxy.Options{
+		CA:                   rootCA,
+		Engine:               engine,
+		Secrets:              secStore,
+		Gate:                 gate,
+		Audit:                auditLog,
+		Logger:               logger,
+		AllowPrivateUpstream: *allowPrivate,
+	})
+
+	adminSrv := &http.Server{
+		Addr:              *adminAddr,
+		Handler:           gate.AdminHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("admin server: %w", err)
+		}
+	}()
+	go func() {
+		if err := proxySrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("proxy server: %w", err)
+		}
+	}()
+
+	absCA, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
+	fmt.Fprintf(os.Stderr, "WireFuse %s listening on http://%s (admin: http://%s)\n", version, *listenAddr, *adminAddr)
+	fmt.Fprintf(os.Stderr, "Admin token   : %s\n", token)
+	fmt.Fprintf(os.Stderr, "Audit chain   : %s\n", *auditPath)
+	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", *listenAddr, *listenAddr, absCA, absCA)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case err := <-errCh:
+		return err
+	case sig := <-sigCh:
+		logger.Info("shutting down", "signal", sig.String())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = proxySrv.Shutdown(ctx)
+		_ = adminSrv.Shutdown(ctx)
+		return nil
+	}
+}
+
+func runCA(args []string) error {
+	if len(args) == 0 || args[0] != "init" {
+		return errors.New("usage: wirefuse ca init [--ca-dir .wirefuse/ca]")
+	}
+	fs := flag.NewFlagSet("ca init", flag.ContinueOnError)
+	caDir := fs.String("ca-dir", ".wirefuse/ca", "directory for Root CA cert and key")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if _, err := ca.LoadOrCreate(*caDir); err != nil {
+		return err
+	}
+	absCert, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
+	fmt.Printf("Root CA ready at %s\n", absCert)
+	fmt.Printf("Export in agent environment:\n  export SSL_CERT_FILE=%s\n  export REQUESTS_CA_BUNDLE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", absCert, absCert, absCert)
+	return nil
+}
+
+func runPolicy(args []string) error {
+	if len(args) == 0 || args[0] != "check" {
+		return errors.New("usage: wirefuse policy check -c <policy.yaml>")
+	}
+	fs := flag.NewFlagSet("policy check", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "path to policy.yaml")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *cfgPath == "" {
+		return errors.New("policy check requires -c <policy.yaml>")
+	}
+	cfg, err := policy.LoadFile(*cfgPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Policy OK: %s (version=%d, unmatched_host=%s, approval_mode=%s, services=%d, secrets=%d)\n",
+		*cfgPath, cfg.Version, cfg.Defaults.UnmatchedHost, cfg.Defaults.ApprovalMode, len(cfg.Services), len(cfg.Secrets))
+	for _, s := range cfg.Services {
+		fmt.Printf("  - %s: %s%s methods=%v\n", s.Name, s.Host, s.PathPrefix, s.Methods)
+	}
+	return nil
+}
+
+func runAudit(args []string) error {
+	if len(args) < 2 || args[0] != "verify" {
+		return errors.New("usage: wirefuse audit verify <audit.jsonl>")
+	}
+	rep, err := audit.VerifyFile(args[1])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Audit chain OK: %d records verified (head=%s)\n", rep.Count, rep.HeadHash)
+	return nil
+}
+
+func runListApprovals(args []string) error {
+	fs := flag.NewFlagSet("approvals", flag.ContinueOnError)
+	adminURL := fs.String("admin", "http://127.0.0.1:8081", "admin API base URL")
+	token := fs.String("token", os.Getenv("WIREFUSE_ADMIN_TOKEN"), "admin bearer token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(*adminURL, "/")+"/v1/approvals", nil)
+	if err != nil {
+		return err
+	}
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Println(string(body))
+	return nil
+}
+
+func runApprovalAction(action string, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: wirefuse %s <approval-id> [--admin http://127.0.0.1:8081] [--token ...] [--note ...]", action)
+	}
+	id := args[0]
+	fs := flag.NewFlagSet(action, flag.ContinueOnError)
+	adminURL := fs.String("admin", "http://127.0.0.1:8081", "admin API base URL")
+	token := fs.String("token", os.Getenv("WIREFUSE_ADMIN_TOKEN"), "admin bearer token")
+	note := fs.String("note", "", "operator audit note")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	payload, _ := json.Marshal(map[string]string{"note": *note})
+	endpoint := fmt.Sprintf("%s/v1/approvals/%s/%s", strings.TrimRight(*adminURL, "/"), id, action)
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Println(strings.TrimSpace(string(body)))
+	return nil
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

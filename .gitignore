@@ -1,0 +1,13 @@
+/bin/
+/dist/
+/wirefuse
+*.key
+*.crt
+*.pem
+*.jsonl
+*.state.json
+.wirefuse/
+.DS_Store
+.idea/
+*.out
+coverage.txt
