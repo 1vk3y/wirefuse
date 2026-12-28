@@ -5,32 +5,50 @@ package policy
 import (
 	"errors"
 	"fmt"
-	"os"
+	"syscall"
+)
+
+const (
+	errSharingViolation syscall.Errno = 32 // Win32 ERROR_SHARING_VIOLATION
+	errLockViolation    syscall.Errno = 33 // Win32 ERROR_LOCK_VIOLATION
 )
 
 type fileLock struct {
-	path string
-	file *os.File
+	handle syscall.Handle
 }
 
+// acquireStateLock opens lockPath with Windows native zero-share exclusive
+// access (shareMode = 0). If the process crashes, the Windows kernel
+// automatically closes the handle and releases the lock (no stale lock file).
 func acquireStateLock(lockPath string) (*fileLock, error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	pathPtr, err := syscall.UTF16PtrFromString(lockPath)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("policy: invalid lock path %s: %w", lockPath, err)
+	}
+	h, err := syscall.CreateFile(
+		pathPtr,
+		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		0, // exclusive: no concurrent reader/writer sharing
+		nil,
+		syscall.OPEN_ALWAYS,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, errSharingViolation) || errors.Is(err, errLockViolation) {
 			return nil, fmt.Errorf("%w: %s", ErrStateLocked, lockPath)
 		}
 		return nil, fmt.Errorf("policy: acquire state lock %s: %w", lockPath, err)
 	}
-	return &fileLock{path: lockPath, file: f}, nil
+	return &fileLock{handle: h}, nil
 }
 
 func (l *fileLock) Close() error {
-	if l == nil || l.file == nil {
+	if l == nil || l.handle == 0 || l.handle == syscall.InvalidHandle {
 		return nil
 	}
-	err := l.file.Close()
-	l.file = nil
-	_ = os.Remove(l.path)
+	err := syscall.CloseHandle(l.handle)
+	l.handle = syscall.InvalidHandle
 	return err
 }
 

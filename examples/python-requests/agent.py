@@ -20,8 +20,8 @@ import requests
 
 BANK_TRANSFER_URL = os.environ.get("BANK_TRANSFER_URL", "https://api.bank.example.com/v1/transfer")
 STRIPE_REFUND_URL = os.environ.get("STRIPE_REFUND_URL", "https://api.stripe.com/v1/refunds")
-# Exceeds default 300s HITL approval TTL plus upstream execution budget.
-REQUEST_TIMEOUT_SEC = 360
+# Exceeds default 300s HITL approval TTL + 90s upstream + 30s downstream write budget.
+REQUEST_TIMEOUT_SEC = 420
 
 
 def send_bank_transfer(payee: str, amount_decimal: str, currency: str = "USD", approval_id: str | None = None) -> requests.Response:

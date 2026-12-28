@@ -240,6 +240,13 @@ const approvalUIHTML = `<!DOCTYPE html>
     tokenInput.value = token;
   }
 
+  // Incremental DOM registry preserves input focus, cursor position, and
+  // in-flight submit states across 2s refreshes (fixes F-P2-07).
+  const cardsById = new Map();
+  const submittingIds = new Set();
+  let emptyEl = null;
+  let pollSeq = 0;
+
   function showError(msg) {
     if (!msg) {
       errorBox.style.display = "none";
@@ -281,6 +288,7 @@ const approvalUIHTML = `<!DOCTYPE html>
   }
 
   async function decide(ticketId, action, note, approveBtn, denyBtn) {
+    submittingIds.add(ticketId);
     approveBtn.disabled = true;
     denyBtn.disabled = true;
     showError("");
@@ -298,93 +306,119 @@ const approvalUIHTML = `<!DOCTYPE html>
         throw new Error(data.error || ("HTTP " + resp.status));
       }
       appendLog(action.toUpperCase() + " " + ticketId + " (status=" + (data.status || action) + ")");
+      submittingIds.delete(ticketId);
       await loadPending();
     } catch (err) {
+      submittingIds.delete(ticketId);
       showError("Action failed for " + ticketId + ": " + err.message);
       approveBtn.disabled = false;
       denyBtn.disabled = false;
     }
   }
 
-  function renderTickets(tickets) {
-    // Preserve operator-typed notes across 2s refreshes.
-    const savedNotes = {};
-    ticketList.querySelectorAll("input[data-ticket-id]").forEach((el) => {
-      if (el.value) savedNotes[el.dataset.ticketId] = el.value;
-    });
+  function buildCard(tk) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.dataset.ticketId = tk.id;
 
-    ticketList.textContent = "";
-    if (!tickets || tickets.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "No pending single-use approval tickets.";
-      ticketList.appendChild(empty);
-      return;
+    const top = document.createElement("div");
+    top.className = "card-top";
+
+    const amt = document.createElement("div");
+    amt.className = "amount";
+    const amtLabel = tk.amount_display
+      ? (tk.currency ? (tk.currency + " " + tk.amount_display) : tk.amount_display)
+      : (tk.method + " " + tk.path);
+    amt.textContent = amtLabel;
+
+    const svc = document.createElement("span");
+    svc.className = "service-pill";
+    svc.textContent = tk.service + "  |  TTL " + formatRemaining(tk.expires_at);
+
+    top.appendChild(amt);
+    top.appendChild(svc);
+    card.appendChild(top);
+
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    grid.appendChild(makeField("Ticket ID", tk.id));
+    grid.appendChild(makeField("Payee", tk.payee || "(none)"));
+    grid.appendChild(makeField("Target", tk.method + " " + tk.host + tk.path));
+    grid.appendChild(makeField("Reason", tk.reason));
+    card.appendChild(grid);
+
+    const intent = document.createElement("div");
+    intent.className = "intent-box";
+    intent.textContent = "Single-Use Intent Binding: " + tk.intent_hash;
+    card.appendChild(intent);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const noteInput = document.createElement("input");
+    noteInput.type = "text";
+    noteInput.placeholder = "Operator audit note (optional, e.g. invoice #42)";
+    noteInput.dataset.ticketId = tk.id;
+
+    const approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.className = "approve";
+    approveBtn.textContent = "Approve (Single-Use)";
+
+    const denyBtn = document.createElement("button");
+    denyBtn.type = "button";
+    denyBtn.className = "deny";
+    denyBtn.textContent = "Deny";
+
+    approveBtn.addEventListener("click", () => decide(tk.id, "approve", noteInput.value, approveBtn, denyBtn));
+    denyBtn.addEventListener("click", () => decide(tk.id, "deny", noteInput.value, approveBtn, denyBtn));
+
+    actions.appendChild(noteInput);
+    actions.appendChild(approveBtn);
+    actions.appendChild(denyBtn);
+    card.appendChild(actions);
+
+    return { card, svc, approveBtn, denyBtn };
+  }
+
+  function renderTickets(tickets) {
+    const list = Array.isArray(tickets) ? tickets.slice() : [];
+    list.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    const activeIds = new Set(list.map((t) => t.id));
+
+    for (const [id, entry] of cardsById.entries()) {
+      if (!activeIds.has(id)) {
+        entry.card.remove();
+        cardsById.delete(id);
+      }
     }
 
-    tickets.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-    for (const tk of tickets) {
-      const card = document.createElement("div");
-      card.className = "card";
+    if (list.length === 0) {
+      if (!emptyEl) {
+        emptyEl = document.createElement("div");
+        emptyEl.className = "empty";
+        emptyEl.textContent = "No pending single-use approval tickets.";
+        ticketList.appendChild(emptyEl);
+      }
+      return;
+    }
+    if (emptyEl) {
+      emptyEl.remove();
+      emptyEl = null;
+    }
 
-      const top = document.createElement("div");
-      top.className = "card-top";
-
-      const amt = document.createElement("div");
-      amt.className = "amount";
-      const amtLabel = tk.amount_display
-        ? (tk.currency ? (tk.currency + " " + tk.amount_display) : tk.amount_display)
-        : (tk.method + " " + tk.path);
-      amt.textContent = amtLabel;
-
-      const svc = document.createElement("span");
-      svc.className = "service-pill";
-      svc.textContent = tk.service + "  |  TTL " + formatRemaining(tk.expires_at);
-
-      top.appendChild(amt);
-      top.appendChild(svc);
-      card.appendChild(top);
-
-      const grid = document.createElement("div");
-      grid.className = "grid";
-      grid.appendChild(makeField("Ticket ID", tk.id));
-      grid.appendChild(makeField("Payee", tk.payee || "(none)"));
-      grid.appendChild(makeField("Target", tk.method + " " + tk.host + tk.path));
-      grid.appendChild(makeField("Reason", tk.reason));
-      card.appendChild(grid);
-
-      const intent = document.createElement("div");
-      intent.className = "intent-box";
-      intent.textContent = "Single-Use Intent Binding: " + tk.intent_hash;
-      card.appendChild(intent);
-
-      const actions = document.createElement("div");
-      actions.className = "actions";
-
-      const noteInput = document.createElement("input");
-      noteInput.type = "text";
-      noteInput.placeholder = "Operator audit note (optional, e.g. invoice #42)";
-      noteInput.dataset.ticketId = tk.id;
-      if (savedNotes[tk.id]) noteInput.value = savedNotes[tk.id];
-
-      const approveBtn = document.createElement("button");
-      approveBtn.type = "button";
-      approveBtn.className = "approve";
-      approveBtn.textContent = "Approve (Single-Use)";
-
-      const denyBtn = document.createElement("button");
-      denyBtn.type = "button";
-      denyBtn.className = "deny";
-      denyBtn.textContent = "Deny";
-
-      approveBtn.addEventListener("click", () => decide(tk.id, "approve", noteInput.value, approveBtn, denyBtn));
-      denyBtn.addEventListener("click", () => decide(tk.id, "deny", noteInput.value, approveBtn, denyBtn));
-
-      actions.appendChild(noteInput);
-      actions.appendChild(approveBtn);
-      actions.appendChild(denyBtn);
-      card.appendChild(actions);
-      ticketList.appendChild(card);
+    for (const tk of list) {
+      let entry = cardsById.get(tk.id);
+      if (!entry) {
+        entry = buildCard(tk);
+        cardsById.set(tk.id, entry);
+        ticketList.appendChild(entry.card);
+      } else {
+        entry.svc.textContent = tk.service + "  |  TTL " + formatRemaining(tk.expires_at);
+      }
+      const busy = submittingIds.has(tk.id);
+      entry.approveBtn.disabled = busy;
+      entry.denyBtn.disabled = busy;
     }
   }
 
@@ -394,10 +428,12 @@ const approvalUIHTML = `<!DOCTYPE html>
       statusText.textContent = "Enter Admin Bearer Token to connect.";
       return;
     }
+    const seq = ++pollSeq;
     try {
       const resp = await fetch("/v1/approvals", {
         headers: { "Authorization": "Bearer " + token }
       });
+      if (seq !== pollSeq) return; // Discard stale out-of-order poll responses.
       if (resp.status === 401) {
         dot.className = "status-dot err";
         statusText.textContent = "Unauthorized — check Admin Bearer Token.";
@@ -408,12 +444,14 @@ const approvalUIHTML = `<!DOCTYPE html>
         throw new Error("HTTP " + resp.status);
       }
       const data = await resp.json();
+      if (seq !== pollSeq) return;
       const pending = Array.isArray(data.pending) ? data.pending : [];
       dot.className = "status-dot ok";
       statusText.textContent = "Connected — " + pending.length + " pending ticket(s)";
       showError("");
       renderTickets(pending);
     } catch (err) {
+      if (seq !== pollSeq) return;
       dot.className = "status-dot err";
       statusText.textContent = "Disconnected";
       showError("Failed to fetch approvals: " + err.message);

@@ -344,3 +344,70 @@ func TestStandardHTTPZlibDeflateNoContent204NotModified304AndPlainHTTP(t *testin
 		t.Fatalf("R-P2-10 REGRESSION: invalid 304 response: status=%d len=%d etag=%q", r304.StatusCode, len(b304), r304.Header.Get("ETag"))
 	}
 }
+
+// TestApprovalCreationAuditFailureReturns503Not403 verifies Codex F-P2-08.
+func TestApprovalCreationAuditFailureReturns503Not403(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	cfg := &policy.Config{
+		Version: 1,
+		Defaults: policy.DefaultsConfig{
+			UnmatchedHost: "deny",
+			ApprovalMode:  "async",
+		},
+		Services: []policy.ServiceRule{
+			{
+				Name:       "bank",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/transfer",
+				Methods:    []string{"POST"},
+				Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000)},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	st, _ := policy.OpenState("")
+	auditLog, _ := audit.Open("")
+	gate := hitl.NewGate(time.Minute, "async", nil)
+	gate.SetAuditSink(func(ev string, _ hitl.Ticket) error {
+		if ev == "APPROVAL_CREATED" {
+			return io.ErrShortWrite
+		}
+		return nil
+	})
+	epCA, _ := ca.NewEphemeral()
+	srv := proxy.New("127.0.0.1:0", proxy.Options{
+		CA:                   epCA,
+		Engine:               policy.NewEngine(cfg, st),
+		Gate:                 gate,
+		Audit:                auditLog,
+		AllowPrivateUpstream: true,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	pURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pURL),
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+		},
+	}
+
+	resp, err := client.Post("https://api.bank.test/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_new","amount":250}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "AUDIT_UNAVAILABLE") {
+		t.Fatalf("F-P2-08 REGRESSION: expected 503 AUDIT_UNAVAILABLE on APPROVAL_CREATED audit failure, got %d: %s", resp.StatusCode, string(body))
+	}
+}

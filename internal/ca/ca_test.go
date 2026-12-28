@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -64,8 +65,10 @@ func TestLoadOrCreatePersistenceAndFailClosedPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat ca.key: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected ca.key mode 0600, got %#o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected ca.key mode 0600, got %#o", perm)
+		}
 	}
 
 	// Second LoadOrCreate must reload the exact same Root CA.
@@ -77,14 +80,16 @@ func TestLoadOrCreatePersistenceAndFailClosedPermissions(t *testing.T) {
 		t.Fatal("expected reloaded Root CA PEM to match original")
 	}
 
-	// Open permissions on ca.key must fail closed.
-	if err := os.Chmod(keyPath, 0o644); err != nil {
-		t.Fatalf("chmod: %v", err)
+	// Open permissions on ca.key must fail closed on Unix.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(keyPath, 0o644); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		if _, err := LoadOrCreate(dir); err == nil {
+			t.Fatal("expected LoadOrCreate to reject world-readable ca.key")
+		}
+		_ = os.Chmod(keyPath, 0o600)
 	}
-	if _, err := LoadOrCreate(dir); err == nil {
-		t.Fatal("expected LoadOrCreate to reject world-readable ca.key")
-	}
-	_ = os.Chmod(keyPath, 0o600)
 
 	// Partial CA directory (missing ca.crt) must fail closed.
 	if err := os.Remove(certPath); err != nil {

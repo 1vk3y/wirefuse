@@ -223,7 +223,12 @@ func (tx *txContext) enforceHITL() bool {
 
 	if outcome.Pending {
 		// Release pre-dispatch capacity until the retried call actually consumes its single-use grant.
-		tx.releasePreDispatchSpend()
+		if rerr := tx.releasePreDispatchSpend(); rerr != nil {
+			_ = tx.recordAudit("STATE_PERSISTENCE_ERROR", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, rerr.Error())
+			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
+			tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "failed to release pre-dispatch spend reservation (fail-closed)", nil)
+			return false
+		}
 		if err := tx.recordAudit("REQUEST_ESCALATED", string(policy.DecisionEscalate), tx.eval.ReasonCode, http.StatusPreconditionRequired, false, ""); err != nil {
 			tx.failPreDispatchAudit(err)
 			return false
@@ -248,13 +253,17 @@ func (tx *txContext) enforceHITL() bool {
 	}
 
 	if !outcome.Approved {
-		tx.releasePreDispatchSpend()
+		_ = tx.releasePreDispatchSpend()
 		status := http.StatusForbidden
 		code := "APPROVAL_DENIED"
 		// Operator denial is already logged as APPROVAL_DENIED by Gate.AuditSink;
 		// log the HTTP request rejection as REQUEST_DENIED to avoid duplicate APPROVAL_DENIED events.
 		evType := "REQUEST_DENIED"
 		switch {
+		case errors.Is(outcome.Err, hitl.ErrAuditFailed):
+			code = "AUDIT_UNAVAILABLE"
+			evType = "AUDIT_UNAVAILABLE"
+			status = http.StatusServiceUnavailable
 		case errors.Is(outcome.Err, hitl.ErrIntentMismatch):
 			code = "INTENT_MISMATCH"
 			evType = "INTENT_MISMATCH"
@@ -379,6 +388,18 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 }
 
 func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, bool) {
+	// 0. Re-check ledger health right before dispatch (fail-closed if another
+	// concurrent transaction tripped ErrStateBroken during HITL wait).
+	if tx.eval.Service != nil && tx.srv.engine.State() != nil {
+		if err := tx.srv.engine.State().CheckWritable(); err != nil {
+			_ = tx.releasePreDispatchSpend()
+			_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, err.Error())
+			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
+			tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "state store unavailable before dispatch (fail-closed)", nil)
+			return nil, false
+		}
+	}
+
 	// 1. Fail-closed pre-dispatch audit entry BEFORE sending money/side-effect upstream.
 	if err := tx.recordAudit("REQUEST_DISPATCHING", string(policy.DecisionAllow), tx.eval.ReasonCode, 0, false, ""); err != nil {
 		tx.releasePreDispatchSpend()
@@ -625,14 +646,17 @@ func decodeResponseBodyStrict(headers http.Header, raw []byte, maxBytes int64) (
 	}
 }
 
-func (tx *txContext) releasePreDispatchSpend() {
+func (tx *txContext) releasePreDispatchSpend() error {
 	if tx.dispatched || tx.svcName == "" || tx.spendReserveID == "" {
-		return
+		return nil
 	}
-	if err := tx.srv.engine.State().ReleaseSpend(tx.svcName, tx.spendReserveID); err != nil {
-		tx.srv.logger.Error("failed to release pre-dispatch spend reservation", "request_id", tx.requestID, "err", err)
-	}
+	resID := tx.spendReserveID
 	tx.spendReserveID = ""
+	if err := tx.srv.engine.State().ReleaseSpend(tx.svcName, resID); err != nil {
+		tx.srv.logger.Error("failed to release pre-dispatch spend reservation", "request_id", tx.requestID, "err", err)
+		return err
+	}
+	return nil
 }
 
 func (tx *txContext) failSecretError(err error) {
@@ -834,6 +858,8 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg, intentHash str
 	w.Header().Del("Transfer-Encoding")
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(defaultDownstreamWriteTimeout))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }

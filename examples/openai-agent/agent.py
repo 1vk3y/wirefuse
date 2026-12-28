@@ -65,7 +65,7 @@ def execute_wire_transfer(to: str, amount: str, currency: str = "USD") -> dict:
             "Authorization": "Bearer {{VAULT:BANK_H2H_TOKEN}}",
         },
         json={"to": to, "amount": str(amount), "currency": currency},
-        timeout=360,
+        timeout=420,
     )
     try:
         payload = resp.json()

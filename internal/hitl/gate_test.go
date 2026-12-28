@@ -372,6 +372,17 @@ func TestTelegramRunGracefulCancelAndMultiChatSync(t *testing.T) {
 		t.Fatal("TelegramBot.Run did not exit promptly after context cancel")
 	}
 
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mockTG.mu.Lock()
+		n := len(mockTG.editedMsgs)
+		mockTG.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bot.Close()
 	mockTG.mu.Lock()
 	editedLen := len(mockTG.editedMsgs)
 	mockTG.mu.Unlock()
@@ -379,16 +390,16 @@ func TestTelegramRunGracefulCancelAndMultiChatSync(t *testing.T) {
 		t.Fatalf("expected both chat cards to be edited after approval, got %d edits", editedLen)
 	}
 
-	// Sanity check MultiNotifier invokes all notifiers even when one fails.
-	var called int
+	// Sanity check MultiNotifier invokes all notifiers concurrently even when one fails.
+	var called atomic.Int32
 	mn := &MultiNotifier{
 		Notifiers: []Notifier{
-			NotifierFunc(func(context.Context, Ticket) error { called++; return errors.New("boom") }),
-			NotifierFunc(func(context.Context, Ticket) error { called++; return nil }),
+			NotifierFunc(func(context.Context, Ticket) error { called.Add(1); return errors.New("boom") }),
+			NotifierFunc(func(context.Context, Ticket) error { called.Add(1); return nil }),
 		},
 	}
-	if err := mn.Notify(context.Background(), Ticket{ID: "apr_x"}); err == nil || called != 2 {
-		t.Fatalf("MultiNotifier expected 2 calls + error, got called=%d err=%v", called, err)
+	if err := mn.Notify(context.Background(), Ticket{ID: "apr_x"}); err == nil || called.Load() != 2 {
+		t.Fatalf("MultiNotifier expected 2 calls + error, got called=%d err=%v", called.Load(), err)
 	}
 	_ = bytes.NewReader(nil)
 }

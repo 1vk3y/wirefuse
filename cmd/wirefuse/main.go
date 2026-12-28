@@ -296,6 +296,36 @@ func runServe(args []string) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	botCtx, botCancel := context.WithCancel(context.Background())
+	var botWG sync.WaitGroup
+	tgReadyStatus := "ready"
+	if tgBot != nil {
+		botWG.Add(1)
+		go func() {
+			defer botWG.Done()
+			if err := tgBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("telegram bot loop exited", "err", err)
+			}
+		}()
+		// Wait briefly for Telegram startup update-offset drain before exposing proxy traffic (F-P1-06).
+		select {
+		case <-tgBot.Ready():
+			tgReadyStatus = "ready"
+		case <-time.After(10 * time.Second):
+			tgReadyStatus = "initializing (retrying startup sync in background)"
+			logger.Warn("telegram bot did not finish startup drain within 10s; continuing in background")
+		}
+	}
+	if slackBot != nil && slackBot.HasSocketMode() {
+		botWG.Add(1)
+		go func() {
+			defer botWG.Done()
+			if err := slackBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("slack socket mode loop exited", "err", err)
+			}
+		}()
+	}
+
 	errCh := make(chan error, 2)
 	go func() {
 		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -307,27 +337,6 @@ func runServe(args []string) error {
 			errCh <- fmt.Errorf("proxy server: %w", err)
 		}
 	}()
-
-	botCtx, botCancel := context.WithCancel(context.Background())
-	var botWG sync.WaitGroup
-	if tgBot != nil {
-		botWG.Add(1)
-		go func() {
-			defer botWG.Done()
-			if err := tgBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn("telegram bot loop exited", "err", err)
-			}
-		}()
-	}
-	if slackBot != nil && slackBot.HasSocketMode() {
-		botWG.Add(1)
-		go func() {
-			defer botWG.Done()
-			if err := slackBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn("slack socket mode loop exited", "err", err)
-			}
-		}()
-	}
 
 	shutdownAll := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -346,7 +355,16 @@ func runServe(args []string) error {
 		if slackBot != nil {
 			slackBot.Close()
 		}
-		botWG.Wait()
+		botsDone := make(chan struct{})
+		go func() {
+			botWG.Wait()
+			close(botsDone)
+		}()
+		select {
+		case <-botsDone:
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("bot shutdown timed out: %w", ctx.Err()))
+		}
 		gate.Close()
 		if err := stateStore.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("state close: %w", err))
@@ -373,7 +391,7 @@ func runServe(args []string) error {
 		fmt.Fprintf(os.Stderr, "Slack HITL    : enabled (%s)\n", strings.Join(modes, " + "))
 	}
 	if tgBot != nil {
-		fmt.Fprintf(os.Stderr, "Telegram HITL : enabled (long-polling, no public IP required)\n")
+		fmt.Fprintf(os.Stderr, "Telegram HITL : enabled (long-polling, %s)\n", tgReadyStatus)
 	}
 	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", *listenAddr, *listenAddr, absCA, absCA)
 

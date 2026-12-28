@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -24,6 +23,7 @@ const (
 	defaultTelegramAPITimeout = 10 * time.Second
 	maxTrackedTelegramTickets = 512
 	maxTelegramMessageChars   = 3800 // strictly below Telegram's 4,096-character sendMessage limit
+	maxTelegramCardRetries    = 3
 	tgCallbackPrefix          = "wf:"
 	tgIntentTagLen            = 12
 )
@@ -66,8 +66,12 @@ type TelegramBot struct {
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
+	closeOnce  sync.Once
 	readyCh    chan struct{}
 	readyOnce  sync.Once
+
+	cardCh chan cardSyncTask
+	cardWG sync.WaitGroup
 
 	mu          sync.Mutex
 	sentByID    map[string][]sentTelegramMsg
@@ -163,18 +167,72 @@ func NewTelegramBot(gate *Gate, cfg TelegramConfig) (*TelegramBot, error) {
 		lifeCtx:      lifeCtx,
 		lifeCancel:   lifeCancel,
 		readyCh:      make(chan struct{}),
+		cardCh:       make(chan cardSyncTask, 128),
 		sentByID:     make(map[string][]sentTelegramMsg),
 	}
+
+	bot.cardWG.Add(1)
+	go bot.cardSyncLoop()
 
 	// Keep Telegram cards synchronized even when tickets are decided via CLI,
 	// Web UI, Slack, or TTL expiration.
 	gate.AddDecisionListener(func(tk Ticket) {
-		if bot.lifeCtx.Err() != nil {
-			return
-		}
-		bot.updateSentCards(bot.lifeCtx, tk, formatTelegramStatusLine(tk))
+		bot.enqueueCardUpdate(tk)
 	})
 	return bot, nil
+}
+
+func (b *TelegramBot) cardSyncLoop() {
+	defer b.cardWG.Done()
+	for {
+		select {
+		case <-b.lifeCtx.Done():
+			return
+		case task := <-b.cardCh:
+			if b.lifeCtx.Err() != nil {
+				return
+			}
+			tk := task.ticket
+			if latest, ok := b.gate.Get(tk.ID); ok {
+				tk = latest
+			}
+			if tk.Status == StatusPending || tk.Status == "" {
+				continue
+			}
+			failed := b.updateSentCards(b.lifeCtx, tk, formatTelegramStatusLine(tk))
+			if failed > 0 && task.attempt < maxTelegramCardRetries && b.lifeCtx.Err() == nil {
+				delay := time.Duration(150*(1<<task.attempt)) * time.Millisecond
+				nextTask := cardSyncTask{ticket: tk, attempt: task.attempt + 1}
+				b.cardWG.Add(1)
+				go func() {
+					defer b.cardWG.Done()
+					timer := time.NewTimer(delay)
+					defer timer.Stop()
+					select {
+					case <-b.lifeCtx.Done():
+						return
+					case <-timer.C:
+						select {
+						case b.cardCh <- nextTask:
+						case <-b.lifeCtx.Done():
+						default:
+						}
+					}
+				}()
+			}
+		}
+	}
+}
+
+func (b *TelegramBot) enqueueCardUpdate(tk Ticket) {
+	if tk.ID == "" || tk.Status == "" || tk.Status == StatusPending || b.lifeCtx.Err() != nil {
+		return
+	}
+	select {
+	case b.cardCh <- cardSyncTask{ticket: tk, attempt: 0}:
+	default:
+		b.logger.Warn("telegram: card update queue full; dropping update", "ticket_id", tk.ID)
+	}
 }
 
 // Ready returns a channel closed once startup initialization (including
@@ -183,9 +241,13 @@ func (b *TelegramBot) Ready() <-chan struct{} {
 	return b.readyCh
 }
 
-// Close cancels all in-flight Telegram outbound API calls.
+// Close cancels Run() and all in-flight Telegram outbound API calls and waits
+// for background card sync workers to exit cleanly.
 func (b *TelegramBot) Close() {
-	b.lifeCancel()
+	b.closeOnce.Do(func() {
+		b.lifeCancel()
+		b.cardWG.Wait()
+	})
 }
 
 // ParseIDList parses a comma-separated list of integer Telegram chat/user IDs.
@@ -264,7 +326,7 @@ func (b *TelegramBot) Notify(ctx context.Context, ticket Ticket) error {
 			// Re-check live ticket status immediately: if another chat/channel
 			// already decided this ticket while we were sending, synchronize now!
 			if latest, ok := b.gate.Get(ticket.ID); ok && latest.Status != StatusPending {
-				b.updateSentCards(callCtx, latest, formatTelegramStatusLine(latest))
+				b.enqueueCardUpdate(latest)
 			}
 		}
 	}
@@ -273,29 +335,40 @@ func (b *TelegramBot) Notify(ctx context.Context, ticket Ticket) error {
 
 // Run initializes the update offset (retrying with backoff if
 // DrainOldUpdatesOnStart fails) and runs the long-polling loop until ctx is
-// canceled.
+// canceled or Close() is called.
 func (b *TelegramBot) Run(ctx context.Context) error {
-	stopBridge := context.AfterFunc(ctx, b.lifeCancel)
-	defer stopBridge()
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	stopLifeBridge := context.AfterFunc(b.lifeCtx, runCancel)
+	defer stopLifeBridge()
 
 	if b.drainOnStart {
 		backoff := time.Second
 		for {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if runCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
-			err := b.drainOldUpdates(ctx)
+			err := b.drainOldUpdates(runCtx)
 			if err == nil {
 				break
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if runCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
 			b.logger.Warn("telegram: startup drain failed; retrying before polling", "backoff", backoff.String(), "err", b.redactErr(err))
 			select {
 			case <-time.After(backoff):
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-runCtx.Done():
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
 			backoff *= 2
 			if backoff > 30*time.Second {
@@ -307,19 +380,28 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 
 	backoff := time.Second
 	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		updates, err := b.PollOnce(ctx)
-		if err != nil {
+		if runCtx.Err() != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			return context.Canceled
+		}
+		updates, err := b.PollOnce(runCtx)
+		if err != nil {
+			if runCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
 			b.logger.Warn("telegram: getUpdates failed; retrying", "backoff", backoff.String(), "err", b.redactErr(err))
 			select {
 			case <-time.After(backoff):
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-runCtx.Done():
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
 			backoff *= 2
 			if backoff > 30*time.Second {
@@ -329,10 +411,13 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 		}
 		backoff = time.Second
 		for _, upd := range updates {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if runCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
 			}
-			b.handleUpdate(ctx, upd)
+			b.handleUpdate(runCtx, upd)
 		}
 	}
 }
@@ -465,12 +550,13 @@ func (b *TelegramBot) handleCallbackQuery(ctx context.Context, cq *tgCallbackQue
 
 	if err != nil {
 		statusMsg := fmt.Sprintf("Ticket %s is already %s.", ticketID, t.Status)
-		if t.Status == "" {
+		if t.Status == "" || t.Status == StatusPending {
 			statusMsg = "Action failed: " + err.Error()
 		}
 		_ = b.answerCallback(ctx, cq.ID, statusMsg, true)
-		if t.Status != "" {
-			b.updateSentCards(ctx, t, formatTelegramStatusLine(t))
+		// NEVER overwrite card with StatusPending when another decision is in progress (F-P1-07).
+		if t.Status != "" && t.Status != StatusPending {
+			b.enqueueCardUpdate(t)
 		}
 		return
 	}
@@ -480,9 +566,7 @@ func (b *TelegramBot) handleCallbackQuery(ctx context.Context, cq *tgCallbackQue
 	} else {
 		_ = b.answerCallback(ctx, cq.ID, "Denied intent "+ticketID, false)
 	}
-	// Note: gate.AddDecisionListener also fires updateSentCards; calling it
-	// here ensures immediate feedback if any card remained pending.
-	b.updateSentCards(ctx, t, formatTelegramStatusLine(t))
+	b.enqueueCardUpdate(t)
 }
 
 func (b *TelegramBot) handleCommand(ctx context.Context, msg *tgMessage) {
@@ -547,7 +631,7 @@ func (b *TelegramBot) handleCommand(ctx context.Context, msg *tgMessage) {
 			_ = b.sendSimpleText(ctx, chatID, "❌ "+html.EscapeString(err.Error()))
 			return
 		}
-		b.updateSentCards(ctx, t, formatTelegramStatusLine(t))
+		b.enqueueCardUpdate(t)
 		if cmd == "/approve" {
 			_ = b.sendSimpleText(ctx, chatID, fmt.Sprintf("✅ Approved single-use ticket <code>%s</code> (intent <code>%s</code>).", html.EscapeString(t.ID), html.EscapeString(shortHash(t.IntentHash))))
 		} else {
@@ -576,15 +660,15 @@ func paginatePendingTelegram(pending []Ticket) []string {
 		var line strings.Builder
 		line.WriteString(fmt.Sprintf("\n• <code>%s</code> | %s | %s %s%s",
 			html.EscapeString(t.ID),
-			html.EscapeString(t.Service),
+			html.EscapeString(truncateUTF8(t.Service, 64)),
 			html.EscapeString(t.Method),
-			html.EscapeString(t.Host),
-			html.EscapeString(t.Path)))
+			html.EscapeString(truncateUTF8(t.Host, 96)),
+			html.EscapeString(truncateUTF8(t.Path, 160))))
 		if t.AmountDisplay != "" {
-			line.WriteString(" | amt=" + html.EscapeString(FormatAmountWithCurrency(t.AmountDisplay, t.Currency)))
+			line.WriteString(" | amt=" + html.EscapeString(truncateUTF8(FormatAmountWithCurrency(t.AmountDisplay, t.Currency), 64)))
 		}
 		if t.Payee != "" {
-			line.WriteString(" | payee=" + html.EscapeString(t.Payee))
+			line.WriteString(" | payee=" + html.EscapeString(truncateUTF8(t.Payee, 96)))
 		}
 		line.WriteString(fmt.Sprintf(" | intent=<code>%s</code>", html.EscapeString(shortHash(t.IntentHash))))
 
@@ -635,13 +719,13 @@ func (b *TelegramBot) sendSimpleText(ctx context.Context, chatID int64, htmlText
 	}, nil)
 }
 
-func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, statusLine string) {
+func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, statusLine string) int {
 	b.mu.Lock()
 	refs := append([]sentTelegramMsg(nil), b.sentByID[ticket.ID]...)
 	b.mu.Unlock()
 
 	if len(refs) == 0 {
-		return
+		return 0
 	}
 	callCtx, cancel := context.WithTimeout(ctx, defaultTelegramAPITimeout)
 	defer cancel()
@@ -662,8 +746,6 @@ func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, status
 		}
 	}
 
-	// Only remove message refs that were successfully edited; preserve failed
-	// refs (and any newly sent refs that arrived concurrently during edit).
 	b.mu.Lock()
 	cur := b.sentByID[ticket.ID]
 	editedSet := make(map[int64]map[int64]struct{})
@@ -697,6 +779,7 @@ func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, status
 		b.sentByID[ticket.ID] = kept
 	}
 	b.mu.Unlock()
+	return len(remaining)
 }
 
 func (b *TelegramBot) trackSentMessages(ticketID string, refs []sentTelegramMsg) {
@@ -731,7 +814,7 @@ func (b *TelegramBot) callAPI(ctx context.Context, client *http.Client, method s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := readBoundedHTTPBody(resp.Body, 4<<20)
 	if err != nil {
 		return fmt.Errorf("hitl/telegram: read %s response: %s", method, b.redactString(err.Error()))
 	}
@@ -796,19 +879,19 @@ func formatTicketCard(t Ticket) string {
 	var sb strings.Builder
 	sb.WriteString("🚨 <b>WireFuse Approval Required</b>\n")
 	sb.WriteString(fmt.Sprintf("<b>Ticket:</b> <code>%s</code>\n", html.EscapeString(t.ID)))
-	sb.WriteString(fmt.Sprintf("<b>Service:</b> %s\n", html.EscapeString(t.Service)))
+	sb.WriteString(fmt.Sprintf("<b>Service:</b> %s\n", html.EscapeString(truncateUTF8(t.Service, 128))))
 	sb.WriteString(fmt.Sprintf("<b>Request:</b> <code>%s %s%s</code>\n",
 		html.EscapeString(t.Method),
-		html.EscapeString(t.Host),
-		html.EscapeString(t.Path)))
+		html.EscapeString(truncateUTF8(t.Host, 128)),
+		html.EscapeString(truncateUTF8(t.Path, 240))))
 	if t.AmountDisplay != "" {
-		sb.WriteString(fmt.Sprintf("<b>Amount:</b> <b>%s</b>\n", html.EscapeString(FormatAmountWithCurrency(t.AmountDisplay, t.Currency))))
+		sb.WriteString(fmt.Sprintf("<b>Amount:</b> <b>%s</b>\n", html.EscapeString(truncateUTF8(FormatAmountWithCurrency(t.AmountDisplay, t.Currency), 128))))
 	}
 	if t.Payee != "" {
-		sb.WriteString(fmt.Sprintf("<b>Payee:</b> <code>%s</code>\n", html.EscapeString(t.Payee)))
+		sb.WriteString(fmt.Sprintf("<b>Payee:</b> <code>%s</code>\n", html.EscapeString(truncateUTF8(t.Payee, 160))))
 	}
 	if t.Reason != "" {
-		sb.WriteString(fmt.Sprintf("<b>Reason:</b> %s\n", html.EscapeString(t.Reason)))
+		sb.WriteString(fmt.Sprintf("<b>Reason:</b> %s\n", html.EscapeString(truncateUTF8(t.Reason, 400))))
 	}
 	sb.WriteString(fmt.Sprintf("<b>Intent:</b> <code>%s</code>\n", html.EscapeString(formatIntentPreview(t.IntentHash))))
 	sb.WriteString(fmt.Sprintf("<b>Expires:</b> %s", t.ExpiresAt.UTC().Format("2006-01-02 15:04:05 UTC")))

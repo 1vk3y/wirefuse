@@ -128,6 +128,22 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		}
 	}
 
+	// Enforce unified ledger health check across ALL sensitive/financial
+	// services (even those without daily_limit or velocity rules) so a broken
+	// state store immediately halts new financial traffic (fixes F-P0-02).
+	if isSensitiveService(svc) && e.state != nil {
+		if err := e.state.CheckWritable(); err != nil {
+			return &EvalResult{
+				Decision:       DecisionDeny,
+				ReasonCode:     "STATE_PERSISTENCE_ERROR",
+				Message:        fmt.Sprintf("state store unavailable (fail-closed): %v", err),
+				Service:        svc,
+				StateError:     true,
+				NormalizedPath: normPath,
+			}
+		}
+	}
+
 	if svc.Rules.MaxRequestsPerMinute > 0 {
 		allowed, verr := e.state.CheckAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute)
 		if verr != nil {

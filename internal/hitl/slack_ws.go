@@ -17,11 +17,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	wsGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxWSFrameBytes = 4 << 20 // 4 MiB cap against memory exhaustion
+	wsGUID           = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxWSFrameBytes  = 4 << 20 // 4 MiB cap against memory exhaustion
+	wsDialTotalLimit = 15 * time.Second
 )
 
 // wsConn is a minimal, RFC 6455 compliant pure-stdlib WebSocket client used
@@ -34,6 +36,9 @@ type wsConn struct {
 }
 
 func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxyURL string) (*wsConn, error) {
+	dialCtx, cancel := withMaxDialBudget(ctx, wsDialTotalLimit)
+	defer cancel()
+
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("ws: parse URL: %w", err)
@@ -53,30 +58,45 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 	}
 	targetAddr := net.JoinHostPort(host, port)
 
-	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: wsDialTotalLimit, KeepAlive: 30 * time.Second}
 	var rawConn net.Conn
 	if strings.TrimSpace(proxyURL) != "" {
-		rawConn, err = dialViaHTTPConnect(ctx, dialer, proxyURL, targetAddr)
+		rawConn, err = dialViaHTTPConnect(dialCtx, dialer, proxyURL, targetAddr, tlsCfg)
 	} else {
-		rawConn, err = dialer.DialContext(ctx, "tcp", targetAddr)
+		rawConn, err = dialer.DialContext(dialCtx, "tcp", targetAddr)
 	}
 	if err != nil {
+		if dialCtx.Err() != nil {
+			return nil, fmt.Errorf("ws: dial %s: %w", targetAddr, dialCtx.Err())
+		}
 		return nil, fmt.Errorf("ws: dial %s: %w", targetAddr, err)
 	}
 
-	if scheme == "wss" {
-		cfg := tlsCfg
-		if cfg == nil {
-			cfg = &tls.Config{MinVersion: tls.VersionTLS12}
-		} else {
-			cfg = cfg.Clone()
-		}
-		if cfg.ServerName == "" {
-			cfg.ServerName = host
-		}
-		tlsConn := tls.Client(rawConn, cfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+	// Ensure context cancellation immediately interrupts TLS handshake AND HTTP
+	// Upgrade read/write (fixes F-P1-04).
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = rawConn.SetDeadline(time.Now())
+		_ = rawConn.Close()
+	})
+	handover := false
+	defer func() {
+		stopCancel()
+		if !handover {
 			_ = rawConn.Close()
+		}
+	}()
+
+	if deadline, ok := dialCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(deadline)
+	}
+
+	if scheme == "wss" {
+		cfg := cloneTLSConfigForHost(tlsCfg, host)
+		tlsConn := tls.Client(rawConn, cfg)
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+			if dialCtx.Err() != nil {
+				return nil, fmt.Errorf("ws: tls handshake: %w", dialCtx.Err())
+			}
 			return nil, fmt.Errorf("ws: tls handshake: %w", err)
 		}
 		rawConn = tlsConn
@@ -101,37 +121,43 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 		reqURI, hostHdr, secKey,
 	)
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = rawConn.SetDeadline(deadline)
-	} else {
-		_ = rawConn.SetDeadline(time.Now().Add(15 * time.Second))
-	}
 	if _, err := io.WriteString(rawConn, handshakeReq); err != nil {
-		_ = rawConn.Close()
+		if dialCtx.Err() != nil {
+			return nil, fmt.Errorf("ws: write upgrade request: %w", dialCtx.Err())
+		}
 		return nil, fmt.Errorf("ws: write upgrade request: %w", err)
 	}
 
 	br := bufio.NewReaderSize(rawConn, 16*1024)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
-		_ = rawConn.Close()
+		if dialCtx.Err() != nil {
+			return nil, fmt.Errorf("ws: read upgrade response: %w", dialCtx.Err())
+		}
 		return nil, fmt.Errorf("ws: read upgrade response: %w", err)
 	}
 	_ = resp.Body.Close()
-	_ = rawConn.SetDeadline(time.Time{})
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		_ = rawConn.Close()
 		return nil, fmt.Errorf("ws: expected HTTP 101 Switching Protocols, got %d", resp.StatusCode)
 	}
 	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
-		_ = rawConn.Close()
-		return nil, fmt.Errorf("ws: missing Upgrade: websocket header")
+		return nil, errors.New("ws: missing Upgrade: websocket header")
+	}
+	if !headerContainsToken(resp.Header, "Connection", "upgrade") {
+		return nil, errors.New("ws: missing Connection: Upgrade header")
 	}
 	if resp.Header.Get("Sec-WebSocket-Accept") != expectedAccept {
-		_ = rawConn.Close()
 		return nil, errors.New("ws: invalid Sec-WebSocket-Accept")
 	}
+
+	// Stop the dial-phase cancellation hook and clear dial deadline before handover.
+	stopCancel()
+	if dialCtx.Err() != nil {
+		return nil, dialCtx.Err()
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	handover = true
 
 	return &wsConn{
 		conn: rawConn,
@@ -139,23 +165,60 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 	}, nil
 }
 
-func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyRawURL, targetAddr string) (net.Conn, error) {
+func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyRawURL, targetAddr string, tlsCfg *tls.Config) (net.Conn, error) {
 	pu, err := url.Parse(strings.TrimSpace(proxyRawURL))
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy URL: %w", err)
 	}
-	proxyAddr := pu.Host
-	if _, _, err := net.SplitHostPort(proxyAddr); err != nil {
-		if strings.EqualFold(pu.Scheme, "https") {
-			proxyAddr = net.JoinHostPort(pu.Hostname(), "443")
+	pScheme := strings.ToLower(pu.Scheme)
+	if pScheme != "http" && pScheme != "https" {
+		return nil, fmt.Errorf("unsupported proxy scheme %q (expected http or https)", pu.Scheme)
+	}
+	proxyHost := pu.Hostname()
+	proxyPort := pu.Port()
+	if proxyPort == "" {
+		if pScheme == "https" {
+			proxyPort = "443"
 		} else {
-			proxyAddr = net.JoinHostPort(pu.Hostname(), "80")
+			proxyPort = "80"
 		}
 	}
+	proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
+
 	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, err
 	}
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	handover := false
+	defer func() {
+		stopCancel()
+		if !handover {
+			_ = conn.Close()
+		}
+	}()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	// Support HTTPS corporate proxies by completing TLS to the proxy BEFORE sending CONNECT (fixes F-P1-04).
+	if pScheme == "https" {
+		proxyTLS := cloneTLSConfigForHost(tlsCfg, proxyHost)
+		tConn := tls.Client(conn, proxyTLS)
+		if err := tConn.HandshakeContext(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("proxy tls handshake: %w", err)
+		}
+		conn = tConn
+	}
+
 	var authHeader string
 	if pu.User != nil {
 		creds := base64.StdEncoding.EncodeToString([]byte(pu.User.String()))
@@ -163,21 +226,74 @@ func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyRawURL, ta
 	}
 	reqStr := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", targetAddr, targetAddr, authHeader)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
-		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		_ = conn.Close()
 		return nil, fmt.Errorf("proxy CONNECT rejected with HTTP %d", resp.StatusCode)
 	}
+	if br.Buffered() > 0 {
+		// Preserve any bytes already buffered past the CONNECT response headers.
+		conn = &bufferedConn{Conn: conn, br: br}
+	}
+
+	stopCancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	handover = true
 	return conn, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.br.Read(p)
+}
+
+func cloneTLSConfigForHost(base *tls.Config, host string) *tls.Config {
+	var cfg *tls.Config
+	if base == nil {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		cfg = base.Clone()
+	}
+	if cfg.ServerName == "" {
+		cfg.ServerName = host
+	}
+	return cfg
+}
+
+func withMaxDialBudget(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= d {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+func headerContainsToken(h http.Header, key, token string) bool {
+	for _, val := range h.Values(key) {
+		for _, part := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func computeWSAccept(key string) string {
@@ -188,18 +304,13 @@ func computeWSAccept(key string) string {
 }
 
 // ReadTextMessage reads the next complete WebSocket text message, transparently
-// answering Ping frames with masked Pong frames and terminating cleanly on Close
-// or context cancellation.
+// answering Ping frames with masked Pong frames, enforcing RFC 6455 control
+// frame and UTF-8 contracts, and terminating cleanly on Close or cancellation.
 func (w *wsConn) ReadTextMessage(ctx context.Context) ([]byte, error) {
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = w.conn.SetReadDeadline(time.Now())
-		case <-done:
-		}
-	}()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = w.conn.SetReadDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	var assembled []byte
 	inFragment := false
@@ -215,11 +326,19 @@ func (w *wsConn) ReadTextMessage(ctx context.Context) ([]byte, error) {
 
 		switch opcode {
 		case 0x9: // Ping -> reply with masked Pong echoing payload
-			_ = w.writeFrame(0xA, payload)
+			if err := w.writeFrame(0xA, payload); err != nil {
+				return nil, err
+			}
 			continue
 		case 0xA: // Pong -> ignore
 			continue
-		case 0x8: // Close -> echo close and end loop
+		case 0x8: // Close -> validate close frame length (RFC 6455 §5.5.1), echo close, end loop
+			if len(payload) == 1 {
+				return nil, errors.New("ws: invalid 1-byte close frame payload")
+			}
+			if len(payload) >= 2 && !utf8.Valid(payload[2:]) {
+				return nil, errors.New("ws: invalid UTF-8 in close reason")
+			}
 			_ = w.writeFrame(0x8, nil)
 			return nil, io.EOF
 		case 0x1: // Text frame
@@ -227,6 +346,9 @@ func (w *wsConn) ReadTextMessage(ctx context.Context) ([]byte, error) {
 				return nil, errors.New("ws: unexpected new text frame during fragmented message")
 			}
 			if fin {
+				if !utf8.Valid(payload) {
+					return nil, errors.New("ws: invalid UTF-8 in text frame")
+				}
 				return payload, nil
 			}
 			assembled = append(assembled[:0], payload...)
@@ -240,10 +362,12 @@ func (w *wsConn) ReadTextMessage(ctx context.Context) ([]byte, error) {
 			}
 			assembled = append(assembled, payload...)
 			if fin {
+				if !utf8.Valid(assembled) {
+					return nil, errors.New("ws: invalid UTF-8 in fragmented text message")
+				}
 				return assembled, nil
 			}
 		default:
-			// Ignore non-text data frames or fail cleanly on unknown opcodes.
 			return nil, fmt.Errorf("ws: unsupported opcode %#x", opcode)
 		}
 	}
@@ -254,10 +378,24 @@ func (w *wsConn) readFrame() (fin bool, opcode byte, payload []byte, err error) 
 	if _, err := io.ReadFull(w.br, hdr[:]); err != nil {
 		return false, 0, nil, err
 	}
+	// RFC 6455 §5.2: RSV1-3 MUST be 0 when no extensions are negotiated.
+	if hdr[0]&0x70 != 0 {
+		return false, 0, nil, fmt.Errorf("ws: non-zero reserved bits %#x", hdr[0]&0x70)
+	}
 	fin = hdr[0]&0x80 != 0
 	opcode = hdr[0] & 0x0F
 	masked := hdr[1]&0x80 != 0
 	length := uint64(hdr[1] & 0x7F)
+
+	// RFC 6455 §5.5: Control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+	if opcode >= 0x8 {
+		if !fin {
+			return false, 0, nil, fmt.Errorf("ws: fragmented control frame opcode %#x", opcode)
+		}
+		if length > 125 {
+			return false, 0, nil, fmt.Errorf("ws: control frame payload length %d exceeds 125", length)
+		}
+	}
 
 	switch length {
 	case 126:
@@ -272,6 +410,9 @@ func (w *wsConn) readFrame() (fin bool, opcode byte, payload []byte, err error) 
 			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
+		if length&(1<<63) != 0 {
+			return false, 0, nil, errors.New("ws: invalid frame length MSB set")
+		}
 	}
 	if length > maxWSFrameBytes {
 		return false, 0, nil, fmt.Errorf("ws: frame length %d exceeds limit %d", length, maxWSFrameBytes)

@@ -434,3 +434,78 @@ services:
 		t.Fatal("R-P2-03 REGRESSION: expected Parse to reject omitted default port 443 vs explicit port 443 route conflict")
 	}
 }
+
+// TestBrokenLedgerHaltsAllSensitiveServicesIncludingWithoutDailyLimit verifies Codex F-P0-02:
+// once a terminal ledger persistence failure marks StateStore broken, even a
+// financial service WITHOUT daily_limit or max_requests_per_minute MUST be
+// blocked fail-closed with STATE_PERSISTENCE_ERROR.
+func TestBrokenLedgerHaltsAllSensitiveServicesIncludingWithoutDailyLimit(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	cfg := &Config{
+		Version: 1,
+		Services: []ServiceRule{
+			{
+				Name:       "daily-capped",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/daily",
+				Methods:    []string{"POST"},
+				Extract:    &ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      GuardrailRules{AutoAllowMax: i64(10000), DailyLimit: i64(50000)},
+			},
+			{
+				Name:       "single-tx-only",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/single",
+				Methods:    []string{"POST"},
+				Extract:    &ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      GuardrailRules{AutoAllowMax: i64(10000)}, // no daily_limit or velocity!
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "ledger")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	st, err := OpenState(filepath.Join(stateDir, "state.json"))
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	resID, _, ok, err := st.ReserveDailySpend("daily-capped", "req_1", 1000, 50000)
+	if err != nil || !ok {
+		t.Fatalf("reserve: ok=%v err=%v", ok, err)
+	}
+	if err := st.MarkDispatched("daily-capped", resID); err != nil {
+		t.Fatalf("MarkDispatched: %v", err)
+	}
+
+	// Simulate real filesystem failure during MarkCommitted!
+	if err := os.Chmod(stateDir, 0o500); err != nil {
+		t.Fatalf("chmod ro: %v", err)
+	}
+	defer func() { _ = os.Chmod(stateDir, 0o700) }()
+
+	if err := st.MarkCommitted("daily-capped", resID); err == nil {
+		t.Fatal("expected MarkCommitted to fail on read-only state dir")
+	}
+	if st.BrokenErr() == nil {
+		t.Fatal("F-P0-02 REGRESSION: real filesystem MarkCommitted failure did NOT set BrokenErr()")
+	}
+
+	// Restore dir permissions -> store MUST STAY fail-closed broken until explicit recovery/restart!
+	_ = os.Chmod(stateDir, 0o700)
+	eng := NewEngine(cfg, st)
+	resSingle := eng.EvaluateRequest(EvalInput{
+		Method: "POST", Host: "api.bank.test", Port: 443, UseTLS: true,
+		Path: "/v1/single", Body: []byte(`{"to":"vendor_ok","amount":10}`),
+	})
+	if resSingle.Decision != DecisionDeny || resSingle.ReasonCode != "STATE_PERSISTENCE_ERROR" || !resSingle.StateError {
+		t.Fatalf("F-P0-02 REGRESSION: service without daily_limit was allowed while ledger was broken: %+v", resSingle)
+	}
+}

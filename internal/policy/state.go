@@ -410,6 +410,9 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
 	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
+		// Terminal/dispatch state transition failed to persist: enter fail-closed broken mode
+		// so no further financial traffic executes while ledger durability is uncertain (F-P0-02).
+		s.brokenErr = err
 		return err
 	}
 	s.spends = nextSpends
@@ -450,6 +453,7 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
 	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
+		s.brokenErr = err
 		return err
 	}
 	s.spends = nextSpends
@@ -486,6 +490,18 @@ func (s *StateStore) SpendStatusOf(service, reservationID string) (SpendStatus, 
 		}
 	}
 	return "", false
+}
+
+// CheckWritable reports whether the StateStore is healthy and accepting
+// financial state operations (returns ErrStateClosed or ErrStateBroken when
+// the store entered fail-closed mode after a persistence failure).
+func (s *StateStore) CheckWritable() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkWritableLocked()
 }
 
 // BrokenErr returns the non-nil persistence error if the store entered fail-closed mode.

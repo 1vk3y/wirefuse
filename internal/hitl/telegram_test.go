@@ -305,14 +305,23 @@ func TestTelegramHoldModeInlineApproveAndCardUpdate(t *testing.T) {
 		t.Fatal("timed out waiting for hold-mode Authorize to resume")
 	}
 
-	// Verify card was edited to remove buttons and show APPROVED status.
-	mockTG.mu.Lock()
-	editedCount := len(mockTG.editedMsgs)
+	// Verify card was edited asynchronously to remove buttons and show APPROVED status.
+	editDeadline := time.Now().Add(2 * time.Second)
+	var editedCount int
 	var editedText string
-	if editedCount > 0 {
-		editedText, _ = mockTG.editedMsgs[0]["text"].(string)
+	for time.Now().Before(editDeadline) {
+		mockTG.mu.Lock()
+		editedCount = len(mockTG.editedMsgs)
+		if editedCount > 0 {
+			editedText, _ = mockTG.editedMsgs[0]["text"].(string)
+		}
+		mockTG.mu.Unlock()
+		if editedCount == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	mockTG.mu.Unlock()
+	bot.Close()
 	if editedCount != 1 || !strings.Contains(editedText, "APPROVED") {
 		t.Fatalf("expected card to be edited with APPROVED status, count=%d text=%q", editedCount, editedText)
 	}
@@ -523,10 +532,19 @@ func TestTelegramStartupDrainRetriesMultiChatSyncAndPagination(t *testing.T) {
 	if _, err := gate.Approve(tk.ID, "cli-operator"); err != nil {
 		t.Fatalf("gate.Approve: %v", err)
 	}
-	// DecisionListener must have edited BOTH chat cards automatically!
-	mockTG.mu.Lock()
-	edits := len(mockTG.editedMsgs)
-	mockTG.mu.Unlock()
+	// DecisionListener must have edited BOTH chat cards asynchronously!
+	editDeadline := time.Now().Add(2 * time.Second)
+	var edits int
+	for time.Now().Before(editDeadline) {
+		mockTG.mu.Lock()
+		edits = len(mockTG.editedMsgs)
+		mockTG.mu.Unlock()
+		if edits == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bot.Close()
 	if edits != 2 {
 		t.Fatalf("R-P1-07 REGRESSION: expected 2 editMessageText updates via DecisionListener, got %d", edits)
 	}

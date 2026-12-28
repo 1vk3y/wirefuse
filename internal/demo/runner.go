@@ -243,9 +243,13 @@ func Run(w io.Writer) error {
 			return 0, nil, "", err
 		}
 		defer func() { _ = resp.Body.Close() }()
-		rb, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		const maxDemoResp = 1 << 20
+		rb, rerr := io.ReadAll(io.LimitReader(resp.Body, maxDemoResp+1))
 		if rerr != nil {
 			return resp.StatusCode, resp.Header, "", rerr
+		}
+		if len(rb) > maxDemoResp {
+			return resp.StatusCode, resp.Header, "", fmt.Errorf("demo response exceeded %d bytes", maxDemoResp)
 		}
 		return resp.StatusCode, resp.Header, strings.TrimSpace(string(rb)), nil
 	}

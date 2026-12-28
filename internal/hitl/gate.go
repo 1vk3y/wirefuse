@@ -35,15 +35,16 @@ const (
 )
 
 var (
-	ErrIntentMismatch  = errors.New("hitl: approval intent hash mismatch")
-	ErrGrantConsumed   = errors.New("hitl: single-use approval grant already consumed")
-	ErrGrantExpired    = errors.New("hitl: approval grant expired")
-	ErrApprovalDenied  = errors.New("hitl: approval denied by operator")
-	ErrApprovalTimeout = errors.New("hitl: approval timed out")
-	ErrTicketNotFound  = errors.New("hitl: approval ticket not found")
-	ErrTooManyPending  = errors.New("hitl: active approval capacity reached (fail-closed)")
-	ErrGateClosed      = errors.New("hitl: approval gate is closed")
-	ErrAuditFailed     = errors.New("hitl: approval audit persistence failed")
+	ErrIntentMismatch     = errors.New("hitl: approval intent hash mismatch")
+	ErrGrantConsumed      = errors.New("hitl: single-use approval grant already consumed")
+	ErrGrantExpired       = errors.New("hitl: approval grant expired")
+	ErrApprovalDenied     = errors.New("hitl: approval denied by operator")
+	ErrApprovalTimeout    = errors.New("hitl: approval timed out")
+	ErrTicketNotFound     = errors.New("hitl: approval ticket not found")
+	ErrTooManyPending     = errors.New("hitl: active approval capacity reached (fail-closed)")
+	ErrGateClosed         = errors.New("hitl: approval gate is closed")
+	ErrAuditFailed        = errors.New("hitl: approval audit persistence failed")
+	ErrDecisionInProgress = errors.New("hitl: ticket decision already in progress")
 )
 
 type Status string
@@ -60,26 +61,31 @@ const (
 // Ticket represents a single escalated action bound cryptographically to one
 // exact canonical IntentHash.
 type Ticket struct {
-	ID            string     `json:"id"`
-	RequestID     string     `json:"request_id,omitempty"`
-	Service       string     `json:"service"`
-	Method        string     `json:"method"`
-	Host          string     `json:"host"`
-	Path          string     `json:"path"`
-	IntentHash    string     `json:"intent_hash"`
-	AmountMinor   *int64     `json:"amount_minor,omitempty"`
-	AmountDisplay string     `json:"amount_display,omitempty"`
-	Payee         string     `json:"payee,omitempty"`
-	Currency      string     `json:"currency,omitempty"`
-	Reason        string     `json:"reason"`
-	Status        Status     `json:"status"`
-	DecisionNote  string     `json:"decision_note,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	ExpiresAt     time.Time  `json:"expires_at"`
-	DecidedAt     *time.Time `json:"decided_at,omitempty"`
+	ID                  string     `json:"id"`
+	RequestID           string     `json:"request_id,omitempty"`
+	Service             string     `json:"service"`
+	Method              string     `json:"method"`
+	Host                string     `json:"host"`
+	Path                string     `json:"path"`
+	IntentHash          string     `json:"intent_hash"`
+	AmountMinor         *int64     `json:"amount_minor,omitempty"`
+	AmountDisplay       string     `json:"amount_display,omitempty"`
+	Payee               string     `json:"payee,omitempty"`
+	Currency            string     `json:"currency,omitempty"`
+	Reason              string     `json:"reason"`
+	Status              Status     `json:"status"`
+	DecisionNote        string     `json:"decision_note,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	ExpiresAt           time.Time  `json:"expires_at"`
+	DecidedAt           *time.Time `json:"decided_at,omitempty"`
+	ApprovedAt          *time.Time `json:"approved_at,omitempty"`
+	ConsumedAt          *time.Time `json:"consumed_at,omitempty"`
+	ConsumedByRequestID string     `json:"consumed_by_request_id,omitempty"`
+	Version             uint64     `json:"version,omitempty"`
 
 	done     chan struct{}
 	waiters  int
+	creating bool
 	deciding bool
 }
 
@@ -108,26 +114,36 @@ func (f NotifierFunc) Notify(ctx context.Context, ticket Ticket) error {
 	return f(ctx, ticket)
 }
 
-// MultiNotifier fans out a newly created approval ticket to multiple notifiers.
-// Each notifier is invoked independently so one failing channel cannot block
-// delivery to others.
+// MultiNotifier fans out a newly created approval ticket to multiple notifiers
+// concurrently so one slow channel cannot delay delivery to other channels.
 type MultiNotifier struct {
 	Notifiers []Notifier
 }
 
 func (m *MultiNotifier) Notify(ctx context.Context, ticket Ticket) error {
-	if m == nil {
+	if m == nil || len(m.Notifiers) == 0 {
 		return nil
 	}
-	var errs []error
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
 	for _, n := range m.Notifiers {
 		if n == nil {
 			continue
 		}
-		if err := n.Notify(ctx, ticket); err != nil {
-			errs = append(errs, err)
-		}
+		wg.Add(1)
+		go func(target Notifier) {
+			defer wg.Done()
+			if err := target.Notify(ctx, ticket); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}(n)
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -173,7 +189,7 @@ type auditEmission struct {
 
 // Gate manages per-intent single-use human approvals. Unlike session-wide
 // domain/method approvals, every grant in Gate is cryptographically bound to
-// exactly one IntentHash and atomically consumed on first execution.
+// exactly one IntentHash and atomically consumed by at most ONE caller.
 type Gate struct {
 	mu                sync.Mutex
 	ttl               time.Duration
@@ -229,6 +245,8 @@ func NewGate(ttl time.Duration, mode string, notifier Notifier) *Gate {
 
 // EnableAsyncNotify starts a bounded background worker pool for outbound
 // approval notifications so slow webhooks/bots never stall proxy responses.
+// All WaitGroup counts are added under g.mu BEFORE unlocking so concurrent
+// Gate.Close() never races with WaitGroup.Add (fixes F-P1-01).
 func (g *Gate) EnableAsyncNotify(workers, queueSize int) {
 	if workers <= 0 {
 		workers = 2
@@ -248,10 +266,10 @@ func (g *Gate) EnableAsyncNotify(workers, queueSize int) {
 	g.notifyStop = stop
 	g.notifyCtx = nCtx
 	g.notifyCancel = nCancel
+	g.notifyWG.Add(workers)
 	g.mu.Unlock()
 
 	for i := 0; i < workers; i++ {
-		g.notifyWG.Add(1)
 		go func() {
 			defer g.notifyWG.Done()
 			for {
@@ -303,7 +321,7 @@ func (g *Gate) AddDecisionListener(fn DecisionListener) {
 
 // Close rejects new work, cancels all pending wait channels, and stops all
 // background notification workers (cancelling any in-flight outbound notify
-// requests). Safe for repeated calls.
+// requests). Safe for concurrent and repeated calls.
 func (g *Gate) Close() {
 	g.closeOnce.Do(func() {
 		now := g.now().UTC()
@@ -312,7 +330,7 @@ func (g *Gate) Close() {
 		var audits []auditEmission
 		var decided []Ticket
 		for _, t := range g.byID {
-			if t.Status == StatusPending {
+			if t.Status == StatusPending && !t.creating && !t.deciding {
 				if g.transitionPendingLocked(t, StatusCancelled, "gate shutting down", now) {
 					cp := *t
 					audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
@@ -377,6 +395,39 @@ func FormatAmountWithCurrency(amountDisplay, currency string) string {
 	return amountDisplay
 }
 
+// consumeApprovedLocked is the SINGLE authoritative grant consumption path.
+// Only the caller that successfully transitions StatusApproved -> StatusConsumed
+// receives nil error and execution ownership (fixes F-P0-01).
+func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, now time.Time) error {
+	if t == nil || t.creating {
+		return ErrTicketNotFound
+	}
+	switch t.Status {
+	case StatusApproved:
+		if now.After(t.ExpiresAt) {
+			t.Status = StatusExpired
+			ts := now
+			t.DecidedAt = &ts
+			t.Version++
+			return ErrGrantExpired
+		}
+		t.Status = StatusConsumed
+		ts := now
+		t.ConsumedAt = &ts
+		t.ConsumedByRequestID = reqID
+		t.Version++
+		return nil
+	case StatusConsumed:
+		return ErrGrantConsumed
+	case StatusDenied:
+		return ErrApprovalDenied
+	case StatusExpired, StatusCancelled:
+		return ErrGrantExpired
+	default:
+		return ErrGrantExpired
+	}
+}
+
 // Authorize checks for a valid unused single-use grant bound to req.IntentHash.
 // If req.ApprovalID is supplied and belongs to a DIFFERENT IntentHash, Authorize
 // fails closed with ErrIntentMismatch.
@@ -394,7 +445,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 	// 1. If caller explicitly passed X-WireFuse-Approval-ID, strictly verify binding!
 	if req.ApprovalID != "" {
 		t, ok := g.byID[req.ApprovalID]
-		if !ok {
+		if !ok || t.creating {
 			g.mu.Unlock()
 			emitAudits(sink, expiredAudits)
 			notifyListeners(listeners, expiredTickets)
@@ -407,35 +458,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			notifyListeners(listeners, expiredTickets)
 			return Outcome{Ticket: cp, Err: fmt.Errorf("%w: ticket %s bound to %s, request has %s", ErrIntentMismatch, t.ID, shortHash(t.IntentHash), shortHash(req.IntentHash))}
 		}
-		switch t.Status {
-		case StatusApproved:
-			t.Status = StatusConsumed
-			ts := now
-			t.DecidedAt = &ts
-			cp := *t
-			g.mu.Unlock()
-			emitAudits(sink, expiredAudits)
-			notifyListeners(listeners, expiredTickets)
-			return Outcome{Approved: true, Ticket: cp}
-		case StatusConsumed:
-			cp := *t
-			g.mu.Unlock()
-			emitAudits(sink, expiredAudits)
-			notifyListeners(listeners, expiredTickets)
-			return Outcome{Ticket: cp, Err: ErrGrantConsumed}
-		case StatusDenied:
-			cp := *t
-			g.mu.Unlock()
-			emitAudits(sink, expiredAudits)
-			notifyListeners(listeners, expiredTickets)
-			return Outcome{Ticket: cp, Err: ErrApprovalDenied}
-		case StatusExpired, StatusCancelled:
-			cp := *t
-			g.mu.Unlock()
-			emitAudits(sink, expiredAudits)
-			notifyListeners(listeners, expiredTickets)
-			return Outcome{Ticket: cp, Err: ErrGrantExpired}
-		case StatusPending:
+		if t.Status == StatusPending {
 			if g.mode == "async" {
 				cp := *t
 				g.mu.Unlock()
@@ -449,28 +472,39 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			g.mu.Unlock()
 			emitAudits(sink, expiredAudits)
 			notifyListeners(listeners, expiredTickets)
-			return g.waitForDecision(ctx, t.ID, ch, exp)
+			return g.waitForDecision(ctx, t.ID, req.RequestID, ch, exp)
 		}
+		err := g.consumeApprovedLocked(t, req.RequestID, now)
+		cp := *t
+		g.mu.Unlock()
+		emitAudits(sink, expiredAudits)
+		notifyListeners(listeners, expiredTickets)
+		if err != nil {
+			return Outcome{Ticket: cp, Err: err}
+		}
+		return Outcome{Approved: true, Ticket: cp}
 	}
 
 	// 2. Check for an existing unused Approved grant matching exact IntentHash.
 	for _, t := range g.byIntent[req.IntentHash] {
+		if t.creating {
+			continue
+		}
 		if t.Status == StatusApproved {
-			t.Status = StatusConsumed
-			ts := now
-			t.DecidedAt = &ts
-			cp := *t
-			g.mu.Unlock()
-			emitAudits(sink, expiredAudits)
-			notifyListeners(listeners, expiredTickets)
-			return Outcome{Approved: true, Ticket: cp}
+			if err := g.consumeApprovedLocked(t, req.RequestID, now); err == nil {
+				cp := *t
+				g.mu.Unlock()
+				emitAudits(sink, expiredAudits)
+				notifyListeners(listeners, expiredTickets)
+				return Outcome{Approved: true, Ticket: cp}
+			}
 		}
 	}
 
 	// 3. In async mode, deduplicate an already-pending ticket for the exact IntentHash.
 	if g.mode == "async" {
 		for _, t := range g.byIntent[req.IntentHash] {
-			if t.Status == StatusPending {
+			if !t.creating && t.Status == StatusPending {
 				cp := *t
 				g.mu.Unlock()
 				emitAudits(sink, expiredAudits)
@@ -488,7 +522,9 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		return Outcome{Err: ErrTooManyPending}
 	}
 
-	// 4. Mint a new pending ticket bound strictly to req.IntentHash.
+	// 4. Reserve ticket slot with creating=true so capacity is accounted for,
+	// while hiding the ticket from Approve/Deny/Get/ListPending until
+	// APPROVAL_CREATED audit is durably persisted (fixes F-P1-02).
 	ticket := &Ticket{
 		ID:            newTicketID(),
 		RequestID:     req.RequestID,
@@ -505,7 +541,9 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		Status:        StatusPending,
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(g.ttl),
+		Version:       1,
 		done:          make(chan struct{}),
+		creating:      true,
 	}
 	if g.mode == "hold" {
 		ticket.waiters = 1
@@ -513,22 +551,16 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 	g.byID[ticket.ID] = ticket
 	g.byIntent[ticket.IntentHash] = append(g.byIntent[ticket.IntentHash], ticket)
 	snapshot := *ticket
-	notifier := g.notifier
-	notifyCh := g.notifyCh
-	notifyStop := g.notifyStop
-	mode := g.mode
 	g.mu.Unlock()
 
 	emitAudits(sink, expiredAudits)
 	notifyListeners(listeners, expiredTickets)
 
-	// Persist APPROVAL_CREATED audit BEFORE publishing notification; fail closed if audit fails.
+	// Persist APPROVAL_CREATED audit BEFORE publishing the ticket to operators!
 	if sink != nil {
 		if err := sink("APPROVAL_CREATED", snapshot); err != nil {
 			g.mu.Lock()
-			if ticket.Status == StatusPending {
-				g.transitionPendingLocked(ticket, StatusCancelled, "audit persistence failed", g.now().UTC())
-			}
+			ticket.creating = false
 			if ticket.waiters > 0 {
 				ticket.waiters--
 			}
@@ -538,43 +570,64 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		}
 	}
 
+	// Publish ticket atomically (unless Gate closed while auditing creation).
+	g.mu.Lock()
+	ticket.creating = false
+	if g.closed {
+		if ticket.waiters > 0 {
+			ticket.waiters--
+		}
+		g.transitionPendingLocked(ticket, StatusCancelled, "gate shutting down", g.now().UTC())
+		cp := *ticket
+		g.mu.Unlock()
+		if sink != nil {
+			_ = sink("APPROVAL_CANCELLED", cp)
+		}
+		return Outcome{Ticket: cp, Err: ErrGateClosed}
+	}
+	snapshot = *ticket
+	notifier := g.notifier
+	notifyCh := g.notifyCh
+	notifyStop := g.notifyStop
+	mode := g.mode
+	g.mu.Unlock()
+
 	if notifier != nil {
 		g.dispatchNotification(ctx, notifier, notifyCh, notifyStop, snapshot)
 	}
 
 	if mode == "async" {
-		// Re-read current ticket state under lock so we never return a stale
-		// Pending snapshot if the ticket was decided or expired during Notify.
+		// Re-read current ticket state under lock. If approved during Notify,
+		// ONLY THIS caller gets Approved=true if consumeApprovedLocked succeeds;
+		// if another concurrent caller already consumed it, return ErrGrantConsumed!
+		nowAfter := g.now().UTC()
 		g.mu.Lock()
-		moreExpired, moreExpTickets := g.pruneLocked(g.now().UTC())
+		moreExpired, moreExpTickets := g.pruneLocked(nowAfter)
 		cur, ok := g.byID[ticket.ID]
-		var latest Ticket
-		if ok {
-			latest = *cur
-			if cur.Status == StatusApproved {
-				// Approved immediately during notification -> atomically consume single-use grant!
-				cur.Status = StatusConsumed
-				ts := g.now().UTC()
-				cur.DecidedAt = &ts
-				latest = *cur
-			}
+		if !ok {
+			g.mu.Unlock()
+			emitAudits(sink, moreExpired)
+			notifyListeners(listeners, moreExpTickets)
+			return Outcome{Err: ErrGrantExpired}
 		}
+		if cur.Status == StatusPending {
+			latest := *cur
+			g.mu.Unlock()
+			emitAudits(sink, moreExpired)
+			notifyListeners(listeners, moreExpTickets)
+			return Outcome{Pending: true, Ticket: latest}
+		}
+		consumeErr := g.consumeApprovedLocked(cur, req.RequestID, nowAfter)
+		latest := *cur
 		g.mu.Unlock()
 		emitAudits(sink, moreExpired)
 		notifyListeners(listeners, moreExpTickets)
-
-		if !ok || latest.Status == StatusExpired || latest.Status == StatusCancelled {
-			return Outcome{Ticket: latest, Err: ErrGrantExpired}
+		if consumeErr != nil {
+			return Outcome{Ticket: latest, Err: consumeErr}
 		}
-		if latest.Status == StatusDenied {
-			return Outcome{Ticket: latest, Err: ErrApprovalDenied}
-		}
-		if latest.Status == StatusConsumed {
-			return Outcome{Approved: true, Ticket: latest}
-		}
-		return Outcome{Pending: true, Ticket: latest}
+		return Outcome{Approved: true, Ticket: latest}
 	}
-	return g.waitForDecision(ctx, ticket.ID, ticket.done, ticket.ExpiresAt)
+	return g.waitForDecision(ctx, ticket.ID, req.RequestID, ticket.done, ticket.ExpiresAt)
 }
 
 func (g *Gate) dispatchNotification(ctx context.Context, notifier Notifier, notifyCh chan Ticket, notifyStop chan struct{}, snapshot Ticket) {
@@ -582,14 +635,12 @@ func (g *Gate) dispatchNotification(ctx context.Context, notifier Notifier, noti
 		_ = notifier.Notify(ctx, snapshot)
 		return
 	}
-	// Fast path: non-blocking enqueue.
 	select {
 	case notifyCh <- snapshot:
 		return
 	default:
 	}
 
-	// Queue temporarily full: wait briefly for worker drain instead of silently dropping!
 	grace := g.notifyEnqGrace
 	if grace <= 0 {
 		grace = 2 * time.Second
@@ -620,7 +671,7 @@ func (g *Gate) recordDroppedNotification(tk Ticket, err error) {
 	}
 }
 
-func (g *Gate) waitForDecision(ctx context.Context, id string, done <-chan struct{}, expiresAt time.Time) Outcome {
+func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-chan struct{}, expiresAt time.Time) Outcome {
 	defer func() {
 		g.mu.Lock()
 		if t, ok := g.byID[id]; ok && t.waiters > 0 {
@@ -645,7 +696,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id string, done <-chan struc
 		var decided []Ticket
 		var cp Ticket
 		if t, ok := g.byID[id]; ok {
-			if g.transitionPendingLocked(t, StatusExpired, "approval timed out", now) {
+			if !t.deciding && g.transitionPendingLocked(t, StatusExpired, "approval timed out", now) {
 				cp = *t
 				audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
 				decided = append(decided, cp)
@@ -661,6 +712,8 @@ func (g *Gate) waitForDecision(ctx context.Context, id string, done <-chan struc
 		if cp.Status == StatusExpired {
 			return Outcome{Ticket: cp, Err: ErrApprovalTimeout}
 		}
+		// If an operator decision was actively committing when the timer fired, wait briefly for it.
+		<-done
 	case <-ctx.Done():
 		now := g.now().UTC()
 		g.mu.Lock()
@@ -668,7 +721,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id string, done <-chan struc
 		var decided []Ticket
 		var cp Ticket
 		if t, ok := g.byID[id]; ok {
-			if g.transitionPendingLocked(t, StatusCancelled, "caller cancelled request", now) {
+			if !t.deciding && g.transitionPendingLocked(t, StatusCancelled, "caller cancelled request", now) {
 				cp = *t
 				audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
 				decided = append(decided, cp)
@@ -691,21 +744,15 @@ func (g *Gate) waitForDecision(ctx context.Context, id string, done <-chan struc
 	if !ok {
 		return Outcome{Err: ErrTicketNotFound}
 	}
-	switch t.Status {
-	case StatusApproved:
-		// Atomically consume immediately when resuming the held request so this
-		// approval can never be replayed by any second request.
-		t.Status = StatusConsumed
-		ts := now
-		t.DecidedAt = &ts
-		return Outcome{Approved: true, Ticket: *t}
-	case StatusDenied:
-		return Outcome{Ticket: *t, Err: ErrApprovalDenied}
-	case StatusCancelled:
+	if t.Status == StatusCancelled {
 		return Outcome{Ticket: *t, Err: context.Canceled}
-	default:
-		return Outcome{Ticket: *t, Err: ErrGrantExpired}
 	}
+	err := g.consumeApprovedLocked(t, reqID, now)
+	cp := *t
+	if err != nil {
+		return Outcome{Ticket: cp, Err: err}
+	}
+	return Outcome{Approved: true, Ticket: cp}
 }
 
 // Approve durably audits the approval decision BEFORE waking any waiting
@@ -734,7 +781,7 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 	listeners := append([]DecisionListener(nil), g.listeners...)
 
 	t, ok := g.byID[id]
-	if !ok {
+	if !ok || t.creating {
 		g.mu.Unlock()
 		emitAudits(sink, expiredAudits)
 		notifyListeners(listeners, expiredTickets)
@@ -752,9 +799,10 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 		g.mu.Unlock()
 		emitAudits(sink, expiredAudits)
 		notifyListeners(listeners, expiredTickets)
-		return cp, fmt.Errorf("hitl: ticket %s decision already in progress", id)
+		return cp, fmt.Errorf("%w: ticket %s", ErrDecisionInProgress, id)
 	}
-	// Reserve single-ticket decision slot and release global mutex BEFORE disk audit I/O.
+	// Reserve single-ticket decision slot (preventing concurrent expiration or
+	// duplicate decision while auditing outside g.mu).
 	t.deciding = true
 	candidate := *t
 	candidate.Status = next
@@ -763,6 +811,10 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 	}
 	ts := now
 	candidate.DecidedAt = &ts
+	if next == StatusApproved {
+		candidate.ApprovedAt = &ts
+	}
+	candidate.Version++
 	g.mu.Unlock()
 
 	emitAudits(sink, expiredAudits)
@@ -805,6 +857,10 @@ func (g *Gate) transitionPendingLocked(t *Ticket, next Status, note string, now 
 	}
 	ts := now
 	t.DecidedAt = &ts
+	if next == StatusApproved {
+		t.ApprovedAt = &ts
+	}
+	t.Version++
 	close(t.done)
 	return true
 }
@@ -817,8 +873,10 @@ func (g *Gate) Get(id string) (Ticket, bool) {
 	listeners := append([]DecisionListener(nil), g.listeners...)
 	t, ok := g.byID[id]
 	var cp Ticket
-	if ok {
+	if ok && !t.creating {
 		cp = *t
+	} else {
+		ok = false
 	}
 	g.mu.Unlock()
 	emitAudits(sink, audits)
@@ -826,7 +884,7 @@ func (g *Gate) Get(id string) (Ticket, bool) {
 	return cp, ok
 }
 
-// ListPending returns snapshots of all currently pending tickets.
+// ListPending returns snapshots of all currently pending (published) tickets.
 func (g *Gate) ListPending() []Ticket {
 	g.mu.Lock()
 	audits, expTickets := g.pruneLocked(g.now().UTC())
@@ -834,7 +892,7 @@ func (g *Gate) ListPending() []Ticket {
 	listeners := append([]DecisionListener(nil), g.listeners...)
 	var out []Ticket
 	for _, t := range g.byID {
-		if t.Status == StatusPending {
+		if !t.creating && t.Status == StatusPending {
 			out = append(out, *t)
 		}
 	}
@@ -881,9 +939,6 @@ func (g *Gate) effectiveMaxActiveLocked() int {
 	if eff <= 0 {
 		eff = defaultMaxActiveTickets
 	}
-	// If maxPending was lowered below defaultMaxActiveTickets without overriding
-	// maxActive explicitly, bound total active (pending + unconsumed approved)
-	// tickets to maxPending as well.
 	if g.maxPending > 0 && g.maxPending < eff && g.maxActive == defaultMaxActiveTickets {
 		eff = g.maxPending
 	}
@@ -896,6 +951,10 @@ func (g *Gate) pruneLocked(now time.Time) ([]auditEmission, []Ticket) {
 	var terminal []*Ticket
 
 	for _, t := range g.byID {
+		// Never expire or evict tickets actively being created or audited for decision (fixes F-P1-02).
+		if t.creating || t.deciding {
+			continue
+		}
 		if (t.Status == StatusPending || t.Status == StatusApproved) && now.After(t.ExpiresAt) {
 			if t.Status == StatusPending {
 				if g.transitionPendingLocked(t, StatusExpired, "approval expired", now) {
@@ -907,12 +966,13 @@ func (g *Gate) pruneLocked(now time.Time) ([]auditEmission, []Ticket) {
 				t.Status = StatusExpired
 				ts := now
 				t.DecidedAt = &ts
+				t.Version++
 				cp := *t
 				audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
 				expired = append(expired, cp)
 			}
 		}
-		if t.isTerminal() && t.waiters == 0 && !t.deciding {
+		if t.isTerminal() && t.waiters == 0 {
 			terminal = append(terminal, t)
 		}
 	}
@@ -987,8 +1047,6 @@ func notifyListeners(listeners []DecisionListener, tickets []Ticket) {
 // approvals and approve or deny individual tickets.
 func (g *Gate) AdminHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Serve embedded zero-dependency approval console HTML (all API calls
-		// inside the UI still require the Bearer token).
 		if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/ui") {
 			serveApprovalUI(w, r)
 			return
@@ -1144,4 +1202,29 @@ func sanitizeNote(note string) string {
 		sb.WriteRune(r)
 	}
 	return sb.String()
+}
+
+func truncateUTF8(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+func readBoundedHTTPBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds maximum limit of %d bytes", maxBytes)
+	}
+	return data, nil
 }

@@ -24,7 +24,7 @@ call_api() {
   shift
   echo "==> ${label}"
   # curl exits 0 for 4xx/5xx unless -f is passed, so network/TLS errors still fail loudly.
-  curl -sS -i --max-time 360 --cacert "${CA_CERT}" "$@"
+  curl -sS -i --max-time 420 --cacert "${CA_CERT}" "$@"
   echo -e "\n"
 }
 

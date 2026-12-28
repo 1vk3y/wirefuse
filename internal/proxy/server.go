@@ -45,6 +45,16 @@ type activeTunnel struct {
 	srv      *http.Server
 	conn     net.Conn
 	inFlight sync.WaitGroup
+	shutDone chan struct{}
+	shutOnce sync.Once
+}
+
+func (at *activeTunnel) markShutdownDone() {
+	at.shutOnce.Do(func() {
+		if at.shutDone != nil {
+			close(at.shutDone)
+		}
+	})
 }
 
 // Server is WireFuse's transparent HTTP_PROXY + HTTPS_PROXY (CONNECT MITM)
@@ -170,6 +180,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		shutWG.Add(1)
 		go func(at *activeTunnel) {
 			defer shutWG.Done()
+			defer at.markShutdownDone()
 			if err := at.srv.Shutdown(ctx); err != nil {
 				// Shutdown deadline expired before in-flight handler finished: force-close connection.
 				_ = at.conn.Close()
@@ -192,10 +203,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.tunnelsMu.Lock()
 		for t := range s.tunnels {
 			_ = t.conn.Close()
+			t.markShutdownDone()
 		}
 		s.tunnelsMu.Unlock()
 		errs = append(errs, ctx.Err())
-		<-done
+		// Bound post-force-close wait so Shutdown never hangs indefinitely if a
+		// misbehaving upstream ignores cancellation (fixes F-P1-03).
+		select {
+		case <-done:
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 
 	s.closeIdleFn()
@@ -291,7 +308,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Lock the tunnel's upstream target strictly to the original CONNECT
 	// host:port via closure so post-tunnel Host-header smuggling is impossible.
 	listener := newOneShotListener(tlsConn)
-	at := &activeTunnel{conn: tlsConn}
+	at := &activeTunnel{conn: tlsConn, shutDone: make(chan struct{})}
 	connClosed := make(chan struct{})
 	var closeConnSignalOnce sync.Once
 	signalConnClosed := func() {
@@ -321,13 +338,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() {
-		// Wait for all in-flight handlers AND HTTP server connection flush to
-		// complete before closing the underlying TLS connection so graceful
-		// Shutdown never truncates an active response in mid-flight!
+		// Wait for all in-flight handlers AND either graceful Server.Shutdown
+		// completion or connection close before closing the underlying TLS conn
+		// (eliminating the hardcoded 100ms delay while preventing response truncation).
 		at.inFlight.Wait()
-		select {
-		case <-connClosed:
-		case <-time.After(100 * time.Millisecond):
+		if s.closing.Load() {
+			<-at.shutDone
+		} else {
+			select {
+			case <-connClosed:
+			case <-at.shutDone:
+			}
 		}
 		_ = listener.Close()
 		_ = tlsConn.Close()
