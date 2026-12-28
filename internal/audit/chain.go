@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,11 +17,23 @@ import (
 // GenesisHash is the fixed predecessor hash for sequence #1 of every audit chain.
 const GenesisHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
+// maxAuditLineBytes enforces an identical line limit between writer and verifier.
+const maxAuditLineBytes = 4 * 1024 * 1024
+
+var (
+	// ErrClosed is returned when Record is called after Close.
+	ErrClosed = errors.New("audit: logger is closed")
+	// ErrBroken is returned once a write/sync error leaves on-disk chain state
+	// uncertain; callers must fail closed until the log is reopened and verified.
+	ErrBroken = errors.New("audit: logger entered fail-closed state after persistence error")
+)
+
 // Event is one immutable link in WireFuse's tamper-evident JSONL audit log.
 // Raw secret material must NEVER be placed in any field.
 type Event struct {
 	Seq            uint64 `json:"seq"`
 	Timestamp      string `json:"ts"`
+	RequestID      string `json:"request_id,omitempty"`
 	EventType      string `json:"event"`
 	Service        string `json:"service,omitempty"`
 	Method         string `json:"method,omitempty"`
@@ -34,6 +47,7 @@ type Event struct {
 	Reason         string `json:"reason,omitempty"`
 	HTTPStatus     int    `json:"http_status,omitempty"`
 	ApprovalID     string `json:"approval_id,omitempty"`
+	Note           string `json:"note,omitempty"`
 	SecretRedacted bool   `json:"secret_redacted,omitempty"`
 	PrevHash       string `json:"prev_hash"`
 	Hash           string `json:"hash"`
@@ -50,23 +64,36 @@ func ComputeHash(ev Event) (string, error) {
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
+type loggerMode int
+
+const (
+	modeMemory loggerMode = iota
+	modeFile
+)
+
 // ChainLogger appends hash-chained events to a local JSONL file (or memory-only
 // when path is empty).
 type ChainLogger struct {
-	mu       sync.Mutex
-	path     string
-	file     *os.File
-	lastSeq  uint64
-	lastHash string
-	mem      []Event
+	mu        sync.Mutex
+	mode      loggerMode
+	path      string
+	file      *os.File
+	closed    bool
+	brokenErr error
+	lastSeq   uint64
+	lastHash  string
+	mem       []Event
 }
 
 // Open opens or creates a tamper-evident JSONL audit log. If an existing log is
-// present, Open verifies its entire chain before appending and fails closed on
-// any detected corruption.
+// present, Open verifies its entire chain and trailing newline boundary before
+// appending and fails closed on any detected corruption.
 func Open(path string) (*ChainLogger, error) {
 	if path == "" {
-		return &ChainLogger{lastHash: GenesisHash}, nil
+		return &ChainLogger{
+			mode:     modeMemory,
+			lastHash: GenesisHash,
+		}, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("audit: create dir: %w", err)
@@ -74,10 +101,15 @@ func Open(path string) (*ChainLogger, error) {
 
 	var lastSeq uint64
 	lastHash := GenesisHash
-	if _, err := os.Stat(path); err == nil {
+	if info, err := os.Stat(path); err == nil {
 		rep, verr := VerifyFile(path)
 		if verr != nil {
 			return nil, fmt.Errorf("audit: existing log failed integrity check: %w", verr)
+		}
+		if info.Size() > 0 {
+			if err := verifyTrailingNewline(path, info.Size()); err != nil {
+				return nil, err
+			}
 		}
 		lastSeq = rep.Count
 		lastHash = rep.HeadHash
@@ -90,6 +122,7 @@ func Open(path string) (*ChainLogger, error) {
 		return nil, fmt.Errorf("audit: open log: %w", err)
 	}
 	return &ChainLogger{
+		mode:     modeFile,
 		path:     path,
 		file:     f,
 		lastSeq:  lastSeq,
@@ -97,14 +130,38 @@ func Open(path string) (*ChainLogger, error) {
 	}, nil
 }
 
+func verifyTrailingNewline(path string, size int64) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("audit: open for newline check: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	var buf [1]byte
+	if _, err := f.ReadAt(buf[:], size-1); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("audit: read trailing byte: %w", err)
+	}
+	if buf[0] != '\n' {
+		return fmt.Errorf("audit: existing log %s is missing trailing newline (refusing to corrupt JSONL on append)", path)
+	}
+	return nil
+}
+
 // Record assigns the next sequence number, links PrevHash, computes Hash, and
-// durably flushes the record.
+// durably flushes the record. Fails closed if the logger is closed or entered a
+// broken state after a prior persistence failure.
 func (l *ChainLogger) Record(ev Event) (Event, error) {
 	if l == nil {
 		return ev, nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.closed {
+		return Event{}, ErrClosed
+	}
+	if l.brokenErr != nil {
+		return Event{}, fmt.Errorf("%w: %v", ErrBroken, l.brokenErr)
+	}
 
 	ev.Seq = l.lastSeq + 1
 	if ev.Timestamp == "" {
@@ -117,17 +174,26 @@ func (l *ChainLogger) Record(ev Event) (Event, error) {
 	}
 	ev.Hash = hash
 
-	if l.file != nil {
+	if l.mode == modeFile {
+		if l.file == nil {
+			l.brokenErr = errors.New("file handle missing")
+			return Event{}, fmt.Errorf("%w: %v", ErrBroken, l.brokenErr)
+		}
 		line, err := json.Marshal(ev)
 		if err != nil {
 			return Event{}, fmt.Errorf("audit: marshal event: %w", err)
 		}
+		if len(line)+1 > maxAuditLineBytes {
+			return Event{}, fmt.Errorf("audit: event line length %d exceeds max %d bytes", len(line)+1, maxAuditLineBytes)
+		}
 		line = append(line, '\n')
 		if _, err := l.file.Write(line); err != nil {
-			return Event{}, fmt.Errorf("audit: write event: %w", err)
+			l.brokenErr = fmt.Errorf("write event: %w", err)
+			return Event{}, fmt.Errorf("audit: %w", l.brokenErr)
 		}
 		if err := l.file.Sync(); err != nil {
-			return Event{}, fmt.Errorf("audit: sync event: %w", err)
+			l.brokenErr = fmt.Errorf("sync event: %w", err)
+			return Event{}, fmt.Errorf("audit: %w", l.brokenErr)
 		}
 	} else {
 		l.mem = append(l.mem, ev)
@@ -138,16 +204,26 @@ func (l *ChainLogger) Record(ev Event) (Event, error) {
 	return ev, nil
 }
 
-// Close flushes and closes the underlying audit file.
+// Close flushes and closes the underlying audit file. Safe for concurrent and
+// repeated calls; subsequent Record calls return ErrClosed instead of silently
+// degrading into memory-only mode.
 func (l *ChainLogger) Close() error {
-	if l == nil || l.file == nil {
+	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	err := l.file.Close()
+
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	if l.mode != modeFile || l.file == nil {
+		return nil
+	}
+	f := l.file
 	l.file = nil
-	return err
+	return f.Close()
 }
 
 // Head returns the current sequence count and head hash.
@@ -187,7 +263,7 @@ func VerifyFile(path string) (VerifyReport, error) {
 	defer func() { _ = f.Close() }()
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxAuditLineBytes)
 
 	var expectedSeq uint64 = 1
 	prevHash := GenesisHash

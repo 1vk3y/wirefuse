@@ -1,0 +1,316 @@
+package policy
+
+import (
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStrictJSONRejectsDuplicateAndCaseConflictingKeys(t *testing.T) {
+	cfg := &ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to", Currency: "currency"}
+
+	badPayloads := map[string]string{
+		"duplicate_amount":       `{"amount":9999999,"amount":10,"to":"vendor_ok"}`,
+		"case_conflicting_amt":   `{"Amount":9999999,"amount":10,"to":"vendor_ok"}`,
+		"case_conflicting_payee": `{"to":"vendor_ok","To":"attacker_666","amount":10}`,
+		"nested_duplicate":       `{"meta":{"k":1,"K":2},"amount":10,"to":"vendor_ok"}`,
+		"non_string_payee":       `{"amount":10,"to":["vendor_ok"]}`,
+		"control_char_payee":     "{\"amount\":10,\"to\":\"vendor_ok\\u0000\"}",
+		"trailing_garbage":       `{"amount":10,"to":"vendor_ok"}{"extra":1}`,
+	}
+	for name, body := range badPayloads {
+		if _, err := ExtractAndHash("POST", "api.bank.test", "/v1/transfer", "", []byte(body), cfg); err == nil {
+			t.Fatalf("case %s: expected strict JSON parser to reject payload %s", name, body)
+		}
+	}
+
+	// Clean payload yields deterministic canonical JSON body.
+	intent, err := ExtractAndHash("POST", "api.bank.test", "/v1/transfer", "", []byte(`{ "to" : "vendor_ok" , "amount" : 50.25 }`), cfg)
+	if err != nil {
+		t.Fatalf("valid JSON failed: %v", err)
+	}
+	if string(intent.CanonicalBody) != `{"amount":50.25,"to":"vendor_ok"}` {
+		t.Fatalf("unexpected canonical JSON: %s", string(intent.CanonicalBody))
+	}
+}
+
+func TestFormHPPAndQueryBodyConflictRejected(t *testing.T) {
+	cfg := &ExtractConfig{Format: "form", Amount: "amount", AmountScale: 1, Payee: "charge", Currency: "currency"}
+
+	if _, err := ExtractAndHash("POST", "api.stripe.com", "/v1/refunds", "", []byte("charge=ch_1&amount=100&currency=USD&currency=EUR"), cfg); err == nil {
+		t.Fatal("expected duplicate form currency parameter to be rejected")
+	}
+	if _, err := ExtractAndHash("POST", "api.stripe.com", "/v1/refunds", "amount=9999999", []byte("charge=ch_1&amount=100"), cfg); err == nil {
+		t.Fatal("expected conflicting query amount alongside body extraction to be rejected")
+	}
+}
+
+func TestPathTraversalAndSchemePortLocking(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	cfg := &Config{
+		Version: 1,
+		Services: []ServiceRule{
+			{
+				Name:       "bank",
+				Host:       "api.bank.example.com",
+				PathPrefix: "/v1/transfer",
+				Methods:    []string{"POST"},
+				Inject:     InjectConfig{Headers: map[string]string{"Authorization": "Bearer {{VAULT:KEY}}"}},
+				Extract:    &ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      GuardrailRules{AutoAllowMax: i64(10000)},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	st, _ := OpenState("")
+	eng := NewEngine(cfg, st)
+
+	// Path traversal variants must be denied with PATH_INVALID.
+	traversalCases := []struct {
+		path    string
+		rawPath string
+	}{
+		{"/v1/transfer/../admin", ""},
+		{"/v1/transfer/./secret", ""},
+		{"//v1/transfer", ""},
+		{"/v1/transfer\\admin", ""},
+		{"/v1/transfer/ok", "/v1/transfer%2f..%2fadmin"},
+		{"/v1/transfer/ok", "/v1/transfer/%2e%2e/admin"},
+	}
+	for _, tc := range traversalCases {
+		res := eng.EvaluateRequest(EvalInput{
+			Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true,
+			Path: tc.path, RawPath: tc.rawPath, Body: []byte(`{"to":"vendor_ok","amount":10}`),
+		})
+		if res.Decision != DecisionDeny || res.ReasonCode != "PATH_INVALID" {
+			t.Fatalf("path (%q, %q): expected PATH_INVALID, got %+v", tc.path, tc.rawPath, res)
+		}
+	}
+
+	// Cleartext HTTP downgrade on protected service must be denied.
+	resHTTP := eng.EvaluateRequest(EvalInput{
+		Method: "POST", Host: "api.bank.example.com", Port: 80, UseTLS: false,
+		Path: "/v1/transfer", Body: []byte(`{"to":"vendor_ok","amount":10}`),
+	})
+	if resHTTP.Decision != DecisionDeny || resHTTP.ReasonCode != "INSECURE_SCHEME_DENIED" {
+		t.Fatalf("expected INSECURE_SCHEME_DENIED on cleartext HTTP, got %+v", resHTTP)
+	}
+
+	// Omitted port locks HTTPS to 443 -> non-443 port must not match.
+	resPort := eng.EvaluateRequest(EvalInput{
+		Method: "POST", Host: "api.bank.example.com", Port: 8443, UseTLS: true,
+		Path: "/v1/transfer", Body: []byte(`{"to":"vendor_ok","amount":10}`),
+	})
+	if resPort.Decision != DecisionDeny || resPort.ReasonCode != "EGRESS_DENIED" {
+		t.Fatalf("expected EGRESS_DENIED on non-443 port when port omitted, got %+v", resPort)
+	}
+}
+
+func TestDailyLimitZeroAndCheckedOverflow(t *testing.T) {
+	st, err := OpenState("")
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+
+	// Explicit daily_limit=0 freezes all spend (fail-closed, NEVER unlimited!).
+	if _, _, ok, err := st.ReserveDailySpend("bank", "req_1", 1, 0); err != nil || ok {
+		t.Fatalf("expected daily_limit=0 to deny $0.01 spend, got ok=%v err=%v", ok, err)
+	}
+
+	// Checked int64 overflow protection.
+	if _, _, ok, err := st.ReserveDailySpend("bank", "req_2", math.MaxInt64-5, math.MaxInt64); err != nil || !ok {
+		t.Fatalf("expected large initial reserve to succeed: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err := st.ReserveDailySpend("bank", "req_3", 10, math.MaxInt64); !errors.Is(err, ErrAmountOverflow) || ok {
+		t.Fatalf("expected ErrAmountOverflow on int64 wraparound, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestStatePersistenceFailureDoesNotDivergeMemoryAndSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	st, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+
+	// Record 1 velocity hit and 1 spend entry, then verify restart restores BOTH.
+	ok, err := st.CheckAndRecordVelocity("bank", 2)
+	if err != nil || !ok {
+		t.Fatalf("velocity 1: ok=%v err=%v", ok, err)
+	}
+	resID, _, ok, err := st.ReserveDailySpend("bank", "req_a", 1000, 5000)
+	if err != nil || !ok {
+		t.Fatalf("reserve 1: ok=%v err=%v", ok, err)
+	}
+	if err := st.MarkDispatched("bank", resID); err != nil {
+		t.Fatalf("MarkDispatched: %v", err)
+	}
+	// Dispatched entry MUST NOT be releasable!
+	if err := st.ReleaseSpend("bank", resID); !errors.Is(err, ErrSpendCannotRelease) {
+		t.Fatalf("expected ErrSpendCannotRelease for DISPATCHING entry, got %v", err)
+	}
+
+	// Reopen from disk -> both velocity count (1/2) and spend (1000) must be restored!
+	st2, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("reopen OpenState: %v", err)
+	}
+	if got := st2.DailySpendSnapshot("bank"); got != 1000 {
+		t.Fatalf("expected restored spend 1000, got %d", got)
+	}
+	if ok, err := st2.CheckAndRecordVelocity("bank", 2); err != nil || !ok {
+		t.Fatalf("expected 2nd velocity request to pass (2/2), got ok=%v err=%v", ok, err)
+	}
+	if ok, err := st2.CheckAndRecordVelocity("bank", 2); err != nil || ok {
+		t.Fatalf("expected 3rd velocity request to be rate-limited after restart, got ok=%v err=%v", ok, err)
+	}
+
+	// Simulate persistence failure by pointing statePath to a non-existent nested read-only dir.
+	roDir := filepath.Join(dir, "readonly")
+	if err := os.Mkdir(roDir, 0o500); err != nil {
+		t.Fatalf("mkdir ro: %v", err)
+	}
+	defer func() { _ = os.Chmod(roDir, 0o700) }()
+
+	st2.path = filepath.Join(roDir, "state.json")
+	before := st2.DailySpendSnapshot("bank")
+	if _, _, ok, err := st2.ReserveDailySpend("bank", "req_fail", 500, 5000); err == nil || ok {
+		t.Fatalf("expected persistence error on read-only dir, got ok=%v err=%v", ok, err)
+	}
+	if after := st2.DailySpendSnapshot("bank"); after != before {
+		t.Fatalf("memory diverged from disk on persistence failure: before=%d after=%d", before, after)
+	}
+}
+
+func TestMultiMethodSameRouteAndStrictYAMLValidation(t *testing.T) {
+	// Two services sharing host + path_prefix with disjoint methods (GET vs POST).
+	validYAML := `
+version: 1
+services:
+  - name: transfers-read
+    host: api.bank.example.com
+    path_prefix: /v1/transfers
+    methods: ["GET"]
+  - name: transfers-create
+    host: api.bank.example.com
+    path_prefix: /v1/transfers
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: amount
+      amount_scale: 100
+      payee: to
+    rules:
+      auto_allow_max: 10000
+`
+	cfg, err := Parse([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("Parse disjoint-method routes: %v", err)
+	}
+	st, _ := OpenState("")
+	eng := NewEngine(cfg, st)
+	resPost := eng.EvaluateRequest(EvalInput{
+		Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true,
+		Path: "/v1/transfers", Body: []byte(`{"to":"vendor_ok","amount":50}`),
+	})
+	if resPost.Decision != DecisionAllow || resPost.Service == nil || resPost.Service.Name != "transfers-create" {
+		t.Fatalf("expected POST to match transfers-create, got %+v", resPost)
+	}
+
+	// Reject multi-document YAML.
+	multiDoc := validYAML + "\n---\nversion: 1\nservices: []\n"
+	if _, err := Parse([]byte(multiDoc)); err == nil {
+		t.Fatal("expected Parse to reject multi-document YAML")
+	}
+
+	// Reject body_substitution without allowed_secrets.
+	unscopedBodySub := `
+version: 1
+secrets:
+  K1:
+    from_env: ENV_K1
+services:
+  - name: bad-sub
+    host: api.example.com
+    methods: ["POST"]
+    inject:
+      body_substitution: true
+`
+	if _, err := Parse([]byte(unscopedBodySub)); err == nil {
+		t.Fatal("expected Parse to reject body_substitution without allowed_secrets")
+	}
+
+	// Reject undeclared secret reference in headers.
+	danglingRef := `
+version: 1
+secrets:
+  K1:
+    from_env: ENV_K1
+services:
+  - name: bad-ref
+    host: api.example.com
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:UNKNOWN_KEY}}"
+`
+	if _, err := Parse([]byte(danglingRef)); err == nil {
+		t.Fatal("expected Parse to reject undeclared secret reference")
+	}
+
+	// Reject inverted thresholds (auto_allow_max > hard_deny_above).
+	badThresholds := `
+version: 1
+services:
+  - name: bad-thresh
+    host: api.example.com
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: amount
+    rules:
+      auto_allow_max: 50000
+      hard_deny_above: 10000
+`
+	if _, err := Parse([]byte(badThresholds)); err == nil {
+		t.Fatal("expected Parse to reject auto_allow_max > hard_deny_above")
+	}
+}
+
+func TestStripeExampleDisplaysHumanAmountAndCurrency(t *testing.T) {
+	cfg, err := LoadFile(filepath.Join("..", "..", "examples", "policy.bank-and-stripe.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFile example: %v", err)
+	}
+	st, _ := OpenState("")
+	st.now = func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }
+	eng := NewEngine(cfg, st)
+
+	res := eng.EvaluateRequest(EvalInput{
+		Method: "POST", Host: "api.stripe.com", Port: 443, UseTLS: true,
+		Path: "/v1/refunds", Body: []byte("charge=ch_001&amount=25000"),
+	})
+	if res.Decision != DecisionEscalate || res.Intent == nil {
+		t.Fatalf("expected escalate for $250 stripe refund, got %+v", res)
+	}
+	if res.Intent.Currency != "USD" || !strings.Contains(res.Intent.AmountDisplay, "250.00") || !strings.Contains(res.Intent.AmountDisplay, "25000 minor") {
+		t.Fatalf("unexpected Stripe display formatting: currency=%q display=%q", res.Intent.Currency, res.Intent.AmountDisplay)
+	}
+
+	// $800 exceeds the $500 daily_limit in the example policy and formats both limit & request cleanly.
+	resOver := eng.EvaluateRequest(EvalInput{
+		Method: "POST", Host: "api.stripe.com", Port: 443, UseTLS: true,
+		Path: "/v1/refunds", Body: []byte("charge=ch_001&amount=80000"),
+	})
+	if resOver.Decision != DecisionDeny || resOver.ReasonCode != "DAILY_LIMIT_EXCEEDED" || !strings.Contains(resOver.Message, "800.00") {
+		t.Fatalf("expected DAILY_LIMIT_EXCEEDED with formatted display for $800, got %+v", resOver)
+	}
+}

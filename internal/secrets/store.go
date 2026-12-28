@@ -9,7 +9,13 @@ import (
 	"strings"
 )
 
-var placeholderRE = regexp.MustCompile(`\{\{VAULT:([A-Z][A-Z0-9_]*)\}\}`)
+var (
+	placeholderRE = regexp.MustCompile(`\{\{VAULT:([A-Z][A-Z0-9_]*)\}\}`)
+
+	// ErrSecretNotAllowed is returned when a template references a secret key
+	// outside the service's explicitly permitted secret scope.
+	ErrSecretNotAllowed = errors.New("secrets: referenced secret key is not permitted for this service")
+)
 
 // Spec declares where a secret is loaded from. Exactly one source must be set.
 type Spec struct {
@@ -20,7 +26,8 @@ type Spec struct {
 // Store holds real upstream credentials strictly inside the WireFuse process.
 // Agents only ever see placeholders such as {{VAULT:BANK_H2H_TOKEN}}.
 type Store struct {
-	values map[string]string
+	values   map[string]string
+	redactor *Redactor
 }
 
 // NewFromMap constructs a Store from an explicit map (used by tests and demo).
@@ -31,7 +38,9 @@ func NewFromMap(m map[string]string) *Store {
 			cp[k] = v
 		}
 	}
-	return &Store{values: cp}
+	st := &Store{values: cp}
+	st.redactor = NewRedactor(st.AllValues())
+	return st
 }
 
 // Load reads secrets from environment variables or mode-0600 files.
@@ -67,7 +76,9 @@ func Load(specs map[string]Spec) (*Store, error) {
 		}
 		vals[name] = val
 	}
-	return &Store{values: vals}, nil
+	st := &Store{values: vals}
+	st.redactor = NewRedactor(st.AllValues())
+	return st, nil
 }
 
 // Resolve fetches a secret by key name.
@@ -79,9 +90,25 @@ func (s *Store) Resolve(key string) (string, bool) {
 	return v, ok
 }
 
+// Redactor returns the precompiled immutable Redactor covering all loaded secrets.
+func (s *Store) Redactor() *Redactor {
+	if s == nil {
+		return nil
+	}
+	return s.redactor
+}
+
 // RenderTemplate substitutes every {{VAULT:KEY}} placeholder in tmpl.
 // It returns the rendered string and the list of secret values injected.
 func (s *Store) RenderTemplate(tmpl string) (string, []string, error) {
+	return s.RenderTemplateScoped(tmpl, nil)
+}
+
+// RenderTemplateScoped substitutes every {{VAULT:KEY}} placeholder in tmpl
+// while enforcing that every referenced key is present in allowed (when allowed
+// is non-nil). Used to prevent cross-service secret exfiltration in body
+// substitution.
+func (s *Store) RenderTemplateScoped(tmpl string, allowed map[string]struct{}) (string, []string, error) {
 	if s == nil {
 		if placeholderRE.MatchString(tmpl) {
 			return "", nil, errors.New("secrets: store is nil")
@@ -90,19 +117,30 @@ func (s *Store) RenderTemplate(tmpl string) (string, []string, error) {
 	}
 	var injected []string
 	var missing []string
+	var forbidden []string
 	rendered := placeholderRE.ReplaceAllStringFunc(tmpl, func(match string) string {
 		sub := placeholderRE.FindStringSubmatch(match)
 		if len(sub) != 2 {
 			return match
 		}
-		val, ok := s.values[sub[1]]
+		key := sub[1]
+		if allowed != nil {
+			if _, permitted := allowed[key]; !permitted {
+				forbidden = append(forbidden, key)
+				return match
+			}
+		}
+		val, ok := s.values[key]
 		if !ok {
-			missing = append(missing, sub[1])
+			missing = append(missing, key)
 			return match
 		}
 		injected = append(injected, val)
 		return val
 	})
+	if len(forbidden) > 0 {
+		return "", nil, fmt.Errorf("%w: %s", ErrSecretNotAllowed, strings.Join(forbidden, ", "))
+	}
 	if len(missing) > 0 {
 		return "", nil, fmt.Errorf("secrets: missing secret key(s): %s", strings.Join(missing, ", "))
 	}
@@ -127,4 +165,24 @@ func (s *Store) AllValues() []string {
 // ContainsPlaceholder reports whether s contains a {{VAULT:...}} token.
 func ContainsPlaceholder(s string) bool {
 	return placeholderRE.MatchString(s)
+}
+
+// PlaceholderKeys returns the deduplicated list of {{VAULT:KEY}} names in s.
+func PlaceholderKeys(s string) []string {
+	matches := placeholderRE.FindAllStringSubmatch(s, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) != 2 {
+			continue
+		}
+		if _, ok := seen[m[1]]; !ok {
+			seen[m[1]] = struct{}{}
+			out = append(out, m[1])
+		}
+	}
+	return out
 }

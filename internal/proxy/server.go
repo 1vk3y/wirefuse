@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wirefuse/wirefuse/internal/audit"
@@ -18,6 +21,8 @@ import (
 	"github.com/wirefuse/wirefuse/internal/policy"
 	"github.com/wirefuse/wirefuse/internal/secrets"
 )
+
+const defaultUpstreamTimeout = 90 * time.Second
 
 // Options configures a transparent WireFuse MITM proxy instance.
 type Options struct {
@@ -28,20 +33,34 @@ type Options struct {
 	Audit                *audit.ChainLogger
 	Logger               *slog.Logger
 	AllowPrivateUpstream bool
-	UpstreamTLSConfig    *tls.Config // optional override (e.g. trusting mock TLS certs in demo/tests)
+	UpstreamTLSConfig    *tls.Config       // optional override (e.g. trusting mock TLS certs in demo/tests)
+	UpstreamRoundTripper http.RoundTripper // optional override for fault-injection tests
+	UpstreamTimeout      time.Duration     // end-to-end upstream send + response body budget (default 90s)
+}
+
+type activeTunnel struct {
+	srv  *http.Server
+	conn net.Conn
 }
 
 // Server is WireFuse's transparent HTTP_PROXY + HTTPS_PROXY (CONNECT MITM)
 // outbound payment/action firewall.
 type Server struct {
-	ca         *ca.CA
-	engine     *policy.Engine
-	secrets    *secrets.Store
-	gate       *hitl.Gate
-	audit      *audit.ChainLogger
-	logger     *slog.Logger
-	upstream   *http.Transport
-	httpServer *http.Server
+	ca              *ca.CA
+	engine          *policy.Engine
+	secrets         *secrets.Store
+	gate            *hitl.Gate
+	audit           *audit.ChainLogger
+	logger          *slog.Logger
+	upstream        http.RoundTripper
+	closeIdleFn     func()
+	upstreamTimeout time.Duration
+	httpServer      *http.Server
+
+	closing   atomic.Bool
+	tunnelsMu sync.Mutex
+	tunnels   map[*activeTunnel]struct{}
+	tunnelWG  sync.WaitGroup
 }
 
 // New constructs a Server bound to addr (not yet listening).
@@ -50,33 +69,53 @@ func New(addr string, opts Options) *Server {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	tlsCfg := opts.UpstreamTLSConfig
-	if tlsCfg == nil {
-		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	var rt http.RoundTripper
+	var closeIdle func()
+	if opts.UpstreamRoundTripper != nil {
+		rt = opts.UpstreamRoundTripper
+		closeIdle = func() {}
+	} else {
+		tlsCfg := opts.UpstreamTLSConfig
+		if tlsCfg == nil {
+			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		tr := &http.Transport{
+			DialContext:           SafeDialContext(opts.AllowPrivateUpstream),
+			TLSClientConfig:       tlsCfg,
+			ForceAttemptHTTP2:     false,
+			DisableCompression:    true, // WireFuse controls decoding and size caps in one place.
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+		}
+		rt = tr
+		closeIdle = tr.CloseIdleConnections
 	}
-	upstream := &http.Transport{
-		DialContext:           SafeDialContext(opts.AllowPrivateUpstream),
-		TLSClientConfig:       tlsCfg,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
+
+	upTimeout := opts.UpstreamTimeout
+	if upTimeout <= 0 {
+		upTimeout = defaultUpstreamTimeout
 	}
 
 	s := &Server{
-		ca:       opts.CA,
-		engine:   opts.Engine,
-		secrets:  opts.Secrets,
-		gate:     opts.Gate,
-		audit:    opts.Audit,
-		logger:   logger,
-		upstream: upstream,
+		ca:              opts.CA,
+		engine:          opts.Engine,
+		secrets:         opts.Secrets,
+		gate:            opts.Gate,
+		audit:           opts.Audit,
+		logger:          logger,
+		upstream:        rt,
+		closeIdleFn:     closeIdle,
+		upstreamTimeout: upTimeout,
+		tunnels:         make(map[*activeTunnel]struct{}),
 	}
 	s.httpServer = &http.Server{
 		Addr:              addr,
 		Handler:           http.HandlerFunc(s.dispatch),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	return s
 }
@@ -95,13 +134,64 @@ func (s *Server) Serve(ln net.Listener) error {
 	return s.httpServer.Serve(ln)
 }
 
-// Shutdown gracefully stops the proxy listener and idle upstream pools.
+// ActiveTunnels returns the number of currently active hijacked CONNECT tunnels.
+func (s *Server) ActiveTunnels() int {
+	s.tunnelsMu.Lock()
+	defer s.tunnelsMu.Unlock()
+	return len(s.tunnels)
+}
+
+// Shutdown gracefully stops the proxy listener, drains all hijacked CONNECT
+// tunnels (force-closing any remaining tunnels once ctx expires), and closes
+// idle upstream pools so callers may safely close audit/state stores afterward.
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.upstream.CloseIdleConnections()
-	return s.httpServer.Shutdown(ctx)
+	s.closing.Store(true)
+	outerErr := s.httpServer.Shutdown(ctx)
+
+	s.tunnelsMu.Lock()
+	snapshot := make([]*activeTunnel, 0, len(s.tunnels))
+	for t := range s.tunnels {
+		snapshot = append(snapshot, t)
+	}
+	s.tunnelsMu.Unlock()
+
+	var shutWG sync.WaitGroup
+	for _, t := range snapshot {
+		shutWG.Add(1)
+		go func(at *activeTunnel) {
+			defer shutWG.Done()
+			if err := at.srv.Shutdown(ctx); err != nil {
+				_ = at.conn.Close()
+			}
+		}(t)
+	}
+	shutWG.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		s.tunnelWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		s.tunnelsMu.Lock()
+		for t := range s.tunnels {
+			_ = t.conn.Close()
+		}
+		s.tunnelsMu.Unlock()
+		<-done
+	}
+
+	s.closeIdleFn()
+	return outerErr
 }
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	if s.closing.Load() {
+		writeJSONError(w, http.StatusServiceUnavailable, "PROXY_SHUTTING_DOWN", "WireFuse proxy is shutting down", "")
+		return
+	}
 	if r.Method == http.MethodConnect {
 		s.handleConnect(w, r)
 		return
@@ -114,13 +204,13 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
-	host := strings.ToLower(r.URL.Hostname())
+	host := strings.ToLower(strings.TrimSpace(r.URL.Hostname()))
 	portStr := r.URL.Port()
 	if portStr == "" {
 		portStr = "80"
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || host == "" {
+	if err != nil || host == "" || port < 1 || port > 65535 {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_TARGET", "invalid forward-proxy host or port", "")
 		return
 	}
@@ -141,6 +231,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "invalid host or port in CONNECT target", "")
 		return
 	}
+	canonicalTarget := net.JoinHostPort(host, portStr)
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -157,15 +248,19 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce strict SNI == CONNECT host matching so untrusted clients cannot
+	// coerce the local Root CA into minting leaf certificates for arbitrary
+	// unrelated domains or poisoning the leaf LRU cache.
 	tlsConf := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := hello.ServerName
-			if name == "" {
-				name = host
+			sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hello.ServerName), "."))
+			expected := strings.TrimSuffix(host, ".")
+			if sni != "" && sni != expected {
+				return nil, fmt.Errorf("proxy: TLS SNI %q does not match CONNECT host %q", hello.ServerName, host)
 			}
-			return s.ca.MintLeaf(name)
+			return s.ca.MintLeaf(host)
 		},
 	}
 
@@ -183,7 +278,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	listener := newOneShotListener(tlsConn)
 	tunnelSrv := &http.Server{
 		Handler: http.HandlerFunc(func(tw http.ResponseWriter, tr *http.Request) {
-			s.handlePipeline(tw, tr, target, host, port, true)
+			s.handlePipeline(tw, tr, canonicalTarget, host, port, true)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
@@ -194,13 +289,44 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 	}
+
+	at := &activeTunnel{srv: tunnelSrv, conn: tlsConn}
+	if !s.registerTunnel(at) {
+		_ = tlsConn.Close()
+		return
+	}
+	defer func() {
+		_ = listener.Close()
+		_ = tlsConn.Close()
+		s.unregisterTunnel(at)
+	}()
+
 	_ = tunnelSrv.Serve(listener)
 }
 
+func (s *Server) registerTunnel(at *activeTunnel) bool {
+	s.tunnelsMu.Lock()
+	defer s.tunnelsMu.Unlock()
+	if s.closing.Load() {
+		return false
+	}
+	s.tunnels[at] = struct{}{}
+	s.tunnelWG.Add(1)
+	return true
+}
+
+func (s *Server) unregisterTunnel(at *activeTunnel) {
+	s.tunnelsMu.Lock()
+	delete(s.tunnels, at)
+	s.tunnelsMu.Unlock()
+	s.tunnelWG.Done()
+}
+
 type oneShotListener struct {
-	conn   net.Conn
-	yield  chan net.Conn
-	closed chan struct{}
+	conn      net.Conn
+	yield     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func newOneShotListener(c net.Conn) *oneShotListener {
@@ -225,11 +351,9 @@ func (l *oneShotListener) Accept() (net.Conn, error) {
 }
 
 func (l *oneShotListener) Close() error {
-	select {
-	case <-l.closed:
-	default:
+	l.closeOnce.Do(func() {
 		close(l.closed)
-	}
+	})
 	return nil
 }
 

@@ -1,9 +1,11 @@
 package audit
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -53,5 +55,82 @@ func TestAuditChainResumeAndTamperDetection(t *testing.T) {
 	}
 	if _, err := Open(path); err == nil {
 		t.Fatal("expected Open to fail closed on tampered audit log")
+	}
+}
+
+func TestAuditConcurrentCloseNoRaceAndRejectsPostCloseRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := l.Record(Event{EventType: "REQUEST_ALLOWED", Decision: "ALLOW"}); err != nil {
+		t.Fatalf("first Record: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				_ = l.Close()
+			} else {
+				_, _ = l.Record(Event{EventType: "REQUEST_ALLOWED", Decision: "ALLOW"})
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// After Close, Record MUST fail with ErrClosed rather than degrading to memory mode.
+	if _, err := l.Record(Event{EventType: "AFTER_CLOSE", Decision: "ALLOW"}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed after Close, got %v", err)
+	}
+
+	// Disk chain must remain intact and verifiable.
+	if _, err := VerifyFile(path); err != nil {
+		t.Fatalf("VerifyFile after concurrent close: %v", err)
+	}
+}
+
+func TestAuditRejectsMissingTrailingNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := l.Record(Event{EventType: "REQUEST_ALLOWED", Decision: "ALLOW"}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	_ = l.Close()
+
+	// Strip trailing newline -> Open must fail closed rather than concatenating lines.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	trimmed := strings.TrimRight(string(raw), "\n")
+	if err := os.WriteFile(path, []byte(trimmed), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := Open(path); err == nil {
+		t.Fatal("expected Open to reject JSONL missing trailing newline")
+	}
+}
+
+func TestAuditBrokenStateStaysFailClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Sabotage underlying fd to simulate write/sync failure without calling l.Close().
+	_ = l.file.Close()
+
+	if _, err := l.Record(Event{EventType: "FAIL_1", Decision: "ALLOW"}); err == nil {
+		t.Fatal("expected first write failure on closed fd")
+	}
+	if _, err := l.Record(Event{EventType: "FAIL_2", Decision: "ALLOW"}); !errors.Is(err, ErrBroken) {
+		t.Fatalf("expected ErrBroken on subsequent Record, got %v", err)
 	}
 }

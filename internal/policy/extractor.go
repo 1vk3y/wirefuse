@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"sort"
@@ -14,45 +15,94 @@ import (
 	"strings"
 )
 
-// ExtractedIntent captures the financial/business fields parsed from a request.
+const maxJSONDepth = 64
+
+// ExtractedIntent captures the financial/business fields parsed from a request
+// together with the canonicalized request body (so the proxy forwards the exact
+// unambiguous representation that WireFuse inspected).
 type ExtractedIntent struct {
 	AmountMinor   *int64
 	AmountDisplay string
 	Payee         string
 	Currency      string
 	IntentHash    string
+	CanonicalBody []byte
 }
 
-// ExtractAndHash extracts financial fields (if cfg != nil) and computes a
+// ValidateAndNormalizePath strictly validates an HTTP request path (and its
+// optional escaped RawPath) against traversal and parser-differential attacks
+// (.., ., //, \, NUL, %2f, %5c, %2e, %00).
+func ValidateAndNormalizePath(reqPath, rawPath string) (string, error) {
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if !strings.HasPrefix(reqPath, "/") {
+		return "", fmt.Errorf("policy: request path %q must start with '/'", reqPath)
+	}
+	for _, r := range reqPath {
+		if r < 0x20 || r == 0x7f || r == '\\' {
+			return "", fmt.Errorf("policy: illegal control or backslash character in path %q", reqPath)
+		}
+	}
+	if strings.Contains(reqPath, "//") {
+		return "", fmt.Errorf("policy: ambiguous double-slash in path %q", reqPath)
+	}
+	for _, seg := range strings.Split(reqPath, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("policy: dot-segment traversal rejected in path %q", reqPath)
+		}
+	}
+	if rawPath != "" {
+		lowerRaw := strings.ToLower(rawPath)
+		for _, forbidden := range []string{"%2f", "%5c", "%2e", "%00", "..", "//", `\`} {
+			if strings.Contains(lowerRaw, forbidden) {
+				return "", fmt.Errorf("policy: encoded traversal or ambiguous sequence %q rejected in raw path", forbidden)
+			}
+		}
+	}
+	return reqPath, nil
+}
+
+// ExtractAndHash parses the payload once in strict mode, extracts financial
+// fields (if cfg != nil), produces a canonical body, and computes a
 // deterministic SHA-256 intent hash over the entire canonicalized request.
-// Any single-cent amount change, payee change, query tweak, or method/path
-// change alters IntentHash.
 func ExtractAndHash(method, host, path, rawQuery string, body []byte, cfg *ExtractConfig) (*ExtractedIntent, error) {
-	format := ""
-	if cfg != nil {
-		format = cfg.Format
-	}
-	intentHash, err := ComputeIntentHash(method, host, path, rawQuery, format, body)
-	if err != nil {
-		return nil, err
-	}
-	out := &ExtractedIntent{IntentHash: intentHash}
-	if cfg == nil {
-		return out, nil
+	canonQuery := rawQuery
+	var parsedQuery url.Values
+	if rawQuery != "" {
+		vals, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return nil, fmt.Errorf("policy: parse query for intent hash: %w", err)
+		}
+		parsedQuery = vals
+		for k := range vals {
+			sort.Strings(vals[k])
+		}
+		canonQuery = vals.Encode()
 	}
 
-	switch cfg.Format {
-	case "json":
-		if err := extractFromJSON(body, cfg, out); err != nil {
+	out := &ExtractedIntent{}
+	var canonBody []byte
+	var err error
+
+	if cfg == nil {
+		canonBody = body
+	} else {
+		switch cfg.Format {
+		case "json":
+			canonBody, err = extractStrictJSON(body, parsedQuery, cfg, out)
+		case "form":
+			canonBody, err = extractStrictForm(body, parsedQuery, cfg, out)
+		default:
+			err = fmt.Errorf("policy: unsupported extract format %q", cfg.Format)
+		}
+		if err != nil {
 			return nil, err
 		}
-	case "form":
-		if err := extractFromForm(body, cfg, out); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("policy: unsupported extract format %q", cfg.Format)
 	}
+
+	out.CanonicalBody = canonBody
+	out.IntentHash = hashCanonicalRequest(method, host, path, canonQuery, canonBody)
 	return out, nil
 }
 
@@ -74,7 +124,10 @@ func ComputeIntentHash(method, host, path, rawQuery, format string, body []byte)
 	if err != nil {
 		return "", err
 	}
+	return hashCanonicalRequest(method, host, path, canonQuery, canonBody), nil
+}
 
+func hashCanonicalRequest(method, host, path, canonQuery string, canonBody []byte) string {
 	h := sha256.New()
 	h.Write([]byte(strings.ToUpper(strings.TrimSpace(method))))
 	h.Write([]byte{0})
@@ -85,10 +138,11 @@ func ComputeIntentHash(method, host, path, rawQuery, format string, body []byte)
 	h.Write([]byte(canonQuery))
 	h.Write([]byte{0})
 	h.Write(canonBody)
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-// CanonicalizeBody normalizes JSON (sorted keys, stripped whitespace) or
+// CanonicalizeBody strictly parses and normalizes JSON (rejecting duplicate or
+// case-conflicting object keys and trailing garbage) or
 // application/x-www-form-urlencoded payloads before hashing.
 func CanonicalizeBody(format string, body []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(body)
@@ -97,22 +151,8 @@ func CanonicalizeBody(format string, body []byte) ([]byte, error) {
 	}
 	switch format {
 	case "json":
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		var v any
-		if err := dec.Decode(&v); err != nil {
-			return nil, fmt.Errorf("policy: invalid JSON body: %w", err)
-		}
-		// Reject trailing garbage after the root JSON value (smuggling guard).
-		var extra any
-		if err := dec.Decode(&extra); err == nil {
-			return nil, errors.New("policy: trailing data after JSON root value")
-		}
-		canon, err := json.Marshal(v)
-		if err != nil {
-			return nil, fmt.Errorf("policy: canonicalize JSON: %w", err)
-		}
-		return canon, nil
+		_, canon, err := strictParseJSON(trimmed)
+		return canon, err
 	case "form":
 		vals, err := url.ParseQuery(string(trimmed))
 		if err != nil {
@@ -127,70 +167,231 @@ func CanonicalizeBody(format string, body []byte) ([]byte, error) {
 	}
 }
 
-func extractFromJSON(body []byte, cfg *ExtractConfig, out *ExtractedIntent) error {
+func extractStrictJSON(body []byte, query url.Values, cfg *ExtractConfig, out *ExtractedIntent) ([]byte, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return errors.New("policy: empty JSON body")
+		return nil, errors.New("policy: empty JSON body")
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var root any
-	if err := dec.Decode(&root); err != nil {
-		return fmt.Errorf("policy: decode JSON body: %w", err)
+	root, canon, err := strictParseJSON(trimmed)
+	if err != nil {
+		return nil, err
 	}
+	if err := rejectQueryFieldConflicts(query, cfg); err != nil {
+		return nil, err
+	}
+
+	if cfg.Currency != "" {
+		if rawVal, ok := resolveJSONPath(root, cfg.Currency); ok && rawVal != nil {
+			s, err := strictStringField("currency", rawVal)
+			if err != nil {
+				return nil, err
+			}
+			out.Currency = strings.ToUpper(s)
+		}
+	}
+	if out.Currency == "" && cfg.CurrencyDefault != "" {
+		out.Currency = cfg.CurrencyDefault
+	}
+
 	if cfg.Amount != "" {
 		rawVal, ok := resolveJSONPath(root, cfg.Amount)
 		if ok && rawVal != nil {
-			minor, disp, err := parseAmountValue(rawVal, cfg.AmountScale)
+			minor, err := parseAmountValue(rawVal, cfg.AmountScale)
 			if err != nil {
-				return fmt.Errorf("policy: invalid amount at %q: %w", cfg.Amount, err)
+				return nil, fmt.Errorf("policy: invalid amount at %q: %w", cfg.Amount, err)
 			}
 			out.AmountMinor = &minor
-			out.AmountDisplay = disp
+			out.AmountDisplay = FormatAmountDisplay(minor, cfg.AmountScale, cfg.MinorUnitDigits)
 		}
 	}
+
 	if cfg.Payee != "" {
 		if rawVal, ok := resolveJSONPath(root, cfg.Payee); ok && rawVal != nil {
-			out.Payee = scalarToString(rawVal)
+			s, err := strictStringField("payee", rawVal)
+			if err != nil {
+				return nil, err
+			}
+			out.Payee = s
 		}
 	}
+	return canon, nil
+}
+
+func extractStrictForm(body []byte, query url.Values, cfg *ExtractConfig, out *ExtractedIntent) ([]byte, error) {
+	trimmed := bytes.TrimSpace(body)
+	vals, err := url.ParseQuery(string(trimmed))
+	if err != nil {
+		return nil, fmt.Errorf("policy: parse form body: %w", err)
+	}
+	if err := rejectQueryFieldConflicts(query, cfg); err != nil {
+		return nil, err
+	}
+
 	if cfg.Currency != "" {
-		if rawVal, ok := resolveJSONPath(root, cfg.Currency); ok && rawVal != nil {
-			out.Currency = strings.ToUpper(strings.TrimSpace(scalarToString(rawVal)))
+		if len(vals[cfg.Currency]) > 1 {
+			return nil, fmt.Errorf("policy: duplicate form field %q (parameter pollution rejected)", cfg.Currency)
+		}
+		if rawCur := vals.Get(cfg.Currency); rawCur != "" {
+			s, err := validateCleanString("currency", rawCur)
+			if err != nil {
+				return nil, err
+			}
+			out.Currency = strings.ToUpper(s)
+		}
+	}
+	if out.Currency == "" && cfg.CurrencyDefault != "" {
+		out.Currency = cfg.CurrencyDefault
+	}
+
+	if cfg.Amount != "" {
+		if len(vals[cfg.Amount]) > 1 {
+			return nil, fmt.Errorf("policy: duplicate form field %q (parameter pollution rejected)", cfg.Amount)
+		}
+		if rawStr := strings.TrimSpace(vals.Get(cfg.Amount)); rawStr != "" {
+			minor, _, err := parseDecimalToMinor(rawStr, cfg.AmountScale)
+			if err != nil {
+				return nil, fmt.Errorf("policy: invalid form amount %q: %w", cfg.Amount, err)
+			}
+			out.AmountMinor = &minor
+			out.AmountDisplay = FormatAmountDisplay(minor, cfg.AmountScale, cfg.MinorUnitDigits)
+		}
+	}
+
+	if cfg.Payee != "" {
+		if len(vals[cfg.Payee]) > 1 {
+			return nil, fmt.Errorf("policy: duplicate form field %q (parameter pollution rejected)", cfg.Payee)
+		}
+		if rawPayee := vals.Get(cfg.Payee); rawPayee != "" {
+			s, err := validateCleanString("payee", rawPayee)
+			if err != nil {
+				return nil, err
+			}
+			out.Payee = s
+		}
+	}
+
+	// Produce deterministic canonical form encoding.
+	for k := range vals {
+		sort.Strings(vals[k])
+	}
+	return []byte(vals.Encode()), nil
+}
+
+// rejectQueryFieldConflicts fails closed if the URL query string also passes a
+// financial field inspected from the request body (preventing query-vs-body
+// parser differentials on upstream servers that merge both).
+func rejectQueryFieldConflicts(query url.Values, cfg *ExtractConfig) error {
+	if len(query) == 0 || cfg == nil {
+		return nil
+	}
+	fields := []string{cfg.Amount, cfg.Payee, cfg.Currency}
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		for qk := range query {
+			if strings.EqualFold(qk, f) {
+				return fmt.Errorf("policy: conflicting query parameter %q not allowed alongside body extraction", qk)
+			}
 		}
 	}
 	return nil
 }
 
-func extractFromForm(body []byte, cfg *ExtractConfig, out *ExtractedIntent) error {
-	vals, err := url.ParseQuery(string(bytes.TrimSpace(body)))
+// strictParseJSON decodes JSON via streaming tokens, rejecting duplicate keys,
+// case-conflicting keys (e.g. "amount" and "Amount" in the same object),
+// excessive nesting depth, and trailing non-whitespace data. Returns both the
+// parsed Go structure and deterministic canonical JSON bytes.
+func strictParseJSON(trimmed []byte) (any, []byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+
+	val, err := parseJSONValue(dec, 0)
 	if err != nil {
-		return fmt.Errorf("policy: parse form body: %w", err)
+		return nil, nil, err
 	}
-	if cfg.Amount != "" {
-		// Reject duplicate amount parameters (HTTP Parameter Pollution guard!).
-		if len(vals[cfg.Amount]) > 1 {
-			return fmt.Errorf("policy: duplicate form field %q (parameter pollution rejected)", cfg.Amount)
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, nil, errors.New("policy: trailing data after JSON root value")
 		}
-		if rawStr := strings.TrimSpace(vals.Get(cfg.Amount)); rawStr != "" {
-			minor, disp, err := parseDecimalToMinor(rawStr, cfg.AmountScale)
+		return nil, nil, fmt.Errorf("policy: trailing invalid JSON data: %w", err)
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(val); err != nil {
+		return nil, nil, fmt.Errorf("policy: canonicalize JSON: %w", err)
+	}
+	canon := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return val, canon, nil
+}
+
+func parseJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxJSONDepth {
+		return nil, fmt.Errorf("policy: JSON nesting exceeds maximum depth %d", maxJSONDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("policy: invalid JSON body: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		seenFold := make(map[string]string)
+		for dec.More() {
+			keyTok, err := dec.Token()
 			if err != nil {
-				return fmt.Errorf("policy: invalid form amount %q: %w", cfg.Amount, err)
+				return nil, fmt.Errorf("policy: invalid JSON object key: %w", err)
 			}
-			out.AmountMinor = &minor
-			out.AmountDisplay = disp
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("policy: expected JSON string key, got %T", keyTok)
+			}
+			fold := strings.ToLower(key)
+			if prev, dup := seenFold[fold]; dup {
+				return nil, fmt.Errorf("policy: duplicate or case-conflicting JSON key %q (conflicts with %q)", key, prev)
+			}
+			seenFold[fold] = key
+
+			v, err := parseJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = v
 		}
-	}
-	if cfg.Payee != "" {
-		if len(vals[cfg.Payee]) > 1 {
-			return fmt.Errorf("policy: duplicate form field %q (parameter pollution rejected)", cfg.Payee)
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("policy: unterminated JSON object: %w", err)
 		}
-		out.Payee = strings.TrimSpace(vals.Get(cfg.Payee))
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+			return nil, fmt.Errorf("policy: expected '}', got %v", endTok)
+		}
+		return obj, nil
+	case '[':
+		arr := make([]any, 0)
+		for dec.More() {
+			v, err := parseJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("policy: unterminated JSON array: %w", err)
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+			return nil, fmt.Errorf("policy: expected ']', got %v", endTok)
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("policy: unexpected JSON delimiter %q", delim)
 	}
-	if cfg.Currency != "" {
-		out.Currency = strings.ToUpper(strings.TrimSpace(vals.Get(cfg.Currency)))
-	}
-	return nil
 }
 
 func resolveJSONPath(root any, path string) (any, bool) {
@@ -212,25 +413,34 @@ func resolveJSONPath(root any, path string) (any, bool) {
 	return curr, true
 }
 
-func scalarToString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return strings.TrimSpace(x)
-	case json.Number:
-		return x.String()
-	default:
-		return fmt.Sprintf("%v", v)
+func strictStringField(fieldName string, v any) (string, error) {
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("policy: %s field must be a JSON string, got %T", fieldName, v)
 	}
+	return validateCleanString(fieldName, s)
 }
 
-func parseAmountValue(v any, scale int64) (int64, string, error) {
+func validateCleanString(fieldName, raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("policy: %s field contains illegal control character", fieldName)
+		}
+	}
+	return s, nil
+}
+
+func parseAmountValue(v any, scale int64) (int64, error) {
 	switch x := v.(type) {
 	case json.Number:
-		return parseDecimalToMinor(x.String(), scale)
+		minor, _, err := parseDecimalToMinor(x.String(), scale)
+		return minor, err
 	case string:
-		return parseDecimalToMinor(x, scale)
+		minor, _, err := parseDecimalToMinor(x, scale)
+		return minor, err
 	default:
-		return 0, "", fmt.Errorf("unsupported amount type %T", v)
+		return 0, fmt.Errorf("unsupported amount type %T", v)
 	}
 }
 
@@ -284,7 +494,6 @@ func parseDecimalToMinor(raw string, scale int64) (int64, string, error) {
 	total := whole * scale
 
 	if fracStr != "" {
-		// Determine exact base-10 fractional digits supported by scale.
 		scaleDigits, pow10 := exactPowerOfTen(scale)
 		if !pow10 {
 			return 0, "", fmt.Errorf("fractional amount %q requires power-of-10 amount_scale, got %d", raw, scale)
@@ -322,6 +531,34 @@ func exactPowerOfTen(n int64) (int, bool) {
 		digits++
 	}
 	return digits, true
+}
+
+func pow10Int64(digits int) int64 {
+	res := int64(1)
+	for i := 0; i < digits; i++ {
+		res *= 10
+	}
+	return res
+}
+
+// FormatAmountDisplay formats an amount for human approval cards, separating
+// payload input scale from human-readable decimal display precision when
+// minorDigits is explicitly specified (e.g. Stripe cents with amount_scale=1
+// and minor_unit_digits=2 renders "800.00 (80000 minor)").
+func FormatAmountDisplay(minor, scale int64, minorDigits *int) string {
+	if minorDigits != nil {
+		d := *minorDigits
+		if d <= 0 {
+			return strconv.FormatInt(minor, 10)
+		}
+		div := pow10Int64(d)
+		formatted := FormatMinor(minor, div)
+		if scale == 1 {
+			return fmt.Sprintf("%s (%d minor)", formatted, minor)
+		}
+		return formatted
+	}
+	return FormatMinor(minor, scale)
 }
 
 // FormatMinor formats minor units cleanly according to scale.

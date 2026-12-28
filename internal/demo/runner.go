@@ -294,7 +294,9 @@ func Run(w io.Writer) error {
 		ApprovalID string `json:"approval_id"`
 		IntentHash string `json:"intent_hash"`
 	}
-	_ = json.Unmarshal([]byte(body3), &escResp)
+	if err := json.Unmarshal([]byte(body3), &escResp); err != nil || escResp.ApprovalID == "" {
+		return fmt.Errorf("case 3a decode failed: err=%v body=%s", err, body3)
+	}
 	if _, err := gate.Approve(escResp.ApprovalID, "finance-ops verified invoice #42"); err != nil {
 		return fmt.Errorf("case 3 approve failed: %w", err)
 	}
@@ -324,7 +326,7 @@ func Run(w io.Writer) error {
 		return fmt.Errorf("case 3d replay check failed: status=%d err=%v body=%s", st3d, err, body3d)
 	}
 	_, _ = fmt.Fprintf(w, "[PASS] Case 3 | Per-Intent Single-Use HITL ($250 -> vendor_new)\n")
-	_, _ = fmt.Fprintf(w, "       -> 3a Escalated : HTTP %d (ticket=%s intent=%s...)\n", st3, escResp.ApprovalID, escResp.IntentHash[:19])
+	_, _ = fmt.Fprintf(w, "       -> 3a Escalated : HTTP %d (ticket=%s intent=%s...)\n", st3, escResp.ApprovalID, safePrefix(escResp.IntentHash, 19))
 	_, _ = fmt.Fprintf(w, "       -> 3b Tamper +1c: HTTP %d INTENT_MISMATCH (defeats session-grant bypass!)\n", st3b)
 	_, _ = fmt.Fprintf(w, "       -> 3c Exact Call: HTTP %d SETTLED (single-use grant consumed)\n", st3c)
 	_, _ = fmt.Fprintf(w, "       -> 3d Replay    : HTTP %d GRANT_ALREADY_CONSUMED\n\n", st3d)
@@ -372,23 +374,38 @@ func Run(w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("case 7 audit verify failed: %w", err)
 	}
-	rawAudit, _ := os.ReadFile(auditPath)
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		return fmt.Errorf("case 7 read audit failed: %w", err)
+	}
 	tamperedAuditPath := filepath.Join(tmpDir, "audit-tampered.jsonl")
 	tamperedBytes := bytes.Replace(rawAudit, []byte(`"vendor_ok"`), []byte(`"vendor_xx"`), 1)
-	_ = os.WriteFile(tamperedAuditPath, tamperedBytes, 0o600)
+	if err := os.WriteFile(tamperedAuditPath, tamperedBytes, 0o600); err != nil {
+		return fmt.Errorf("case 7 write tampered audit failed: %w", err)
+	}
 	if _, verr := audit.VerifyFile(tamperedAuditPath); verr == nil {
 		return fmt.Errorf("case 7 tamper detection failed: expected error on modified audit chain")
 	}
 
 	_, _ = fmt.Fprintf(w, "[PASS] Case 7 | Tamper-Evident SHA-256 Audit Chain\n")
-	_, _ = fmt.Fprintf(w, "       -> Verified %d records intact (head=%s...)\n", rep.Count, rep.HeadHash[:23])
+	_, _ = fmt.Fprintf(w, "       -> Verified %d records intact (head=%s...)\n", rep.Count, safePrefix(rep.HeadHash, 23))
 	_, _ = fmt.Fprintf(w, "       -> 1-byte log tampering immediately detected and rejected!\n\n")
 
 	mu.Lock()
 	totalSettled := len(settled)
 	mu.Unlock()
+	if totalSettled != 6 {
+		return fmt.Errorf("demo settlement count mismatch: expected 6 legitimate settlements, got %d", totalSettled)
+	}
 	_, _ = fmt.Fprintln(w, "========================================================================")
 	_, _ = fmt.Fprintf(w, " ALL 7 SECURITY BOUNDARIES HELD | Upstream settled: %d legit calls only\n", totalSettled)
 	_, _ = fmt.Fprintln(w, "========================================================================")
 	return nil
+}
+
+func safePrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

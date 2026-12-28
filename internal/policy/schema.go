@@ -3,7 +3,9 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -35,14 +37,23 @@ type DefaultsConfig struct {
 // ServiceRule defines matching, credential injection, semantic extraction, and
 // financial guardrails for an upstream API endpoint.
 type ServiceRule struct {
-	Name       string         `yaml:"name"`
-	Host       string         `yaml:"host"`
-	Port       *int           `yaml:"port,omitempty"`
-	PathPrefix string         `yaml:"path_prefix,omitempty"`
-	Methods    []string       `yaml:"methods"`
-	Inject     InjectConfig   `yaml:"inject,omitempty"`
-	Extract    *ExtractConfig `yaml:"extract,omitempty"`
-	Rules      GuardrailRules `yaml:"rules,omitempty"`
+	Name              string         `yaml:"name"`
+	Host              string         `yaml:"host"`
+	Port              *int           `yaml:"port,omitempty"`
+	AllowInsecureHTTP bool           `yaml:"allow_insecure_http,omitempty"`
+	PathPrefix        string         `yaml:"path_prefix,omitempty"`
+	Methods           []string       `yaml:"methods"`
+	Inject            InjectConfig   `yaml:"inject,omitempty"`
+	Extract           *ExtractConfig `yaml:"extract,omitempty"`
+	Rules             GuardrailRules `yaml:"rules,omitempty"`
+}
+
+// HasInject reports whether this service injects any credentials.
+func (s *ServiceRule) HasInject() bool {
+	if s == nil {
+		return false
+	}
+	return len(s.Inject.Headers) > 0 || len(s.Inject.Query) > 0 || s.Inject.BodySubstitution
 }
 
 // InjectConfig specifies zero-secret credential injection targets.
@@ -50,17 +61,39 @@ type InjectConfig struct {
 	Headers          map[string]string `yaml:"headers,omitempty"`
 	Query            map[string]string `yaml:"query,omitempty"`
 	BodySubstitution bool              `yaml:"body_substitution,omitempty"`
+	// AllowedSecrets restricts which {{VAULT:KEY}} placeholders may be expanded
+	// during body_substitution (required when body_substitution is true to
+	// prevent cross-service secret exfiltration).
+	AllowedSecrets []string `yaml:"allowed_secrets,omitempty"`
+}
+
+// AllowedSecretSet returns the explicit set of secret keys permitted for body
+// substitution on this service.
+func (ic *InjectConfig) AllowedSecretSet() map[string]struct{} {
+	if ic == nil || len(ic.AllowedSecrets) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(ic.AllowedSecrets))
+	for _, k := range ic.AllowedSecrets {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			out[k] = struct{}{}
+		}
+	}
+	return out
 }
 
 // ExtractConfig instructs WireFuse how to parse financial semantics from the
 // request payload.
 type ExtractConfig struct {
-	Format        string `yaml:"format"` // "json" or "form"
-	Amount        string `yaml:"amount,omitempty"`
-	AmountScale   int64  `yaml:"amount_scale,omitempty"` // default 1; use 100 when payload is major units (dollars)
-	Payee         string `yaml:"payee,omitempty"`
-	Currency      string `yaml:"currency,omitempty"`
-	RequireAmount *bool  `yaml:"require_amount,omitempty"`
+	Format          string `yaml:"format"` // "json" or "form"
+	Amount          string `yaml:"amount,omitempty"`
+	AmountScale     int64  `yaml:"amount_scale,omitempty"`      // default 1; power of 10 (e.g. 100 for major USD -> cents)
+	MinorUnitDigits *int   `yaml:"minor_unit_digits,omitempty"` // optional display decimal digits (e.g. 2 for Stripe cents)
+	Payee           string `yaml:"payee,omitempty"`
+	Currency        string `yaml:"currency,omitempty"`
+	CurrencyDefault string `yaml:"currency_default,omitempty"`
+	RequireAmount   *bool  `yaml:"require_amount,omitempty"`
 }
 
 // GuardrailRules defines deterministic financial/action controls.
@@ -76,8 +109,8 @@ type GuardrailRules struct {
 	AlwaysEscalate       bool     `yaml:"always_escalate,omitempty"`
 }
 
-// LoadFile reads, parses strictly (rejecting unknown YAML fields), normalizes,
-// and validates a WireFuse YAML policy file.
+// LoadFile reads, parses strictly (rejecting unknown YAML fields and
+// multi-document streams), normalizes, and validates a WireFuse YAML policy file.
 func LoadFile(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -86,13 +119,20 @@ func LoadFile(path string) (*Config, error) {
 	return Parse(raw)
 }
 
-// Parse strictly decodes YAML bytes into a validated Config.
+// Parse strictly decodes a single YAML document into a validated Config.
 func Parse(raw []byte) (*Config, error) {
 	var cfg Config
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("policy: decode YAML: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("policy: multiple YAML documents in one policy file are not allowed")
+		}
+		return nil, fmt.Errorf("policy: trailing YAML document error: %w", err)
 	}
 	if err := cfg.NormalizeAndValidate(); err != nil {
 		return nil, err
@@ -112,7 +152,9 @@ func (c *Config) ApprovalTTLDuration() time.Duration {
 	return d
 }
 
-// NormalizeAndValidate applies fail-closed defaults and validates all fields.
+// NormalizeAndValidate applies fail-closed defaults and validates all fields,
+// static secret references, glob patterns, numeric threshold invariants, and
+// route conflicts.
 func (c *Config) NormalizeAndValidate() error {
 	if c == nil {
 		return errors.New("policy: config is nil")
@@ -151,6 +193,16 @@ func (c *Config) NormalizeAndValidate() error {
 		c.Defaults.MaxBodyBytes = DefaultMaxBodyBytes
 	}
 
+	// Validate declared secret specs statically so `policy check` catches malformed entries.
+	for secName, spec := range c.Secrets {
+		if strings.TrimSpace(secName) == "" {
+			return errors.New("policy: secret name cannot be empty")
+		}
+		if (strings.TrimSpace(spec.FromEnv) == "") == (strings.TrimSpace(spec.FromFile) == "") {
+			return fmt.Errorf("policy: secret %q must set exactly one of from_env or from_file", secName)
+		}
+	}
+
 	seenNames := make(map[string]struct{}, len(c.Services))
 	for i := range c.Services {
 		svc := &c.Services[i]
@@ -176,6 +228,9 @@ func (c *Config) NormalizeAndValidate() error {
 		if !strings.HasPrefix(svc.PathPrefix, "/") {
 			return fmt.Errorf("policy: service %q path_prefix %q must start with '/'", svc.Name, svc.PathPrefix)
 		}
+		if _, err := ValidateAndNormalizePath(svc.PathPrefix, ""); err != nil {
+			return fmt.Errorf("policy: service %q invalid path_prefix %q: %w", svc.Name, svc.PathPrefix, err)
+		}
 		if len(svc.Methods) == 0 {
 			return fmt.Errorf("policy: service %q must explicitly declare allowed methods (fail-closed)", svc.Name)
 		}
@@ -183,6 +238,39 @@ func (c *Config) NormalizeAndValidate() error {
 			svc.Methods[j] = strings.ToUpper(strings.TrimSpace(m))
 			if svc.Methods[j] == "" {
 				return fmt.Errorf("policy: service %q contains empty method", svc.Name)
+			}
+		}
+
+		// Enforce secret scoping for body_substitution (prevents cross-service secret exfiltration).
+		if svc.Inject.BodySubstitution && len(svc.Inject.AllowedSecrets) == 0 {
+			return fmt.Errorf("policy: service %q enables inject.body_substitution without declaring inject.allowed_secrets (fail-closed)", svc.Name)
+		}
+		for j, k := range svc.Inject.AllowedSecrets {
+			svc.Inject.AllowedSecrets[j] = strings.TrimSpace(k)
+			if svc.Inject.AllowedSecrets[j] == "" {
+				return fmt.Errorf("policy: service %q has empty entry in inject.allowed_secrets", svc.Name)
+			}
+		}
+		// Static secret reference validation when secrets section is declared.
+		if len(c.Secrets) > 0 {
+			for hk, tmpl := range svc.Inject.Headers {
+				for _, ref := range secrets.PlaceholderKeys(tmpl) {
+					if _, ok := c.Secrets[ref]; !ok {
+						return fmt.Errorf("policy: service %q inject.headers[%q] references undeclared secret %q", svc.Name, hk, ref)
+					}
+				}
+			}
+			for qk, tmpl := range svc.Inject.Query {
+				for _, ref := range secrets.PlaceholderKeys(tmpl) {
+					if _, ok := c.Secrets[ref]; !ok {
+						return fmt.Errorf("policy: service %q inject.query[%q] references undeclared secret %q", svc.Name, qk, ref)
+					}
+				}
+			}
+			for _, ref := range svc.Inject.AllowedSecrets {
+				if _, ok := c.Secrets[ref]; !ok {
+					return fmt.Errorf("policy: service %q inject.allowed_secrets references undeclared secret %q", svc.Name, ref)
+				}
 			}
 		}
 
@@ -194,9 +282,13 @@ func (c *Config) NormalizeAndValidate() error {
 			if svc.Extract.AmountScale == 0 {
 				svc.Extract.AmountScale = 1
 			}
-			if svc.Extract.AmountScale < 1 {
-				return fmt.Errorf("policy: service %q extract.amount_scale must be >= 1", svc.Name)
+			if _, pow10 := exactPowerOfTen(svc.Extract.AmountScale); !pow10 {
+				return fmt.Errorf("policy: service %q extract.amount_scale must be a power of 10 (1, 10, 100, ...), got %d", svc.Name, svc.Extract.AmountScale)
 			}
+			if svc.Extract.MinorUnitDigits != nil && (*svc.Extract.MinorUnitDigits < 0 || *svc.Extract.MinorUnitDigits > 9) {
+				return fmt.Errorf("policy: service %q extract.minor_unit_digits must be between 0 and 9", svc.Name)
+			}
+			svc.Extract.CurrencyDefault = strings.ToUpper(strings.TrimSpace(svc.Extract.CurrencyDefault))
 		}
 
 		r := &svc.Rules
@@ -221,11 +313,40 @@ func (c *Config) NormalizeAndValidate() error {
 		if r.MaxRequestsPerMinute < 0 {
 			return fmt.Errorf("policy: service %q rules.max_requests_per_minute cannot be negative", svc.Name)
 		}
+		if r.AutoAllowMax != nil && r.HardDenyAbove != nil && *r.AutoAllowMax > *r.HardDenyAbove {
+			return fmt.Errorf("policy: service %q rules.auto_allow_max (%d) exceeds hard_deny_above (%d)", svc.Name, *r.AutoAllowMax, *r.HardDenyAbove)
+		}
+		if r.EscalateAbove != nil && r.HardDenyAbove != nil && *r.EscalateAbove > *r.HardDenyAbove {
+			return fmt.Errorf("policy: service %q rules.escalate_above (%d) exceeds hard_deny_above (%d)", svc.Name, *r.EscalateAbove, *r.HardDenyAbove)
+		}
+		if r.AutoAllowMax != nil && r.EscalateAbove != nil && *r.AutoAllowMax > *r.EscalateAbove {
+			return fmt.Errorf("policy: service %q rules.auto_allow_max (%d) exceeds escalate_above (%d)", svc.Name, *r.AutoAllowMax, *r.EscalateAbove)
+		}
 		if r.HasAmountRules() && (svc.Extract == nil || svc.Extract.Amount == "") {
 			return fmt.Errorf("policy: service %q configures amount rules without extract.amount", svc.Name)
 		}
 		if (len(r.PayeeAllowlist) > 0 || len(r.PayeeDenylist) > 0) && (svc.Extract == nil || svc.Extract.Payee == "") {
 			return fmt.Errorf("policy: service %q configures payee rules without extract.payee", svc.Name)
+		}
+		for _, pat := range r.PayeeAllowlist {
+			if _, err := path.Match(strings.ToLower(strings.TrimSpace(pat)), ""); err != nil {
+				return fmt.Errorf("policy: service %q invalid payee_allowlist glob %q: %w", svc.Name, pat, err)
+			}
+		}
+		for _, pat := range r.PayeeDenylist {
+			if _, err := path.Match(strings.ToLower(strings.TrimSpace(pat)), ""); err != nil {
+				return fmt.Errorf("policy: service %q invalid payee_denylist glob %q: %w", svc.Name, pat, err)
+			}
+		}
+	}
+
+	// Reject ambiguous duplicate routes with overlapping methods.
+	for i := 0; i < len(c.Services); i++ {
+		for j := i + 1; j < len(c.Services); j++ {
+			a, b := &c.Services[i], &c.Services[j]
+			if a.Host == b.Host && sameOptInt(a.Port, b.Port) && a.PathPrefix == b.PathPrefix && methodsOverlap(a.Methods, b.Methods) {
+				return fmt.Errorf("policy: ambiguous overlapping services %q and %q share host=%s path_prefix=%s with overlapping methods", a.Name, b.Name, a.Host, a.PathPrefix)
+			}
 		}
 	}
 	return nil
@@ -234,4 +355,25 @@ func (c *Config) NormalizeAndValidate() error {
 // HasAmountRules reports whether any numeric spending guardrail is configured.
 func (r *GuardrailRules) HasAmountRules() bool {
 	return r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil
+}
+
+func sameOptInt(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func methodsOverlap(a, b []string) bool {
+	for _, ma := range a {
+		for _, mb := range b {
+			if ma == "*" || mb == "*" || ma == mb {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -28,7 +28,11 @@ import (
 	"github.com/wirefuse/wirefuse/internal/secrets"
 )
 
-const version = "0.1.0-dev"
+var (
+	version   = "0.1.0-dev"
+	commit    = "none"
+	buildDate = "unknown"
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -57,7 +61,11 @@ func main() {
 	case "approvals":
 		err = runListApprovals(args)
 	case "version", "-v", "--version":
-		fmt.Printf("wirefuse %s\n", version)
+		if commit != "none" {
+			fmt.Printf("wirefuse %s (commit=%s, built=%s)\n", version, commit, buildDate)
+		} else {
+			fmt.Printf("wirefuse %s\n", version)
+		}
 		return
 	case "-h", "--help", "help":
 		printUsage()
@@ -101,6 +109,10 @@ func runServe(args []string) error {
 	statePath := fs.String("state", ".wirefuse/state.json", "rolling spend state file path")
 	webhookURL := fs.String("webhook-url", os.Getenv("WIREFUSE_WEBHOOK_URL"), "optional webhook URL for approval notifications")
 	webhookSecret := fs.String("webhook-secret", os.Getenv("WIREFUSE_WEBHOOK_SECRET"), "optional HMAC-SHA256 signing secret for webhook")
+	tgToken := fs.String("telegram-token", os.Getenv("WIREFUSE_TELEGRAM_BOT_TOKEN"), "optional Telegram Bot token for long-polling remote approval (no public IP required)")
+	tgChatIDsRaw := fs.String("telegram-chat-ids", os.Getenv("WIREFUSE_TELEGRAM_CHAT_IDS"), "comma-separated authorized Telegram chat IDs (required when --telegram-token is set)")
+	tgUserIDsRaw := fs.String("telegram-user-ids", os.Getenv("WIREFUSE_TELEGRAM_USER_IDS"), "optional comma-separated authorized Telegram user IDs (recommended for group chats)")
+	tgProxyURL := fs.String("telegram-proxy", os.Getenv("WIREFUSE_TELEGRAM_PROXY"), "optional HTTP/HTTPS proxy URL for Telegram Bot API calls")
 	allowPrivate := fs.Bool("allow-private-upstream", false, "allow dialing private/loopback upstreams (testing only)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -138,23 +150,86 @@ func runServe(args []string) error {
 		token = randomHex(16)
 	}
 
-	var webhook *hitl.WebhookNotifier
-	if *webhookURL != "" {
-		webhook = &hitl.WebhookNotifier{URL: *webhookURL, Secret: *webhookSecret}
+	gate := hitl.NewGate(cfg.ApprovalTTLDuration(), cfg.Defaults.ApprovalMode, nil)
+	gate.SetAdminToken(token)
+	gate.SetAuditSink(func(eventType string, t hitl.Ticket) {
+		if _, err := auditLog.Record(audit.Event{
+			RequestID:   t.RequestID,
+			EventType:   eventType,
+			Service:     t.Service,
+			Method:      t.Method,
+			Host:        t.Host,
+			Path:        t.Path,
+			IntentHash:  t.IntentHash,
+			AmountMinor: t.AmountMinor,
+			Payee:       t.Payee,
+			Currency:    t.Currency,
+			Decision:    strings.ToUpper(string(t.Status)),
+			Reason:      t.Reason,
+			ApprovalID:  t.ID,
+			Note:        t.DecisionNote,
+		}); err != nil {
+			logger.Error("hitl audit log write failed", "event", eventType, "ticket_id", t.ID, "err", err)
+		}
+	})
+	gate.EnableAsyncNotify(4, 256)
+	defer gate.Close()
+
+	notifiers := []hitl.Notifier{
+		hitl.NotifierFunc(func(_ context.Context, t hitl.Ticket) error {
+			intentPreview := t.IntentHash
+			if len(intentPreview) > 19 {
+				intentPreview = intentPreview[:19]
+			}
+			fmt.Fprintf(os.Stderr, "\n[APPROVAL REQUIRED] id=%s service=%s %s %s%s amount=%s payee=%s intent=%s\n  -> Run: wirefuse approve %s --token %s\n\n",
+				t.ID, t.Service, t.Method, t.Host, t.Path, t.AmountDisplay, t.Payee, intentPreview, t.ID, token)
+			return nil
+		}),
 	}
-	notifier := hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
-		fmt.Fprintf(os.Stderr, "\n[APPROVAL REQUIRED] id=%s service=%s %s %s%s amount=%s payee=%s intent=%s\n  -> Run: wirefuse approve %s --token %s\n\n",
-			t.ID, t.Service, t.Method, t.Host, t.Path, t.AmountDisplay, t.Payee, t.IntentHash[:19], t.ID, token)
-		if webhook != nil {
+	if *webhookURL != "" {
+		webhook := &hitl.WebhookNotifier{URL: *webhookURL, Secret: *webhookSecret}
+		notifiers = append(notifiers, hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
 			if werr := webhook.Notify(ctx, t); werr != nil {
 				logger.Warn("approval webhook notification failed", "err", werr)
 			}
-		}
-		return nil
-	})
+			return nil
+		}))
+	}
 
-	gate := hitl.NewGate(cfg.ApprovalTTLDuration(), cfg.Defaults.ApprovalMode, notifier)
-	gate.SetAdminToken(token)
+	var tgBot *hitl.TelegramBot
+	hasTGToken := strings.TrimSpace(*tgToken) != ""
+	hasTGChats := strings.TrimSpace(*tgChatIDsRaw) != ""
+	if hasTGToken || hasTGChats {
+		if !hasTGToken {
+			return errors.New("serve: --telegram-chat-ids set without --telegram-token / WIREFUSE_TELEGRAM_BOT_TOKEN")
+		}
+		chatIDs, err := hitl.ParseIDList(*tgChatIDsRaw)
+		if err != nil {
+			return fmt.Errorf("serve: parse --telegram-chat-ids: %w", err)
+		}
+		userIDs, err := hitl.ParseIDList(*tgUserIDsRaw)
+		if err != nil {
+			return fmt.Errorf("serve: parse --telegram-user-ids: %w", err)
+		}
+		tgBot, err = hitl.NewTelegramBot(gate, hitl.TelegramConfig{
+			Token:                  *tgToken,
+			AllowedChatIDs:         chatIDs,
+			AllowedUserIDs:         userIDs,
+			ProxyURL:               *tgProxyURL,
+			DrainOldUpdatesOnStart: true,
+			Logger:                 logger,
+		})
+		if err != nil {
+			return fmt.Errorf("serve: init telegram bot: %w", err)
+		}
+		notifiers = append(notifiers, hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
+			if terr := tgBot.Notify(ctx, t); terr != nil {
+				logger.Warn("telegram approval notification failed", "ticket_id", t.ID, "err", terr)
+			}
+			return nil
+		}))
+	}
+	gate.SetNotifier(&hitl.MultiNotifier{Notifiers: notifiers})
 
 	engine := policy.NewEngine(cfg, stateStore)
 	proxySrv := proxy.New(*listenAddr, proxy.Options{
@@ -171,6 +246,9 @@ func runServe(args []string) error {
 		Addr:              *adminAddr,
 		Handler:           gate.AdminHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 2)
@@ -185,10 +263,23 @@ func runServe(args []string) error {
 		}
 	}()
 
+	botCtx, botCancel := context.WithCancel(context.Background())
+	defer botCancel()
+	if tgBot != nil {
+		go func() {
+			if err := tgBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("telegram bot loop exited", "err", err)
+			}
+		}()
+	}
+
 	absCA, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
 	fmt.Fprintf(os.Stderr, "WireFuse %s listening on http://%s (admin: http://%s)\n", version, *listenAddr, *adminAddr)
 	fmt.Fprintf(os.Stderr, "Admin token   : %s\n", token)
 	fmt.Fprintf(os.Stderr, "Audit chain   : %s\n", *auditPath)
+	if tgBot != nil {
+		fmt.Fprintf(os.Stderr, "Telegram HITL : enabled (long-polling, no public IP required)\n")
+	}
 	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", *listenAddr, *listenAddr, absCA, absCA)
 
 	sigCh := make(chan os.Signal, 1)
@@ -196,13 +287,21 @@ func runServe(args []string) error {
 
 	select {
 	case err := <-errCh:
-		return err
-	case sig := <-sigCh:
-		logger.Info("shutting down", "signal", sig.String())
+		botCancel()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = proxySrv.Shutdown(ctx)
 		_ = adminSrv.Shutdown(ctx)
+		gate.Close()
+		return err
+	case sig := <-sigCh:
+		logger.Info("shutting down", "signal", sig.String())
+		botCancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = proxySrv.Shutdown(ctx)
+		_ = adminSrv.Shutdown(ctx)
+		gate.Close()
 		return nil
 	}
 }
@@ -280,7 +379,10 @@ func runListApprovals(args []string) error {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -301,7 +403,10 @@ func runApprovalAction(action string, args []string) error {
 		return err
 	}
 
-	payload, _ := json.Marshal(map[string]string{"note": *note})
+	payload, err := json.Marshal(map[string]string{"note": *note})
+	if err != nil {
+		return err
+	}
 	endpoint := fmt.Sprintf("%s/v1/approvals/%s/%s", strings.TrimRight(*adminURL, "/"), id, action)
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -316,7 +421,10 @@ func runApprovalAction(action string, args []string) error {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

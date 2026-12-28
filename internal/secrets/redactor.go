@@ -15,40 +15,63 @@ import (
 // to the untrusted agent.
 const RedactedMarker = "[REDACTED_BY_WIREFUSE]"
 
-// RedactBytes applies a 5-layer redaction pass against raw upstream response
-// bodies so compromised agents cannot extract injected secrets via debug
-// echoes, error messages, or reflection endpoints:
+var (
+	redactedMarkerBytes = []byte(RedactedMarker)
+	percentHexRE        = regexp.MustCompile(`%[0-9A-F]{2}`)
+)
+
+// Redactor holds precompiled immutable secret matching targets and regexes so
+// response headers and bodies can be scrubbed with minimal per-request
+// allocations.
+type Redactor struct {
+	targets [][]byte
+	masked  []*regexp.Regexp
+}
+
+// NewRedactor precompiles a 5-layer immutable Redactor for secretValues:
 //  1. Exact secret match
-//  2. URL-encoded forms (query + path escape)
-//  3. JSON-escaped form
-//  4. Base64-encoded forms (standard, raw-standard, URL-safe)
+//  2. URL-encoded forms (query + path escape, upper & lowercase hex)
+//  3. JSON-escaped forms (HTML-escaped, unescaped, and forward-slash `\/`)
+//  4. Base64-encoded forms (standard, raw-standard, URL-safe, raw-URL-safe)
 //  5. Partial leaks (first 2/3 prefix, last 2/3 suffix, and masked first4***last4)
-func RedactBytes(body []byte, secretValues []string) ([]byte, bool) {
-	if len(body) == 0 || len(secretValues) == 0 {
-		return body, false
+func NewRedactor(secretValues []string) *Redactor {
+	targets, masked := buildRedactionTargets(secretValues)
+	tb := make([][]byte, len(targets))
+	for i, s := range targets {
+		tb[i] = []byte(s)
 	}
-	targets, maskedRegexes := buildRedactionTargets(secretValues)
-	if len(targets) == 0 && len(maskedRegexes) == 0 {
+	return &Redactor{
+		targets: tb,
+		masked:  masked,
+	}
+}
+
+// Empty reports whether the redactor has no secrets configured.
+func (r *Redactor) Empty() bool {
+	return r == nil || (len(r.targets) == 0 && len(r.masked) == 0)
+}
+
+// RedactBytes scrubs any echoed secret representations from body.
+func (r *Redactor) RedactBytes(body []byte) ([]byte, bool) {
+	if len(body) == 0 || r.Empty() {
 		return body, false
 	}
 
 	out := body
 	changed := false
-	marker := []byte(RedactedMarker)
 
-	for _, t := range targets {
-		if len(t) == 0 {
+	for _, tb := range r.targets {
+		if len(tb) == 0 {
 			continue
 		}
-		tb := []byte(t)
 		if bytes.Contains(out, tb) {
-			out = bytes.ReplaceAll(out, tb, marker)
+			out = bytes.ReplaceAll(out, tb, redactedMarkerBytes)
 			changed = true
 		}
 	}
-	for _, re := range maskedRegexes {
+	for _, re := range r.masked {
 		if re.Match(out) {
-			out = re.ReplaceAll(out, marker)
+			out = re.ReplaceAll(out, redactedMarkerBytes)
 			changed = true
 		}
 	}
@@ -56,14 +79,14 @@ func RedactBytes(body []byte, secretValues []string) ([]byte, bool) {
 }
 
 // RedactHeaders scrubs any echoed secret representations from HTTP response headers.
-func RedactHeaders(h http.Header, secretValues []string) bool {
-	if len(h) == 0 || len(secretValues) == 0 {
+func (r *Redactor) RedactHeaders(h http.Header) bool {
+	if len(h) == 0 || r.Empty() {
 		return false
 	}
 	changed := false
 	for k, vals := range h {
 		for i, v := range vals {
-			redacted, didChange := RedactBytes([]byte(v), secretValues)
+			redacted, didChange := r.RedactBytes([]byte(v))
 			if didChange {
 				h[k][i] = string(redacted)
 				changed = true
@@ -73,13 +96,30 @@ func RedactHeaders(h http.Header, secretValues []string) bool {
 	return changed
 }
 
+// RedactBytes applies a 5-layer redaction pass against raw upstream response
+// bodies. For hot paths, prefer reusing a precompiled *Redactor from Store.
+func RedactBytes(body []byte, secretValues []string) ([]byte, bool) {
+	if len(body) == 0 || len(secretValues) == 0 {
+		return body, false
+	}
+	return NewRedactor(secretValues).RedactBytes(body)
+}
+
+// RedactHeaders scrubs any echoed secret representations from HTTP response headers.
+func RedactHeaders(h http.Header, secretValues []string) bool {
+	if len(h) == 0 || len(secretValues) == 0 {
+		return false
+	}
+	return NewRedactor(secretValues).RedactHeaders(h)
+}
+
 func buildRedactionTargets(secretValues []string) ([]string, []*regexp.Regexp) {
-	seen := make(map[string]struct{}, len(secretValues)*6)
+	seen := make(map[string]struct{}, len(secretValues)*10)
 	var targets []string
 	var masked []*regexp.Regexp
 
-	add := func(s string) {
-		if len(s) < 6 {
+	add := func(s string, minLen int) {
+		if len(s) < minLen {
 			return
 		}
 		if _, ok := seen[s]; ok {
@@ -91,32 +131,44 @@ func buildRedactionTargets(secretValues []string) ([]string, []*regexp.Regexp) {
 
 	for _, sec := range secretValues {
 		sec = strings.TrimSpace(sec)
-		if len(sec) < 6 {
+		if len(sec) < 4 {
 			continue
 		}
 		// Layer 1: Exact value
-		add(sec)
+		add(sec, 4)
 
-		// Layer 2: URL-encoded forms
-		add(url.QueryEscape(sec))
-		add(url.PathEscape(sec))
+		// Layer 2: URL-encoded forms (both uppercase %2F and lowercase %2f)
+		qe := url.QueryEscape(sec)
+		add(qe, 6)
+		add(lowercasePercentHex(qe), 6)
+		pe := url.PathEscape(sec)
+		add(pe, 6)
+		add(lowercasePercentHex(pe), 6)
 
-		// Layer 3: JSON-escaped inner string
+		// Layer 3: JSON-escaped inner strings (HTML-escaped, unescaped, and `\/`)
 		if jb, err := json.Marshal(sec); err == nil && len(jb) >= 2 {
-			add(string(jb[1 : len(jb)-1]))
+			inner := string(jb[1 : len(jb)-1])
+			add(inner, 6)
+			add(strings.ReplaceAll(inner, "/", `\/`), 6)
+		}
+		if rawJSON := marshalJSONNoHTML(sec); len(rawJSON) >= 2 {
+			inner := rawJSON[1 : len(rawJSON)-1]
+			add(inner, 6)
+			add(strings.ReplaceAll(inner, "/", `\/`), 6)
 		}
 
-		// Layer 4: Base64 variants
-		add(base64.StdEncoding.EncodeToString([]byte(sec)))
-		add(base64.RawStdEncoding.EncodeToString([]byte(sec)))
-		add(base64.URLEncoding.EncodeToString([]byte(sec)))
+		// Layer 4: Base64 variants (standard, raw-standard, URL-safe, raw-URL-safe)
+		add(base64.StdEncoding.EncodeToString([]byte(sec)), 6)
+		add(base64.RawStdEncoding.EncodeToString([]byte(sec)), 6)
+		add(base64.URLEncoding.EncodeToString([]byte(sec)), 6)
+		add(base64.RawURLEncoding.EncodeToString([]byte(sec)), 6)
 
 		// Layer 5: Prefix/suffix 2/3 substrings + masked first4...last4 pattern
 		if len(sec) >= 12 {
 			twoThirds := (len(sec) * 2) / 3
 			if twoThirds >= 8 {
-				add(sec[:twoThirds])
-				add(sec[len(sec)-twoThirds:])
+				add(sec[:twoThirds], 8)
+				add(sec[len(sec)-twoThirds:], 8)
 			}
 			prefix := regexp.QuoteMeta(sec[:4])
 			suffix := regexp.QuoteMeta(sec[len(sec)-4:])
@@ -129,7 +181,24 @@ func buildRedactionTargets(secretValues []string) ([]string, []*regexp.Regexp) {
 
 	// Longest first so exact full tokens are replaced before partial prefixes.
 	sort.Slice(targets, func(i, j int) bool {
-		return len(targets[i]) > len(targets[j])
+		if len(targets[i]) != len(targets[j]) {
+			return len(targets[i]) > len(targets[j])
+		}
+		return targets[i] < targets[j]
 	})
 	return targets, masked
+}
+
+func lowercasePercentHex(s string) string {
+	return percentHexRE.ReplaceAllStringFunc(s, strings.ToLower)
+}
+
+func marshalJSONNoHTML(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return ""
+	}
+	return strings.TrimRight(buf.String(), "\n")
 }
