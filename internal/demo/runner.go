@@ -243,7 +243,10 @@ func Run(w io.Writer) error {
 			return 0, nil, "", err
 		}
 		defer func() { _ = resp.Body.Close() }()
-		rb, _ := io.ReadAll(resp.Body)
+		rb, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if rerr != nil {
+			return resp.StatusCode, resp.Header, "", rerr
+		}
 		return resp.StatusCode, resp.Header, strings.TrimSpace(string(rb)), nil
 	}
 
@@ -369,7 +372,9 @@ func Run(w io.Writer) error {
 	_, _ = fmt.Fprintf(w, "       -> HTTP %d EGRESS_DENIED (upstream never dialed)\n\n", st6)
 
 	// CASE 7: Verify tamper-evident SHA-256 hash chain & test 1-byte tamper detection
-	_ = auditLog.Close()
+	if err := auditLog.Close(); err != nil {
+		return fmt.Errorf("case 7 audit close failed: %w", err)
+	}
 	rep, err := audit.VerifyFile(auditPath)
 	if err != nil {
 		return fmt.Errorf("case 7 audit verify failed: %w", err)

@@ -22,7 +22,10 @@ import (
 	"github.com/wirefuse/wirefuse/internal/secrets"
 )
 
-const defaultUpstreamTimeout = 90 * time.Second
+const (
+	defaultUpstreamTimeout        = 90 * time.Second
+	defaultDownstreamWriteTimeout = 30 * time.Second
+)
 
 // Options configures a transparent WireFuse MITM proxy instance.
 type Options struct {
@@ -39,8 +42,9 @@ type Options struct {
 }
 
 type activeTunnel struct {
-	srv  *http.Server
-	conn net.Conn
+	srv      *http.Server
+	conn     net.Conn
+	inFlight sync.WaitGroup
 }
 
 // Server is WireFuse's transparent HTTP_PROXY + HTTPS_PROXY (CONNECT MITM)
@@ -141,12 +145,15 @@ func (s *Server) ActiveTunnels() int {
 	return len(s.tunnels)
 }
 
-// Shutdown gracefully stops the proxy listener, drains all hijacked CONNECT
-// tunnels (force-closing any remaining tunnels once ctx expires), and closes
-// idle upstream pools so callers may safely close audit/state stores afterward.
+// Shutdown gracefully stops the proxy listener, waits for all in-flight
+// requests inside hijacked CONNECT tunnels to complete response delivery (only
+// force-closing connections if ctx expires), and closes idle upstream pools.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.closing.Store(true)
-	outerErr := s.httpServer.Shutdown(ctx)
+	var errs []error
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		errs = append(errs, err)
+	}
 
 	s.tunnelsMu.Lock()
 	snapshot := make([]*activeTunnel, 0, len(s.tunnels))
@@ -155,13 +162,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.tunnelsMu.Unlock()
 
-	var shutWG sync.WaitGroup
+	var (
+		shutMu sync.Mutex
+		shutWG sync.WaitGroup
+	)
 	for _, t := range snapshot {
 		shutWG.Add(1)
 		go func(at *activeTunnel) {
 			defer shutWG.Done()
 			if err := at.srv.Shutdown(ctx); err != nil {
+				// Shutdown deadline expired before in-flight handler finished: force-close connection.
 				_ = at.conn.Close()
+				shutMu.Lock()
+				errs = append(errs, err)
+				shutMu.Unlock()
 			}
 		}(t)
 	}
@@ -180,16 +194,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			_ = t.conn.Close()
 		}
 		s.tunnelsMu.Unlock()
+		errs = append(errs, ctx.Err())
 		<-done
 	}
 
 	s.closeIdleFn()
-	return outerErr
+	return errors.Join(errs...)
 }
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	if s.closing.Load() {
-		writeJSONError(w, http.StatusServiceUnavailable, "PROXY_SHUTTING_DOWN", "WireFuse proxy is shutting down", "")
+		writeJSONError(w, http.StatusServiceUnavailable, "PROXY_SHUTTING_DOWN", "WireFuse proxy is shutting down", "", nil)
 		return
 	}
 	if r.Method == http.MethodConnect {
@@ -200,7 +215,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.handlePlainForward(w, r)
 		return
 	}
-	writeJSONError(w, http.StatusBadRequest, "INVALID_PROXY_REQUEST", "WireFuse is a forward proxy; configure HTTP_PROXY / HTTPS_PROXY", "")
+	writeJSONError(w, http.StatusBadRequest, "INVALID_PROXY_REQUEST", "WireFuse is a forward proxy; configure HTTP_PROXY / HTTPS_PROXY", "", nil)
 }
 
 func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
@@ -211,7 +226,7 @@ func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || host == "" || port < 1 || port > 65535 {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_TARGET", "invalid forward-proxy host or port", "")
+		writeJSONError(w, http.StatusBadRequest, "INVALID_TARGET", "invalid forward-proxy host or port", "", nil)
 		return
 	}
 	target := net.JoinHostPort(host, portStr)
@@ -222,13 +237,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	target := r.Host
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "CONNECT target must be host:port", "")
+		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "CONNECT target must be host:port", "", nil)
 		return
 	}
 	host = strings.ToLower(strings.TrimSpace(host))
 	port, err := strconv.Atoi(portStr)
 	if err != nil || host == "" || port < 1 || port > 65535 {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "invalid host or port in CONNECT target", "")
+		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "invalid host or port in CONNECT target", "", nil)
 		return
 	}
 	canonicalTarget := net.JoinHostPort(host, portStr)
@@ -276,8 +291,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Lock the tunnel's upstream target strictly to the original CONNECT
 	// host:port via closure so post-tunnel Host-header smuggling is impossible.
 	listener := newOneShotListener(tlsConn)
+	at := &activeTunnel{conn: tlsConn}
+	connClosed := make(chan struct{})
+	var closeConnSignalOnce sync.Once
+	signalConnClosed := func() {
+		closeConnSignalOnce.Do(func() { close(connClosed) })
+	}
+
 	tunnelSrv := &http.Server{
 		Handler: http.HandlerFunc(func(tw http.ResponseWriter, tr *http.Request) {
+			at.inFlight.Add(1)
+			defer at.inFlight.Done()
 			s.handlePipeline(tw, tr, canonicalTarget, host, port, true)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -286,16 +310,25 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		ConnState: func(_ net.Conn, st http.ConnState) {
 			if st == http.StateClosed || st == http.StateHijacked {
 				_ = listener.Close()
+				signalConnClosed()
 			}
 		},
 	}
+	at.srv = tunnelSrv
 
-	at := &activeTunnel{srv: tunnelSrv, conn: tlsConn}
 	if !s.registerTunnel(at) {
 		_ = tlsConn.Close()
 		return
 	}
 	defer func() {
+		// Wait for all in-flight handlers AND HTTP server connection flush to
+		// complete before closing the underlying TLS connection so graceful
+		// Shutdown never truncates an active response in mid-flight!
+		at.inFlight.Wait()
+		select {
+		case <-connClosed:
+		case <-time.After(100 * time.Millisecond):
+		}
 		_ = listener.Close()
 		_ = tlsConn.Close()
 		s.unregisterTunnel(at)

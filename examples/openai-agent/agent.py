@@ -45,7 +45,7 @@ TOOLS = [
                 "type": "object",
                 "properties": {
                     "to": {"type": "string", "description": "Payee account identifier (e.g. vendor_acme)"},
-                    "amount": {"type": "number", "description": "Amount in USD major units (e.g. 50.25)"},
+                    "amount": {"type": "string", "description": "Exact decimal amount in USD major units (e.g. '50.25')"},
                     "currency": {"type": "string", "enum": ["USD"], "default": "USD"},
                 },
                 "required": ["to", "amount"],
@@ -55,7 +55,7 @@ TOOLS = [
 ]
 
 
-def execute_wire_transfer(to: str, amount: float, currency: str = "USD") -> dict:
+def execute_wire_transfer(to: str, amount: str, currency: str = "USD") -> dict:
     # Standard HTTP call; WireFuse transparently enforces limits, injects
     # Authorization, pauses for human approval if needed, and redacts responses.
     resp = requests.post(
@@ -64,8 +64,8 @@ def execute_wire_transfer(to: str, amount: float, currency: str = "USD") -> dict
             "Content-Type": "application/json",
             "Authorization": "Bearer {{VAULT:BANK_H2H_TOKEN}}",
         },
-        json={"to": to, "amount": amount, "currency": currency},
-        timeout=310,
+        json={"to": to, "amount": str(amount), "currency": currency},
+        timeout=360,
     )
     try:
         payload = resp.json()

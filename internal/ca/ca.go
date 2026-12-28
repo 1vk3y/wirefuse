@@ -62,21 +62,28 @@ func NewEphemeral() (*CA, error) {
 	return newCA(cert, key, certPEM), nil
 }
 
-// LoadOrCreate loads ca.crt and ca.key from dir (validating 0600 permissions,
-// CA constraints, validity window, and cert/key pair match), or generates and
-// atomically persists a new Root CA.
+// LoadOrCreate loads ca.crt and ca.key from dir (validating strict key
+// permissions, CA constraints, validity window, and cert/key pair match), or
+// generates and atomically persists a new Root CA under an exclusive directory
+// lock so concurrent initializers always converge on the exact same Root CA.
 func LoadOrCreate(dir string) (*CA, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("ca: create dir: %w", err)
 	}
+	unlock, err := lockInitDir(filepath.Join(dir, ".ca.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	certPath := filepath.Join(dir, "ca.crt")
 	keyPath := filepath.Join(dir, "ca.key")
 
 	_, certErr := os.Stat(certPath)
 	keyInfo, keyErr := os.Stat(keyPath)
 	if certErr == nil && keyErr == nil {
-		if keyInfo.Mode().Perm()&0o077 != 0 {
-			return nil, fmt.Errorf("ca: private key %s permissions %#o are too open (must be 0600)", keyPath, keyInfo.Mode().Perm())
+		if err := checkPrivateKeyPermissions(keyPath, keyInfo); err != nil {
+			return nil, err
 		}
 		return loadFromFiles(certPath, keyPath)
 	}
@@ -84,7 +91,7 @@ func LoadOrCreate(dir string) (*CA, error) {
 		return nil, fmt.Errorf("ca: partial CA state in %s (both ca.crt and ca.key must exist or neither; inspect and remove incomplete files before re-initializing)", dir)
 	}
 
-	cert, key, certPEM, keyPEM, err := generateRootCA()
+	_, _, certPEM, keyPEM, err := generateRootCA()
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +102,8 @@ func LoadOrCreate(dir string) (*CA, error) {
 		_ = os.Remove(keyPath)
 		return nil, fmt.Errorf("ca: write cert: %w", err)
 	}
-	return newCA(cert, key, certPEM), nil
+	// Reload from disk inside the lock to verify persisted files match cleanly.
+	return loadFromFiles(certPath, keyPath)
 }
 
 func writeFileAtomic(target string, data []byte, perm os.FileMode) error {

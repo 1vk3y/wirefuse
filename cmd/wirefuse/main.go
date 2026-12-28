@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -113,6 +114,12 @@ func runServe(args []string) error {
 	tgChatIDsRaw := fs.String("telegram-chat-ids", os.Getenv("WIREFUSE_TELEGRAM_CHAT_IDS"), "comma-separated authorized Telegram chat IDs (required when --telegram-token is set)")
 	tgUserIDsRaw := fs.String("telegram-user-ids", os.Getenv("WIREFUSE_TELEGRAM_USER_IDS"), "optional comma-separated authorized Telegram user IDs (recommended for group chats)")
 	tgProxyURL := fs.String("telegram-proxy", os.Getenv("WIREFUSE_TELEGRAM_PROXY"), "optional HTTP/HTTPS proxy URL for Telegram Bot API calls")
+	slackBotToken := fs.String("slack-bot-token", os.Getenv("WIREFUSE_SLACK_BOT_TOKEN"), "optional Slack Bot OAuth token (xoxb-...) for Block Kit approval cards")
+	slackAppToken := fs.String("slack-app-token", os.Getenv("WIREFUSE_SLACK_APP_TOKEN"), "optional Slack App-Level token (xapp-...) for outbound Socket Mode (no public IP required)")
+	slackSigningSecret := fs.String("slack-signing-secret", os.Getenv("WIREFUSE_SLACK_SIGNING_SECRET"), "optional Slack Signing Secret for HTTP interactivity callback (/v1/slack/interactions)")
+	slackChannelIDsRaw := fs.String("slack-channel-ids", os.Getenv("WIREFUSE_SLACK_CHANNEL_IDS"), "comma-separated authorized Slack channel IDs (required when Slack is enabled)")
+	slackUserIDsRaw := fs.String("slack-user-ids", os.Getenv("WIREFUSE_SLACK_USER_IDS"), "optional comma-separated authorized Slack user IDs")
+	slackProxyURL := fs.String("slack-proxy", os.Getenv("WIREFUSE_SLACK_PROXY"), "optional HTTP/HTTPS proxy URL for Slack API & Socket Mode")
 	allowPrivate := fs.Bool("allow-private-upstream", false, "allow dialing private/loopback upstreams (testing only)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -143,6 +150,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = stateStore.Close() }()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	token := strings.TrimSpace(*adminToken)
@@ -152,8 +160,8 @@ func runServe(args []string) error {
 
 	gate := hitl.NewGate(cfg.ApprovalTTLDuration(), cfg.Defaults.ApprovalMode, nil)
 	gate.SetAdminToken(token)
-	gate.SetAuditSink(func(eventType string, t hitl.Ticket) {
-		if _, err := auditLog.Record(audit.Event{
+	gate.SetAuditSink(func(eventType string, t hitl.Ticket) error {
+		_, err := auditLog.Record(audit.Event{
 			RequestID:   t.RequestID,
 			EventType:   eventType,
 			Service:     t.Service,
@@ -168,12 +176,16 @@ func runServe(args []string) error {
 			Reason:      t.Reason,
 			ApprovalID:  t.ID,
 			Note:        t.DecisionNote,
-		}); err != nil {
+		})
+		if err != nil {
 			logger.Error("hitl audit log write failed", "event", eventType, "ticket_id", t.ID, "err", err)
 		}
+		return err
+	})
+	gate.SetNotifyDropHandler(func(t hitl.Ticket, err error) {
+		logger.Error("approval notification dropped after queue grace window", "ticket_id", t.ID, "service", t.Service, "err", err)
 	})
 	gate.EnableAsyncNotify(4, 256)
-	defer gate.Close()
 
 	notifiers := []hitl.Notifier{
 		hitl.NotifierFunc(func(_ context.Context, t hitl.Ticket) error {
@@ -181,8 +193,9 @@ func runServe(args []string) error {
 			if len(intentPreview) > 19 {
 				intentPreview = intentPreview[:19]
 			}
+			amtDisplay := hitl.FormatAmountWithCurrency(t.AmountDisplay, t.Currency)
 			fmt.Fprintf(os.Stderr, "\n[APPROVAL REQUIRED] id=%s service=%s %s %s%s amount=%s payee=%s intent=%s\n  -> Run: wirefuse approve %s --token %s\n\n",
-				t.ID, t.Service, t.Method, t.Host, t.Path, t.AmountDisplay, t.Payee, intentPreview, t.ID, token)
+				t.ID, t.Service, t.Method, t.Host, t.Path, amtDisplay, t.Payee, intentPreview, t.ID, token)
 			return nil
 		}),
 	}
@@ -229,6 +242,32 @@ func runServe(args []string) error {
 			return nil
 		}))
 	}
+
+	var slackBot *hitl.SlackBot
+	hasSlackAny := strings.TrimSpace(*slackBotToken) != "" ||
+		strings.TrimSpace(*slackAppToken) != "" ||
+		strings.TrimSpace(*slackSigningSecret) != "" ||
+		strings.TrimSpace(*slackChannelIDsRaw) != ""
+	if hasSlackAny {
+		slackBot, err = hitl.NewSlackBot(gate, hitl.SlackConfig{
+			BotToken:          *slackBotToken,
+			AppToken:          *slackAppToken,
+			SigningSecret:     *slackSigningSecret,
+			AllowedChannelIDs: hitl.ParseStringList(*slackChannelIDsRaw),
+			AllowedUserIDs:    hitl.ParseStringList(*slackUserIDsRaw),
+			ProxyURL:          *slackProxyURL,
+			Logger:            logger,
+		})
+		if err != nil {
+			return fmt.Errorf("serve: init slack bot: %w", err)
+		}
+		notifiers = append(notifiers, hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
+			if serr := slackBot.Notify(ctx, t); serr != nil {
+				logger.Warn("slack approval notification failed", "ticket_id", t.ID, "err", serr)
+			}
+			return nil
+		}))
+	}
 	gate.SetNotifier(&hitl.MultiNotifier{Notifiers: notifiers})
 
 	engine := policy.NewEngine(cfg, stateStore)
@@ -242,9 +281,15 @@ func runServe(args []string) error {
 		AllowPrivateUpstream: *allowPrivate,
 	})
 
+	adminMux := http.NewServeMux()
+	if slackBot != nil && slackBot.HasInteractivityCallback() {
+		adminMux.Handle("/v1/slack/interactions", slackBot.InteractionHandler())
+	}
+	adminMux.Handle("/", gate.AdminHandler())
+
 	adminSrv := &http.Server{
 		Addr:              *adminAddr,
-		Handler:           gate.AdminHandler(),
+		Handler:           adminMux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -264,19 +309,69 @@ func runServe(args []string) error {
 	}()
 
 	botCtx, botCancel := context.WithCancel(context.Background())
-	defer botCancel()
+	var botWG sync.WaitGroup
 	if tgBot != nil {
+		botWG.Add(1)
 		go func() {
+			defer botWG.Done()
 			if err := tgBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Warn("telegram bot loop exited", "err", err)
 			}
 		}()
 	}
+	if slackBot != nil && slackBot.HasSocketMode() {
+		botWG.Add(1)
+		go func() {
+			defer botWG.Done()
+			if err := slackBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("slack socket mode loop exited", "err", err)
+			}
+		}()
+	}
+
+	shutdownAll := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var errs []error
+		if err := proxySrv.Shutdown(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("proxy shutdown: %w", err))
+		}
+		if err := adminSrv.Shutdown(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("admin shutdown: %w", err))
+		}
+		botCancel()
+		if tgBot != nil {
+			tgBot.Close()
+		}
+		if slackBot != nil {
+			slackBot.Close()
+		}
+		botWG.Wait()
+		gate.Close()
+		if err := stateStore.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("state close: %w", err))
+		}
+		if err := auditLog.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("audit close: %w", err))
+		}
+		return errors.Join(errs...)
+	}
 
 	absCA, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
 	fmt.Fprintf(os.Stderr, "WireFuse %s listening on http://%s (admin: http://%s)\n", version, *listenAddr, *adminAddr)
+	fmt.Fprintf(os.Stderr, "Approval UI   : http://%s/ui\n", *adminAddr)
 	fmt.Fprintf(os.Stderr, "Admin token   : %s\n", token)
 	fmt.Fprintf(os.Stderr, "Audit chain   : %s\n", *auditPath)
+	if slackBot != nil {
+		var modes []string
+		if slackBot.HasSocketMode() {
+			modes = append(modes, "Socket Mode (outbound-only, no public IP)")
+		}
+		if slackBot.HasInteractivityCallback() {
+			modes = append(modes, "HTTP callback /v1/slack/interactions")
+		}
+		fmt.Fprintf(os.Stderr, "Slack HITL    : enabled (%s)\n", strings.Join(modes, " + "))
+	}
 	if tgBot != nil {
 		fmt.Fprintf(os.Stderr, "Telegram HITL : enabled (long-polling, no public IP required)\n")
 	}
@@ -287,22 +382,13 @@ func runServe(args []string) error {
 
 	select {
 	case err := <-errCh:
-		botCancel()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = proxySrv.Shutdown(ctx)
-		_ = adminSrv.Shutdown(ctx)
-		gate.Close()
+		if serr := shutdownAll(); serr != nil {
+			logger.Warn("shutdown completed with errors", "err", serr)
+		}
 		return err
 	case sig := <-sigCh:
 		logger.Info("shutting down", "signal", sig.String())
-		botCancel()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = proxySrv.Shutdown(ctx)
-		_ = adminSrv.Shutdown(ctx)
-		gate.Close()
-		return nil
+		return shutdownAll()
 	}
 }
 
@@ -379,7 +465,7 @@ func runListApprovals(args []string) error {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := readBoundedCLIResponse(resp.Body, 4<<20)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
@@ -421,7 +507,7 @@ func runApprovalAction(action string, args []string) error {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := readBoundedCLIResponse(resp.Body, 4<<20)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
@@ -430,6 +516,17 @@ func runApprovalAction(action string, args []string) error {
 	}
 	fmt.Println(strings.TrimSpace(string(body)))
 	return nil
+}
+
+func readBoundedCLIResponse(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("admin API response exceeded %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 func randomHex(nBytes int) string {

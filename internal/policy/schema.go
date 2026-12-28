@@ -20,10 +20,11 @@ const (
 
 // Config is the root YAML policy document for WireFuse.
 type Config struct {
-	Version  int                     `yaml:"version"`
-	Defaults DefaultsConfig          `yaml:"defaults"`
-	Secrets  map[string]secrets.Spec `yaml:"secrets,omitempty"`
-	Services []ServiceRule           `yaml:"services"`
+	Version          int                     `yaml:"version"`
+	Defaults         DefaultsConfig          `yaml:"defaults"`
+	Secrets          map[string]secrets.Spec `yaml:"secrets,omitempty"`
+	Services         []ServiceRule           `yaml:"services"`
+	strictSecretRefs bool
 }
 
 // DefaultsConfig defines global fail-closed defaults.
@@ -122,6 +123,7 @@ func LoadFile(path string) (*Config, error) {
 // Parse strictly decodes a single YAML document into a validated Config.
 func Parse(raw []byte) (*Config, error) {
 	var cfg Config
+	cfg.strictSecretRefs = true
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil {
@@ -251,27 +253,10 @@ func (c *Config) NormalizeAndValidate() error {
 				return fmt.Errorf("policy: service %q has empty entry in inject.allowed_secrets", svc.Name)
 			}
 		}
-		// Static secret reference validation when secrets section is declared.
-		if len(c.Secrets) > 0 {
-			for hk, tmpl := range svc.Inject.Headers {
-				for _, ref := range secrets.PlaceholderKeys(tmpl) {
-					if _, ok := c.Secrets[ref]; !ok {
-						return fmt.Errorf("policy: service %q inject.headers[%q] references undeclared secret %q", svc.Name, hk, ref)
-					}
-				}
-			}
-			for qk, tmpl := range svc.Inject.Query {
-				for _, ref := range secrets.PlaceholderKeys(tmpl) {
-					if _, ok := c.Secrets[ref]; !ok {
-						return fmt.Errorf("policy: service %q inject.query[%q] references undeclared secret %q", svc.Name, qk, ref)
-					}
-				}
-			}
-			for _, ref := range svc.Inject.AllowedSecrets {
-				if _, ok := c.Secrets[ref]; !ok {
-					return fmt.Errorf("policy: service %q inject.allowed_secrets references undeclared secret %q", svc.Name, ref)
-				}
-			}
+		// Validate secret references statically whenever a secrets map is declared
+		// or explicitly requested via Parse() (strict file validation).
+		if err := validateServiceSecretRefs(svc, c.Secrets, c.strictSecretRefs); err != nil {
+			return err
 		}
 
 		if svc.Extract != nil {
@@ -340,13 +325,39 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 	}
 
-	// Reject ambiguous duplicate routes with overlapping methods.
+	// Reject ambiguous duplicate routes with overlapping methods and effective ports.
 	for i := 0; i < len(c.Services); i++ {
 		for j := i + 1; j < len(c.Services); j++ {
 			a, b := &c.Services[i], &c.Services[j]
-			if a.Host == b.Host && sameOptInt(a.Port, b.Port) && a.PathPrefix == b.PathPrefix && methodsOverlap(a.Methods, b.Methods) {
-				return fmt.Errorf("policy: ambiguous overlapping services %q and %q share host=%s path_prefix=%s with overlapping methods", a.Name, b.Name, a.Host, a.PathPrefix)
+			if a.Host == b.Host && a.PathPrefix == b.PathPrefix && effectivePortsOverlap(a, b) && methodsOverlap(a.Methods, b.Methods) {
+				return fmt.Errorf("policy: ambiguous overlapping services %q and %q share host=%s path_prefix=%s with overlapping ports and methods", a.Name, b.Name, a.Host, a.PathPrefix)
 			}
+		}
+	}
+	return nil
+}
+
+func validateServiceSecretRefs(svc *ServiceRule, declared map[string]secrets.Spec, strict bool) error {
+	if !strict && len(declared) == 0 {
+		return nil
+	}
+	for hk, tmpl := range svc.Inject.Headers {
+		for _, ref := range secrets.PlaceholderKeys(tmpl) {
+			if _, ok := declared[ref]; !ok {
+				return fmt.Errorf("policy: service %q inject.headers[%q] references undeclared secret %q", svc.Name, hk, ref)
+			}
+		}
+	}
+	for qk, tmpl := range svc.Inject.Query {
+		for _, ref := range secrets.PlaceholderKeys(tmpl) {
+			if _, ok := declared[ref]; !ok {
+				return fmt.Errorf("policy: service %q inject.query[%q] references undeclared secret %q", svc.Name, qk, ref)
+			}
+		}
+	}
+	for _, ref := range svc.Inject.AllowedSecrets {
+		if _, ok := declared[ref]; !ok {
+			return fmt.Errorf("policy: service %q inject.allowed_secrets references undeclared secret %q", svc.Name, ref)
 		}
 	}
 	return nil
@@ -357,14 +368,27 @@ func (r *GuardrailRules) HasAmountRules() bool {
 	return r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil
 }
 
-func sameOptInt(a, b *int) bool {
-	if a == nil && b == nil {
-		return true
+func effectivePorts(s *ServiceRule) []int {
+	if s.Port != nil {
+		return []int{*s.Port}
 	}
-	if a == nil || b == nil {
-		return false
+	if s.AllowInsecureHTTP || !isSensitiveService(s) {
+		return []int{443, 80}
 	}
-	return *a == *b
+	return []int{443}
+}
+
+func effectivePortsOverlap(a, b *ServiceRule) bool {
+	pa := effectivePorts(a)
+	pb := effectivePorts(b)
+	for _, x := range pa {
+		for _, y := range pb {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func methodsOverlap(a, b []string) bool {

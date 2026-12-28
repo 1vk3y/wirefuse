@@ -397,10 +397,11 @@ func TestHoldCancelWakesMultipleWaitersAndEmitsAudits(t *testing.T) {
 	gate := NewGate(5*time.Second, "hold", nil)
 	var mu sync.Mutex
 	var events []string
-	gate.SetAuditSink(func(ev string, _ Ticket) {
+	gate.SetAuditSink(func(ev string, _ Ticket) error {
 		mu.Lock()
 		events = append(events, ev)
 		mu.Unlock()
+		return nil
 	})
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -536,5 +537,153 @@ func TestAdminHandlerRejectsBadJSONAndOversizedBody(t *testing.T) {
 	}
 	if st := doPost(`{"note":"` + strings.Repeat("x", maxAdminBodyBytes+1024) + `"}`); st != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized admin body, got %d", st)
+	}
+}
+
+func TestApprovalAuditCompletesBeforeConsumeAndFailsClosed(t *testing.T) {
+	gate := NewGate(5*time.Second, "hold", nil)
+	auditEntered := make(chan struct{})
+	releaseAudit := make(chan struct{})
+	var auditFinished atomic.Bool
+
+	gate.SetAuditSink(func(ev string, _ Ticket) error {
+		if ev == "APPROVAL_APPROVED" {
+			close(auditEntered)
+			<-releaseAudit
+			auditFinished.Store(true)
+		}
+		return nil
+	})
+
+	req := Request{Service: "bank", IntentHash: "sha256:ord" + strings.Repeat("0", 61)}
+	outCh := make(chan Outcome, 1)
+	go func() { outCh <- gate.Authorize(context.Background(), req) }()
+
+	var tkID string
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if p := gate.ListPending(); len(p) == 1 {
+			tkID = p[0].ID
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if tkID == "" {
+		t.Fatal("expected pending ticket")
+	}
+
+	approveDone := make(chan error, 1)
+	go func() {
+		_, err := gate.Approve(tkID, "ops")
+		approveDone <- err
+	}()
+
+	<-auditEntered
+	// While APPROVAL_APPROVED audit is still blocked, waiter MUST NOT wake/consume!
+	select {
+	case out := <-outCh:
+		t.Fatalf("R-P1-04 REGRESSION: waiter consumed grant before approval audit completed: %+v", out)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseAudit)
+	if err := <-approveDone; err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	out := <-outCh
+	if !out.Approved || !auditFinished.Load() {
+		t.Fatalf("expected Approved after audit completion, got %+v auditFinished=%v", out, auditFinished.Load())
+	}
+
+	// Failing AuditSink MUST prevent approval from taking effect.
+	gateFail := NewGate(time.Minute, "async", nil)
+	o := gateFail.Authorize(context.Background(), Request{Service: "bank", IntentHash: "sha256:audf" + strings.Repeat("0", 60)})
+	gateFail.SetAuditSink(func(string, Ticket) error { return errors.New("disk full") })
+	if _, err := gateFail.Approve(o.Ticket.ID, "ops"); !errors.Is(err, ErrAuditFailed) {
+		t.Fatalf("expected ErrAuditFailed when audit sink errors, got %v", err)
+	}
+	got, _ := gateFail.Get(o.Ticket.ID)
+	if got.Status != StatusPending {
+		t.Fatalf("expected ticket to remain pending after failed audit, got %s", got.Status)
+	}
+}
+
+func TestActiveCapCoversApprovedAndClosedGateAndAsyncNotifyBurst(t *testing.T) {
+	gate := NewGate(time.Minute, "async", nil)
+	gate.maxPending = 2
+	gate.maxTerminal = 2
+
+	// Approve 2 tickets without consuming -> 3rd Authorize MUST hit active capacity cap!
+	for i := 0; i < 2; i++ {
+		o := gate.Authorize(context.Background(), Request{
+			Service:    "bank",
+			IntentHash: "sha256:act" + string(rune('a'+i)) + strings.Repeat("0", 60),
+		})
+		if !o.Pending {
+			t.Fatalf("expected pending %d", i)
+		}
+		if _, err := gate.Approve(o.Ticket.ID, "ok"); err != nil {
+			t.Fatalf("Approve %d: %v", i, err)
+		}
+	}
+	o3 := gate.Authorize(context.Background(), Request{
+		Service:    "bank",
+		IntentHash: "sha256:actz" + strings.Repeat("0", 60),
+	})
+	if !errors.Is(o3.Err, ErrTooManyPending) {
+		t.Fatalf("R-P1-05 REGRESSION: expected ErrTooManyPending when 2 approved tickets occupy active cap, got %+v", o3)
+	}
+
+	// Close() must reject subsequent Authorize calls.
+	gate.Close()
+	oClosed := gate.Authorize(context.Background(), Request{
+		Service:    "bank",
+		IntentHash: "sha256:cls" + strings.Repeat("0", 61),
+	})
+	if !errors.Is(oClosed.Err, ErrGateClosed) {
+		t.Fatalf("expected ErrGateClosed after Gate.Close, got %+v", oClosed)
+	}
+
+	// Async notify pool with 1 worker + queue 1 delivers a 3-ticket burst without dropping.
+	var delivered atomic.Int32
+	gAsync := NewGate(time.Minute, "async", NotifierFunc(func(_ context.Context, _ Ticket) error {
+		time.Sleep(15 * time.Millisecond)
+		delivered.Add(1)
+		return nil
+	}))
+	gAsync.EnableAsyncNotify(1, 1)
+	for i := 0; i < 3; i++ {
+		o := gAsync.Authorize(context.Background(), Request{
+			Service:    "bank",
+			IntentHash: "sha256:bst" + string(rune('a'+i)) + strings.Repeat("0", 60),
+		})
+		if !o.Pending {
+			t.Fatalf("expected pending burst %d", i)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && delivered.Load() < 3 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	gAsync.Close()
+	if delivered.Load() != 3 || gAsync.DroppedNotifications() != 0 {
+		t.Fatalf("expected 3/3 async notifications delivered with 0 drops, got delivered=%d drops=%d", delivered.Load(), gAsync.DroppedNotifications())
+	}
+
+	// Trailing JSON in AdminHandler rejected with 400.
+	gAdmin := NewGate(time.Minute, "async", nil)
+	gAdmin.SetAdminToken("tok")
+	oa := gAdmin.Authorize(context.Background(), Request{Service: "bank", IntentHash: "sha256:trl" + strings.Repeat("0", 61)})
+	srv := httptest.NewServer(gAdmin.AdminHandler())
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/approvals/"+oa.Ticket.ID+"/approve", strings.NewReader(`{"note":"ok"}{"junk":1}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do trailing json: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on trailing JSON in AdminHandler, got %d", resp.StatusCode)
 	}
 }

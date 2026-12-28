@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -75,9 +74,8 @@ func ExtractAndHash(method, host, path, rawQuery string, body []byte, cfg *Extra
 			return nil, fmt.Errorf("policy: parse query for intent hash: %w", err)
 		}
 		parsedQuery = vals
-		for k := range vals {
-			sort.Strings(vals[k])
-		}
+		// Encode sorts keys deterministically while preserving value order for
+		// repeated parameters (e.g. steps=pack&steps=label).
 		canonQuery = vals.Encode()
 	}
 
@@ -113,9 +111,6 @@ func ComputeIntentHash(method, host, path, rawQuery, format string, body []byte)
 		vals, err := url.ParseQuery(rawQuery)
 		if err != nil {
 			return "", fmt.Errorf("policy: parse query for intent hash: %w", err)
-		}
-		for k := range vals {
-			sort.Strings(vals[k])
 		}
 		canonQuery = vals.Encode()
 	}
@@ -157,9 +152,6 @@ func CanonicalizeBody(format string, body []byte) ([]byte, error) {
 		vals, err := url.ParseQuery(string(trimmed))
 		if err != nil {
 			return nil, fmt.Errorf("policy: invalid form body: %w", err)
-		}
-		for k := range vals {
-			sort.Strings(vals[k])
 		}
 		return []byte(vals.Encode()), nil
 	default:
@@ -270,10 +262,8 @@ func extractStrictForm(body []byte, query url.Values, cfg *ExtractConfig, out *E
 		}
 	}
 
-	// Produce deterministic canonical form encoding.
-	for k := range vals {
-		sort.Strings(vals[k])
-	}
+	// Produce deterministic canonical form encoding (keys sorted, multi-value
+	// order preserved so ordered business fields retain upstream semantics).
 	return []byte(vals.Encode()), nil
 }
 

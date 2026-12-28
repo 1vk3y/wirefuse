@@ -224,3 +224,34 @@ func TestLoadOrCreateRejectsMismatchedKeyPair(t *testing.T) {
 		t.Fatal("expected LoadOrCreate to reject mismatched ca.crt and ca.key")
 	}
 }
+
+func TestConcurrentLoadOrCreateConvergesOnSingleRootCA(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "concurrent-ca")
+	const workers = 6
+	pems := make([][]byte, workers)
+	var start sync.WaitGroup
+	start.Add(1)
+	var wg sync.WaitGroup
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			start.Wait()
+			c, err := LoadOrCreate(dir)
+			if err != nil {
+				t.Errorf("worker %d LoadOrCreate: %v", idx, err)
+				return
+			}
+			pems[idx] = c.RootPEM()
+		}(i)
+	}
+	start.Done()
+	wg.Wait()
+
+	for i := 1; i < workers; i++ {
+		if !bytes.Equal(pems[0], pems[i]) {
+			t.Fatalf("R-P2-05 REGRESSION: concurrent LoadOrCreate produced divergent Root CAs (worker 0 != worker %d)", i)
+		}
+	}
+}

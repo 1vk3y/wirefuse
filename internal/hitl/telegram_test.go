@@ -465,3 +465,132 @@ func TestTelegramRedactsTokenInErrors(t *testing.T) {
 		t.Fatalf("CRITICAL: Telegram bot token leaked in network error: %s", netErr.Error())
 	}
 }
+
+func TestTelegramStartupDrainRetriesMultiChatSyncAndPagination(t *testing.T) {
+	const botToken = "55555:RECHECK_TG_TOKEN"
+	mockTG := newMockTelegramServer(t, botToken)
+	mockTG.failNextCall = true // First drain getUpdates fails -> must retry!
+
+	gate := NewGate(time.Minute, "async", nil)
+	bot, err := NewTelegramBot(gate, TelegramConfig{
+		Token:                  botToken,
+		AllowedChatIDs:         []int64{1001, 1002},
+		BaseURL:                mockTG.server.URL,
+		PollTimeout:            200 * time.Millisecond,
+		DrainOldUpdatesOnStart: true,
+		HTTPClient:             mockTG.server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramBot: %v", err)
+	}
+
+	// Verify failed drain does NOT falsely set drainedOnce=true.
+	if err := bot.drainOldUpdates(context.Background()); err == nil {
+		t.Fatal("expected first drainOldUpdates to fail")
+	}
+	if err := bot.drainOldUpdates(context.Background()); err != nil {
+		t.Fatalf("expected second drainOldUpdates retry to succeed, got %v", err)
+	}
+
+	// Multi-chat race: approve ticket WHILE Notify is between chat 1001 and chat 1002.
+	tk := Ticket{
+		ID:            "apr_race_sync_1",
+		Service:       "bank",
+		Method:        "POST",
+		Host:          "api.bank.test:443",
+		Path:          "/v1/transfer",
+		IntentHash:    "sha256:aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
+		AmountDisplay: "250.00",
+		Currency:      "USD",
+		Status:        StatusPending,
+		ExpiresAt:     time.Now().Add(time.Minute),
+	}
+	out := gate.Authorize(context.Background(), Request{
+		Service:       tk.Service,
+		Method:        tk.Method,
+		Host:          tk.Host,
+		Path:          tk.Path,
+		IntentHash:    tk.IntentHash,
+		AmountDisplay: tk.AmountDisplay,
+		Currency:      tk.Currency,
+	})
+	tk = out.Ticket
+
+	// Notify sends to 2 chats; immediately approve via gate (simulating CLI/other chat decision).
+	if err := bot.Notify(context.Background(), tk); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if _, err := gate.Approve(tk.ID, "cli-operator"); err != nil {
+		t.Fatalf("gate.Approve: %v", err)
+	}
+	// DecisionListener must have edited BOTH chat cards automatically!
+	mockTG.mu.Lock()
+	edits := len(mockTG.editedMsgs)
+	mockTG.mu.Unlock()
+	if edits != 2 {
+		t.Fatalf("R-P1-07 REGRESSION: expected 2 editMessageText updates via DecisionListener, got %d", edits)
+	}
+
+	// Verify /pending paginates 50 tickets under Telegram's 4,096-character limit!
+	gateMany := NewGate(time.Minute, "async", nil)
+	for i := 0; i < 50; i++ {
+		_ = gateMany.Authorize(context.Background(), Request{
+			Service:       "bank-h2h-transfer",
+			Method:        "POST",
+			Host:          "api.bank.example.com:443",
+			Path:          "/v1/transfer",
+			IntentHash:    "sha256:" + strings.Repeat("a", 58) + strings.ReplaceAll(strings.TrimSpace(time.Duration(i).String()), "n", "0") + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)),
+			AmountDisplay: "250.00",
+			Currency:      "USD",
+			Payee:         "vendor_long_name_for_pagination_check",
+		})
+	}
+	pages := paginatePendingTelegram(gateMany.ListPending())
+	if len(pages) < 2 {
+		t.Fatalf("expected 50 pending tickets to paginate into >= 2 Telegram messages, got %d", len(pages))
+	}
+	for i, p := range pages {
+		if len(p) > 4096 {
+			t.Fatalf("R-P2-07 REGRESSION: page %d exceeds Telegram 4096-char limit (%d chars)", i, len(p))
+		}
+	}
+
+	// Verify canceling context immediately interrupts a stalled outbound /help sendMessage!
+	blockCh := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-blockCh
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer func() {
+		close(blockCh)
+		slowSrv.Close()
+	}()
+
+	slowBot, err := NewTelegramBot(gate, TelegramConfig{
+		Token:          botToken,
+		AllowedChatIDs: []int64{1001},
+		BaseURL:        slowSrv.URL,
+		HTTPClient:     slowSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("slowBot: %v", err)
+	}
+	cmdCtx, cmdCancel := context.WithCancel(context.Background())
+	cmdDone := make(chan struct{})
+	go func() {
+		defer close(cmdDone)
+		slowBot.handleCommand(cmdCtx, &tgMessage{
+			MessageID: 1,
+			From:      &tgUser{ID: 1},
+			Chat:      tgChat{ID: 1001},
+			Text:      "/help",
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cmdCancel()
+	select {
+	case <-cmdDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("R-P1-08 REGRESSION: handleCommand ignored context cancellation on slow outbound call")
+	}
+}

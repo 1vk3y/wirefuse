@@ -63,8 +63,8 @@ func Load(specs map[string]Spec) (*Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("secrets: stat file for %q: %w", name, err)
 		}
-		if info.Mode().Perm()&0o077 != 0 {
-			return nil, fmt.Errorf("secrets: file %q for %q has unsafe permissions %#o (must be 0600)", spec.FromFile, name, info.Mode().Perm())
+		if err := checkSecretFilePermissions(name, spec.FromFile, info); err != nil {
+			return nil, err
 		}
 		raw, err := os.ReadFile(spec.FromFile)
 		if err != nil {

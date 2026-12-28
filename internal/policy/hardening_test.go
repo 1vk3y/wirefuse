@@ -158,11 +158,15 @@ func TestStatePersistenceFailureDoesNotDivergeMemoryAndSurvivesRestart(t *testin
 		t.Fatalf("expected ErrSpendCannotRelease for DISPATCHING entry, got %v", err)
 	}
 
-	// Reopen from disk -> both velocity count (1/2) and spend (1000) must be restored!
+	// Close first writer (releasing exclusive lock) and reopen from disk -> both velocity count (1/2) and spend (1000) must be restored!
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
 	st2, err := OpenState(statePath)
 	if err != nil {
 		t.Fatalf("reopen OpenState: %v", err)
 	}
+	defer func() { _ = st2.Close() }()
 	if got := st2.DailySpendSnapshot("bank"); got != 1000 {
 		t.Fatalf("expected restored spend 1000, got %d", got)
 	}
@@ -312,5 +316,121 @@ func TestStripeExampleDisplaysHumanAmountAndCurrency(t *testing.T) {
 	})
 	if resOver.Decision != DecisionDeny || resOver.ReasonCode != "DAILY_LIMIT_EXCEEDED" || !strings.Contains(resOver.Message, "800.00") {
 		t.Fatalf("expected DAILY_LIMIT_EXCEEDED with formatted display for $800, got %+v", resOver)
+	}
+}
+
+func TestSpendTransitionsCrashRecoverySingleWriterLockAndFormOrder(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "ledger.json")
+
+	// 1. Corrupt 0-byte state file MUST fail closed.
+	if err := os.WriteFile(statePath, nil, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	if _, err := OpenState(statePath); err == nil {
+		t.Fatal("expected OpenState to reject 0-byte state file")
+	}
+	_ = os.Remove(statePath)
+
+	// 2. Single-writer exclusive lock blocks a second concurrent writer.
+	st1, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState 1: %v", err)
+	}
+	if _, err := OpenState(statePath); !errors.Is(err, ErrStateLocked) {
+		t.Fatalf("R-P1-02 REGRESSION: expected ErrStateLocked for second writer, got %v", err)
+	}
+
+	// 3. Explicit state transitions & rejection of unknown ID / illegal transitions.
+	if err := st1.MarkDispatched("bank", "nonexistent"); !errors.Is(err, ErrSpendNotFound) {
+		t.Fatalf("expected ErrSpendNotFound for missing ID, got %v", err)
+	}
+	id1, _, ok, err := st1.ReserveDailySpend("bank", "req_1", 1000, 10000)
+	if err != nil || !ok {
+		t.Fatalf("reserve 1: ok=%v err=%v", ok, err)
+	}
+	id2, _, ok, err := st1.ReserveDailySpend("bank", "req_2", 2000, 10000)
+	if err != nil || !ok {
+		t.Fatalf("reserve 2: ok=%v err=%v", ok, err)
+	}
+	id3, _, ok, err := st1.ReserveDailySpend("bank", "req_3", 3000, 10000)
+	if err != nil || !ok {
+		t.Fatalf("reserve 3: ok=%v err=%v", ok, err)
+	}
+	if err := st1.MarkDispatched("bank", id1); err != nil {
+		t.Fatalf("MarkDispatched id1: %v", err)
+	}
+	if err := st1.MarkCommitted("bank", id1); err != nil {
+		t.Fatalf("MarkCommitted id1: %v", err)
+	}
+	// Illegal backward transition COMMITTED -> DISPATCHING MUST fail.
+	if err := st1.MarkDispatched("bank", id1); !errors.Is(err, ErrInvalidSpendTransition) {
+		t.Fatalf("R-P1-01 REGRESSION: expected ErrInvalidSpendTransition for COMMITTED -> DISPATCHING, got %v", err)
+	}
+	// Leave id2 in DISPATCHING (simulating crash in-flight) and id3 in RESERVED (simulating crash pre-send).
+	if err := st1.MarkDispatched("bank", id2); err != nil {
+		t.Fatalf("MarkDispatched id2: %v", err)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	// Reopen after simulated crash:
+	// - id1 (1000) stays COMMITTED
+	// - id2 (2000, was DISPATCHING) is promoted conservatively to UNKNOWN
+	// - id3 (3000, was RESERVED) is discarded so orphaned pre-send capacity doesn't leak!
+	st2, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState 2: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	if got := st2.DailySpendSnapshot("bank"); got != 3000 {
+		t.Fatalf("crash recovery spend mismatch: expected 3000 (1000 committed + 2000 unknown), got %d", got)
+	}
+	if status, exists := st2.SpendStatusOf("bank", id2); !exists || status != SpendUnknown {
+		t.Fatalf("expected orphaned DISPATCHING entry to recover as UNKNOWN, got exists=%v status=%s", exists, status)
+	}
+	if _, exists := st2.SpendStatusOf("bank", id3); exists {
+		t.Fatal("expected orphaned pre-dispatch RESERVED entry to be cleared on crash recovery")
+	}
+
+	// 4. Form multi-value parameter ordering preserved (R-P2-02).
+	cfg := &ExtractConfig{Format: "form", Amount: "amount", AmountScale: 1}
+	intent, err := ExtractAndHash("POST", "api.stripe.com", "/v1/jobs", "", []byte("steps=pack&steps=label&amount=100"), cfg)
+	if err != nil {
+		t.Fatalf("ExtractAndHash form: %v", err)
+	}
+	if string(intent.CanonicalBody) != "amount=100&steps=pack&steps=label" {
+		t.Fatalf("R-P2-02 REGRESSION: form multi-value order altered: %s", string(intent.CanonicalBody))
+	}
+
+	// 5. Strict Parse rejects undeclared secret even when secrets map is empty, AND catches omitted vs explicit default port overlap (R-P2-03).
+	if _, err := Parse([]byte(`
+version: 1
+services:
+  - name: s1
+    host: api.example.com
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:UNDECLARED}}"
+`)); err == nil {
+		t.Fatal("R-P2-03 REGRESSION: expected Parse to reject undeclared secret when secrets section is omitted")
+	}
+
+	if _, err := Parse([]byte(`
+version: 1
+services:
+  - name: s1
+    host: api.example.com
+    path_prefix: /v1/pay
+    methods: ["POST"]
+  - name: s2
+    host: api.example.com
+    port: 443
+    path_prefix: /v1/pay
+    methods: ["POST"]
+`)); err == nil {
+		t.Fatal("R-P2-03 REGRESSION: expected Parse to reject omitted default port 443 vs explicit port 443 route conflict")
 	}
 }

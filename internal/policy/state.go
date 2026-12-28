@@ -16,18 +16,28 @@ import (
 type SpendStatus string
 
 const (
-	SpendReserved    SpendStatus = "reserved"    // Pre-dispatch capacity lock; may be released if denied/aborted before send
-	SpendDispatching SpendStatus = "dispatching" // Upstream send initiated; must NOT be blindly refunded
-	SpendCommitted   SpendStatus = "committed"   // Upstream response received
-	SpendUnknown     SpendStatus = "unknown"     // Post-send network/read error; retained conservatively in 24h cap
+	SpendReserved    SpendStatus = "reserved"    // Pre-dispatch capacity lock; may transition to DISPATCHING or RELEASED
+	SpendDispatching SpendStatus = "dispatching" // Upstream send initiated; may transition to COMMITTED or UNKNOWN
+	SpendCommitted   SpendStatus = "committed"   // Terminal: upstream response received
+	SpendUnknown     SpendStatus = "unknown"     // Terminal (until reconciled): post-send ambiguity retained in 24h cap
 )
 
 var (
 	// ErrSpendCannotRelease is returned when attempting to refund a ledger entry
 	// that has already entered dispatching/committed/unknown state.
 	ErrSpendCannotRelease = errors.New("policy: spend entry can no longer be released after dispatch")
+	// ErrSpendNotFound is returned when transitioning a non-existent reservation ID.
+	ErrSpendNotFound = errors.New("policy: spend reservation not found")
+	// ErrInvalidSpendTransition is returned on illegal ledger state transitions.
+	ErrInvalidSpendTransition = errors.New("policy: invalid spend state transition")
 	// ErrAmountOverflow is returned when cumulative spend arithmetic overflows int64.
 	ErrAmountOverflow = errors.New("policy: cumulative spend arithmetic overflow")
+	// ErrStateLocked is returned when another process holds the exclusive writer lock.
+	ErrStateLocked = errors.New("policy: state file is locked by another WireFuse writer")
+	// ErrStateBroken is returned once a disk persistence error leaves durable state uncertain.
+	ErrStateBroken = errors.New("policy: state store entered fail-closed mode after persistence failure")
+	// ErrStateClosed is returned when mutating a closed StateStore.
+	ErrStateClosed = errors.New("policy: state store is closed")
 )
 
 type spendEntry struct {
@@ -61,19 +71,30 @@ type persistedState struct {
 }
 
 // StateStore tracks rolling per-minute request counts and rolling 24h
-// cumulative spend per service. All mutations persist durably (CreateTemp +
-// Sync + Close + Rename) BEFORE publishing updated state in memory so memory
-// and disk never diverge on I/O failure.
+// cumulative spend per service. Enforces single-writer file locking and atomic
+// durable persistence (CreateTemp + Sync + Close + Rename + dir Sync) BEFORE
+// publishing updated in-memory state.
 type StateStore struct {
-	mu       sync.Mutex
-	path     string
-	now      func() time.Time
-	requests map[string][]int64      // service -> unix nano timestamps (1m window)
-	spends   map[string][]spendEntry // service -> spend entries (24h window)
-	seq      uint64
+	mu        sync.Mutex
+	path      string
+	lock      *fileLock
+	closed    bool
+	brokenErr error
+	now       func() time.Time
+	requests  map[string][]int64      // service -> unix nano timestamps (1m window)
+	spends    map[string][]spendEntry // service -> spend entries (24h window)
+	seq       uint64
+
+	// Optional fault-injection hook for tests (runs inside persistSnapshotLocked).
+	persistHook func(path string, data []byte) error
 }
 
-// OpenState creates an in-memory or file-backed StateStore.
+// OpenState creates an in-memory or exclusively-locked file-backed StateStore.
+// On restart recovery:
+//   - Pre-existing zero-byte state files fail closed as corrupt.
+//   - Orphaned RESERVED entries (never dispatched before crash) are discarded.
+//   - Orphaned DISPATCHING entries (in-flight during crash) are conservatively
+//     promoted to UNKNOWN so they remain counted against 24h caps until reconciled.
 func OpenState(path string) (*StateStore, error) {
 	st := &StateStore{
 		path:     path,
@@ -81,64 +102,131 @@ func OpenState(path string) (*StateStore, error) {
 		requests: make(map[string][]int64),
 		spends:   make(map[string][]spendEntry),
 	}
-	if path != "" {
+	if path == "" {
+		return st, nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("policy: create state dir: %w", err)
+	}
+	fl, err := acquireStateLock(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	st.lock = fl
+
+	info, statErr := os.Stat(path)
+	if statErr == nil {
+		if info.Size() == 0 {
+			_ = fl.Close()
+			return nil, fmt.Errorf("policy: corrupt empty (0-byte) state file %s", path)
+		}
 		raw, err := os.ReadFile(path)
-		if err == nil && len(raw) > 0 {
-			var ps persistedState
-			if uerr := json.Unmarshal(raw, &ps); uerr != nil {
-				return nil, fmt.Errorf("policy: corrupt state file %s: %w", path, uerr)
-			}
-			if ps.Version != 0 && ps.Version != 1 && ps.Version != 2 {
-				return nil, fmt.Errorf("policy: unsupported state file version %d in %s", ps.Version, path)
-			}
-			now := st.now().UnixNano()
-			reqCutoff := now - int64(time.Minute)
-			spendCutoff := now - int64(24*time.Hour)
-
-			for svc, tsList := range ps.Requests {
-				var kept []int64
-				for _, ts := range tsList {
-					if ts >= reqCutoff {
-						kept = append(kept, ts)
-					}
-				}
-				if len(kept) > 0 {
-					st.requests[svc] = kept
-				}
-			}
-
-			for svc, entries := range ps.Spends {
-				var kept []spendEntry
-				var sum int64
-				for _, e := range entries {
-					if e.AmountMinor < 0 {
-						return nil, fmt.Errorf("policy: corrupt state file %s: negative spend %d for service %q", path, e.AmountMinor, svc)
-					}
-					if e.Status == "" {
-						// Legacy v1 entries without status default conservatively to committed.
-						e.Status = SpendCommitted
-					}
-					if e.ReservedAt == 0 && e.Timestamp > 0 {
-						e.ReservedAt = e.Timestamp
-					}
-					if e.effectiveTimestamp() >= spendCutoff {
-						var ok bool
-						sum, ok = checkedAddInt64(sum, e.AmountMinor)
-						if !ok {
-							return nil, fmt.Errorf("policy: corrupt state file %s: cumulative spend overflow for service %q", path, svc)
-						}
-						kept = append(kept, e)
-					}
-				}
-				if len(kept) > 0 {
-					st.spends[svc] = kept
-				}
-			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			_ = fl.Close()
 			return nil, fmt.Errorf("policy: read state file %s: %w", path, err)
 		}
+		var ps persistedState
+		if uerr := json.Unmarshal(raw, &ps); uerr != nil {
+			_ = fl.Close()
+			return nil, fmt.Errorf("policy: corrupt state file %s: %w", path, uerr)
+		}
+		if ps.Version != 0 && ps.Version != 1 && ps.Version != 2 {
+			_ = fl.Close()
+			return nil, fmt.Errorf("policy: unsupported state file version %d in %s", ps.Version, path)
+		}
+		now := st.now().UnixNano()
+		reqCutoff := now - int64(time.Minute)
+		spendCutoff := now - int64(24*time.Hour)
+
+		for svc, tsList := range ps.Requests {
+			var kept []int64
+			for _, ts := range tsList {
+				if ts >= reqCutoff {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) > 0 {
+				st.requests[svc] = kept
+			}
+		}
+
+		needsRecoveryPersist := false
+		for svc, entries := range ps.Spends {
+			var kept []spendEntry
+			var sum int64
+			for _, e := range entries {
+				if e.AmountMinor < 0 {
+					_ = fl.Close()
+					return nil, fmt.Errorf("policy: corrupt state file %s: negative spend %d for service %q", path, e.AmountMinor, svc)
+				}
+				if e.ReservedAt == 0 && e.Timestamp > 0 {
+					e.ReservedAt = e.Timestamp
+				}
+				switch e.Status {
+				case "":
+					// Legacy v1 entries without status default conservatively to committed.
+					e.Status = SpendCommitted
+					needsRecoveryPersist = true
+				case SpendReserved:
+					// Crash before upstream dispatch: release orphaned pre-dispatch capacity.
+					needsRecoveryPersist = true
+					continue
+				case SpendDispatching:
+					// Crash while upstream call was in flight: conservatively retain as UNKNOWN.
+					e.Status = SpendUnknown
+					needsRecoveryPersist = true
+				case SpendCommitted, SpendUnknown:
+				default:
+					_ = fl.Close()
+					return nil, fmt.Errorf("policy: corrupt state file %s: unknown spend status %q", path, e.Status)
+				}
+
+				if e.effectiveTimestamp() >= spendCutoff {
+					var ok bool
+					sum, ok = checkedAddInt64(sum, e.AmountMinor)
+					if !ok {
+						_ = fl.Close()
+						return nil, fmt.Errorf("policy: corrupt state file %s: cumulative spend overflow for service %q", path, svc)
+					}
+					kept = append(kept, e)
+				}
+			}
+			if len(kept) > 0 {
+				st.spends[svc] = kept
+			}
+		}
+		if needsRecoveryPersist {
+			if err := st.persistSnapshotLocked(st.requests, st.spends); err != nil {
+				_ = fl.Close()
+				return nil, fmt.Errorf("policy: persist recovered state %s: %w", path, err)
+			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		_ = fl.Close()
+		return nil, fmt.Errorf("policy: stat state file %s: %w", path, statErr)
 	}
+
 	return st, nil
+}
+
+// Close releases the exclusive state file lock and prevents further mutations.
+func (s *StateStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.lock != nil {
+		err := s.lock.Close()
+		s.lock = nil
+		return err
+	}
+	return nil
 }
 
 // CheckAndRecordVelocity enforces rolling 60-second request rate limits and
@@ -149,6 +237,9 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return false, err
+	}
 
 	now := s.now().UnixNano()
 	cutoff := now - int64(time.Minute)
@@ -188,6 +279,9 @@ func (s *StateStore) ReserveDailySpend(service, requestID string, amountMinor, d
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return "", 0, false, err
+	}
 
 	now := s.now().UnixNano()
 	cutoff := now - int64(24*time.Hour)
@@ -247,8 +341,8 @@ func (s *StateStore) MarkDispatched(service, reservationID string) error {
 	return s.transitionSpend(service, reservationID, SpendDispatching)
 }
 
-// MarkCommitted transitions a RESERVED/DISPATCHING entry to COMMITTED once an
-// upstream response is received.
+// MarkCommitted transitions a DISPATCHING entry to COMMITTED once an upstream
+// response is received.
 func (s *StateStore) MarkCommitted(service, reservationID string) error {
 	return s.transitionSpend(service, reservationID, SpendCommitted)
 }
@@ -259,12 +353,29 @@ func (s *StateStore) MarkUnknown(service, reservationID string) error {
 	return s.transitionSpend(service, reservationID, SpendUnknown)
 }
 
+func isValidSpendTransition(from, to SpendStatus) bool {
+	if from == to {
+		return true // idempotent retry of the same state
+	}
+	switch from {
+	case SpendReserved:
+		return to == SpendDispatching
+	case SpendDispatching:
+		return to == SpendCommitted || to == SpendUnknown
+	default:
+		return false
+	}
+}
+
 func (s *StateStore) transitionSpend(service, reservationID string, nextStatus SpendStatus) error {
 	if s == nil || reservationID == "" {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return err
+	}
 
 	existing := s.spends[service]
 	idx := -1
@@ -275,6 +386,13 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 		}
 	}
 	if idx < 0 {
+		return fmt.Errorf("%w: %s", ErrSpendNotFound, reservationID)
+	}
+	curStatus := existing[idx].Status
+	if !isValidSpendTransition(curStatus, nextStatus) {
+		return fmt.Errorf("%w: %s -> %s for %s", ErrInvalidSpendTransition, curStatus, nextStatus, reservationID)
+	}
+	if curStatus == nextStatus {
 		return nil
 	}
 
@@ -299,7 +417,7 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 }
 
 // ReleaseSpend refunds a RESERVED spend entry when a request is rejected before
-// upstream dispatch (e.g. HITL denial, missing secret, pre-connect SSRF block).
+// upstream dispatch (e.g. HITL denial, missing secret, pre-dispatch audit error).
 // Refuses to refund entries already in DISPATCHING/COMMITTED/UNKNOWN state.
 func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 	if s == nil || reservationID == "" {
@@ -307,6 +425,9 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return err
+	}
 
 	existing := s.spends[service]
 	idx := -1
@@ -317,9 +438,9 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 		}
 	}
 	if idx < 0 {
-		return nil
+		return fmt.Errorf("%w: %s", ErrSpendNotFound, reservationID)
 	}
-	if existing[idx].Status != "" && existing[idx].Status != SpendReserved {
+	if existing[idx].Status != SpendReserved {
 		return fmt.Errorf("%w: entry %s is %s", ErrSpendCannotRelease, reservationID, existing[idx].Status)
 	}
 
@@ -367,13 +488,29 @@ func (s *StateStore) SpendStatusOf(service, reservationID string) (SpendStatus, 
 	return "", false
 }
 
-func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry) error {
-	if s.path == "" {
+// BrokenErr returns the non-nil persistence error if the store entered fail-closed mode.
+func (s *StateStore) BrokenErr() error {
+	if s == nil {
 		return nil
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("policy: create state dir: %w", err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.brokenErr
+}
+
+func (s *StateStore) checkWritableLocked() error {
+	if s.closed {
+		return ErrStateClosed
+	}
+	if s.brokenErr != nil {
+		return fmt.Errorf("%w: %v", ErrStateBroken, s.brokenErr)
+	}
+	return nil
+}
+
+func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry) error {
+	if s.path == "" && s.persistHook == nil {
+		return nil
 	}
 	data, err := json.MarshalIndent(persistedState{
 		Version:  2,
@@ -382,6 +519,20 @@ func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[s
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("policy: marshal state: %w", err)
+	}
+	if s.persistHook != nil {
+		if err := s.persistHook(s.path, data); err != nil {
+			s.brokenErr = err
+			return err
+		}
+		if s.path == "" {
+			return nil
+		}
+	}
+
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("policy: create state dir: %w", err)
 	}
 
 	tmpFile, err := os.CreateTemp(dir, ".wirefuse-state-*.tmp")
@@ -413,10 +564,11 @@ func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[s
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("policy: rename state file: %w", err)
 	}
-	// Best-effort directory fsync for crash durability on POSIX filesystems.
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	if err := syncDirectory(dir); err != nil {
+		// Rename succeeded on disk, but dir fsync could not be confirmed: enter
+		// fail-closed broken mode until operator/restart verifies durable state.
+		s.brokenErr = err
+		return err
 	}
 	return nil
 }

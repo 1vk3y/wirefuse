@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wirefuse/wirefuse/internal/audit"
 	"github.com/wirefuse/wirefuse/internal/hitl"
@@ -28,6 +30,7 @@ const RequestIDHeader = "X-WireFuse-Request-ID"
 var (
 	errBodyTooLarge = errors.New("proxy: body exceeds max_body_bytes limit")
 
+	// RFC 9110 §7.6.1 hop-by-hop headers (note standard singular "Trailer").
 	hopByHopHeaders = map[string]struct{}{
 		"Connection":          {},
 		"Keep-Alive":          {},
@@ -35,7 +38,7 @@ var (
 		"Proxy-Authorization": {},
 		"Proxy-Connection":    {},
 		"Te":                  {},
-		"Trailers":            {},
+		"Trailer":             {},
 		"Transfer-Encoding":   {},
 		"Upgrade":             {},
 	}
@@ -104,7 +107,7 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 			msg = "request body exceeds WireFuse max_body_bytes limit"
 		}
 		_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), code, status, false, "")
-		writeJSONError(w, status, code, msg, "")
+		tx.writeError(status, code, msg, nil)
 		return
 	}
 
@@ -119,8 +122,8 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 		if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
 			tx.releasePreDispatchSpend()
 			_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "UNSUPPORTED_REQUEST_ENCODING", http.StatusUnsupportedMediaType, false, "")
-			w.Header().Set("X-WireFuse-Decision", "DENY")
-			writeJSONError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_REQUEST_ENCODING", "compressed request bodies are not permitted on policy-inspected endpoints", tx.intentHash)
+			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
+			tx.writeError(http.StatusUnsupportedMediaType, "UNSUPPORTED_REQUEST_ENCODING", "compressed request bodies are not permitted on policy-inspected endpoints", nil)
 			return
 		}
 	}
@@ -145,7 +148,7 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 	defer func() { _ = resp.Body.Close() }()
 
 	// Stage 6: Bounded response reading, single-layer fail-closed decoding,
-	// precompiled 5-layer redaction, protocol-accurate headers, and terminal audit.
+	// precompiled 5-layer redaction, durable ledger/audit commit, and response flush.
 	tx.handleResponse(resp, redactor)
 }
 
@@ -185,7 +188,7 @@ func (tx *txContext) evaluatePolicy(rawBody []byte) bool {
 		}
 		_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), eval.ReasonCode, status, false, "")
 		tx.w.Header().Set("X-WireFuse-Decision", "DENY")
-		writeJSONError(tx.w, status, eval.ReasonCode, eval.Message, tx.intentHash)
+		tx.writeError(status, eval.ReasonCode, eval.Message, nil)
 		return false
 	}
 	return true
@@ -198,7 +201,7 @@ func (tx *txContext) enforceHITL() bool {
 	if tx.srv.gate == nil {
 		tx.releasePreDispatchSpend()
 		_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "HITL_UNAVAILABLE", http.StatusServiceUnavailable, false, "")
-		writeJSONError(tx.w, http.StatusServiceUnavailable, "HITL_UNAVAILABLE", "approval required but HITL gate is not configured (fail-closed)", tx.intentHash)
+		tx.writeError(http.StatusServiceUnavailable, "HITL_UNAVAILABLE", "approval required but HITL gate is not configured (fail-closed)", nil)
 		return false
 	}
 
@@ -222,21 +225,24 @@ func (tx *txContext) enforceHITL() bool {
 		// Release pre-dispatch capacity until the retried call actually consumes its single-use grant.
 		tx.releasePreDispatchSpend()
 		if err := tx.recordAudit("REQUEST_ESCALATED", string(policy.DecisionEscalate), tx.eval.ReasonCode, http.StatusPreconditionRequired, false, ""); err != nil {
-			tx.failAuditUnavailable(err)
+			tx.failPreDispatchAudit(err)
 			return false
 		}
-		tx.w.Header().Set("Content-Type", "application/json")
+		ticketStatus := string(outcome.Ticket.Status)
+		if ticketStatus == "" {
+			ticketStatus = string(hitl.StatusPending)
+		}
 		tx.w.Header().Set("X-WireFuse-Decision", "ESCALATE")
-		tx.w.WriteHeader(http.StatusPreconditionRequired)
-		_ = json.NewEncoder(tx.w).Encode(map[string]any{
-			"error":       "APPROVAL_REQUIRED",
-			"status":      "pending",
-			"request_id":  tx.requestID,
-			"approval_id": outcome.Ticket.ID,
-			"intent_hash": tx.intentHash,
-			"expires_at":  outcome.Ticket.ExpiresAt,
-			"message":     tx.eval.Message,
-			"hint":        "Approve this exact intent and retry with identical payload (optionally passing X-WireFuse-Approval-ID).",
+		tx.writeJSONPayload(http.StatusPreconditionRequired, map[string]any{
+			"error":          "APPROVAL_REQUIRED",
+			"status":         ticketStatus,
+			"retry_required": true,
+			"request_id":     tx.requestID,
+			"approval_id":    outcome.Ticket.ID,
+			"intent_hash":    tx.intentHash,
+			"expires_at":     outcome.Ticket.ExpiresAt,
+			"message":        tx.eval.Message,
+			"hint":           "Approve this exact intent and retry with identical payload (optionally passing X-WireFuse-Approval-ID).",
 		})
 		return false
 	}
@@ -245,7 +251,9 @@ func (tx *txContext) enforceHITL() bool {
 		tx.releasePreDispatchSpend()
 		status := http.StatusForbidden
 		code := "APPROVAL_DENIED"
-		evType := "APPROVAL_DENIED"
+		// Operator denial is already logged as APPROVAL_DENIED by Gate.AuditSink;
+		// log the HTTP request rejection as REQUEST_DENIED to avoid duplicate APPROVAL_DENIED events.
+		evType := "REQUEST_DENIED"
 		switch {
 		case errors.Is(outcome.Err, hitl.ErrIntentMismatch):
 			code = "INTENT_MISMATCH"
@@ -257,16 +265,19 @@ func (tx *txContext) enforceHITL() bool {
 			status = http.StatusRequestTimeout
 		case errors.Is(outcome.Err, hitl.ErrTicketNotFound):
 			code = "APPROVAL_NOT_FOUND"
+		case errors.Is(outcome.Err, hitl.ErrTooManyPending), errors.Is(outcome.Err, hitl.ErrGateClosed):
+			code = "HITL_UNAVAILABLE"
+			status = http.StatusServiceUnavailable
 		}
 		_ = tx.recordAudit(evType, string(policy.DecisionDeny), code, status, false, outcome.Ticket.DecisionNote)
 		tx.w.Header().Set("X-WireFuse-Decision", "DENY")
-		writeJSONError(tx.w, status, code, outcome.Err.Error(), tx.intentHash)
+		tx.writeError(status, code, outcome.Err.Error(), nil)
 		return false
 	}
 
 	if err := tx.recordAudit("GRANT_CONSUMED", string(policy.DecisionAllow), "SINGLE_USE_GRANT_CONSUMED", 0, false, outcome.Ticket.DecisionNote); err != nil {
 		tx.releasePreDispatchSpend()
-		tx.failAuditUnavailable(err)
+		tx.failPreDispatchAudit(err)
 		return false
 	}
 	return true
@@ -286,7 +297,7 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 	}
 
 	// Forward the exact canonicalized body inspected by the policy engine so
-	// parser differentials (JSON duplicate/case keys, form ordering) cannot occur.
+	// parser differentials (JSON duplicate/case keys, form encoding) cannot occur.
 	outBody := rawBody
 	if tx.eval.Service != nil && tx.eval.Service.Extract != nil && tx.eval.Intent != nil && len(tx.eval.Intent.CanonicalBody) > 0 {
 		outBody = tx.eval.Intent.CanonicalBody
@@ -309,7 +320,6 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 			outURL.RawQuery = q.Encode()
 		}
 		if tx.eval.Service.Inject.BodySubstitution && len(outBody) > 0 && secrets.ContainsPlaceholder(string(outBody)) {
-			// Enforce per-service allowed_secrets scope to block cross-service secret exfiltration.
 			allowed := tx.eval.Service.Inject.AllowedSecretSet()
 			if len(allowed) == 0 {
 				tx.releasePreDispatchSpend()
@@ -331,7 +341,7 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 	if err != nil {
 		tx.releasePreDispatchSpend()
 		_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "UPSTREAM_BUILD_ERROR", http.StatusBadGateway, false, "")
-		writeJSONError(tx.w, http.StatusBadGateway, "UPSTREAM_BUILD_ERROR", err.Error(), tx.intentHash)
+		tx.writeError(http.StatusBadGateway, "UPSTREAM_BUILD_ERROR", err.Error(), nil)
 		return nil, nil, false
 	}
 	outReq.Host = canonicalHostHeader(scheme, tx.target)
@@ -354,7 +364,6 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 		}
 	}
 
-	// Reuse the Store's precompiled immutable Redactor (covers ALL loaded vault secrets).
 	var redactor *secrets.Redactor
 	if tx.srv.secrets != nil {
 		redactor = tx.srv.secrets.Redactor()
@@ -363,7 +372,6 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 		redactor = secrets.NewRedactor(extraInjected)
 	}
 	if !redactor.Empty() {
-		// Explicitly negotiate uncompressed responses so 5-layer redaction inspects plaintext reliably.
 		outReq.Header.Set("Accept-Encoding", "identity")
 	}
 
@@ -374,7 +382,7 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 	// 1. Fail-closed pre-dispatch audit entry BEFORE sending money/side-effect upstream.
 	if err := tx.recordAudit("REQUEST_DISPATCHING", string(policy.DecisionAllow), tx.eval.ReasonCode, 0, false, ""); err != nil {
 		tx.releasePreDispatchSpend()
-		tx.failAuditUnavailable(err)
+		tx.failPreDispatchAudit(err)
 		return nil, false
 	}
 
@@ -384,7 +392,8 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 		if err := tx.srv.engine.State().MarkDispatched(tx.svcName, tx.spendReserveID); err != nil {
 			tx.releasePreDispatchSpend()
 			_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, err.Error())
-			writeJSONError(tx.w, http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "failed to persist dispatch ledger state (fail-closed)", tx.intentHash)
+			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
+			tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "failed to persist dispatch ledger state (fail-closed)", nil)
 			return nil, false
 		}
 		tx.dispatched = true
@@ -400,38 +409,52 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 		code := "UPSTREAM_OUTCOME_UNKNOWN"
 		evType := "UPSTREAM_OUTCOME_UNKNOWN"
 		status := http.StatusBadGateway
+		extra := map[string]any{
+			"upstream_outcome": "unknown",
+			"do_not_retry":     true,
+		}
 		if errors.Is(err, ErrPrivateIPBlocked) {
 			code = "SSRF_BLOCKED"
 			evType = "SSRF_BLOCKED"
 			status = http.StatusForbidden
+			extra["upstream_outcome"] = "blocked_before_connect"
+			extra["do_not_retry"] = false
 		}
 		// Never blindly refund after entering DISPATCHING; mark UNKNOWN so 24h cap holds conservatively.
 		if tx.svcName != "" && tx.spendReserveID != "" {
 			if merr := tx.srv.engine.State().MarkUnknown(tx.svcName, tx.spendReserveID); merr != nil {
 				tx.srv.logger.Error("failed to mark spend entry UNKNOWN", "request_id", tx.requestID, "err", merr)
+				extra["ledger_persistence_error"] = true
 			}
 		}
 		_ = tx.recordAudit(evType, "UNKNOWN", code, status, false, err.Error())
-		writeJSONError(tx.w, status, code, err.Error(), tx.intentHash)
+		tx.writeError(status, code, err.Error(), extra)
 		return nil, false
 	}
 
-	// Attach cancel to resp.Body.Close so the timeout budget covers reading the response body too.
 	resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel}
 	return resp, true
 }
 
 func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redactor) {
-	// Mark spend ledger COMMITTED now that upstream returned an HTTP response.
+	// 1. Durably commit spend ledger BEFORE returning success to caller (R-P0-01).
 	if tx.svcName != "" && tx.spendReserveID != "" {
 		if err := tx.srv.engine.State().MarkCommitted(tx.svcName, tx.spendReserveID); err != nil {
-			tx.srv.logger.Error("failed to mark spend entry COMMITTED", "request_id", tx.requestID, "err", err)
+			tx.srv.logger.Error("failed to persist terminal COMMITTED spend state", "request_id", tx.requestID, "err", err)
+			_ = tx.recordAudit("LEDGER_PERSISTENCE_FAILED", "UNKNOWN", "LEDGER_PERSISTENCE_FAILED", http.StatusServiceUnavailable, false, err.Error())
+			tx.failPostDispatchPersistence(
+				"LEDGER_PERSISTENCE_FAILED",
+				"upstream executed request, but terminal spend ledger persistence failed; do NOT blindly retry — reconcile using request_id",
+				resp.StatusCode,
+			)
+			return
 		}
 	}
 
-	isBodyless := tx.r.Method == http.MethodHead ||
-		resp.StatusCode == http.StatusNoContent ||
-		resp.StatusCode == http.StatusNotModified
+	isHead := tx.r.Method == http.MethodHead
+	isNoContent := resp.StatusCode == http.StatusNoContent
+	isNotModified := resp.StatusCode == http.StatusNotModified
+	isBodyless := isHead || isNoContent || isNotModified
 
 	var respBody []byte
 	if !isBodyless {
@@ -445,7 +468,11 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 				msg = "upstream response exceeds WireFuse max_body_bytes"
 			}
 			_ = tx.recordAudit(code, "ERROR", code, http.StatusBadGateway, false, err.Error())
-			writeJSONError(tx.w, http.StatusBadGateway, code, msg, tx.intentHash)
+			tx.writeError(http.StatusBadGateway, code, msg, map[string]any{
+				"upstream_executed": true,
+				"upstream_status":   resp.StatusCode,
+				"do_not_retry":      true,
+			})
 			return
 		}
 	}
@@ -462,7 +489,11 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 				msg = "decompressed upstream response exceeds WireFuse max_body_bytes"
 			}
 			_ = tx.recordAudit("RESPONSE_DECODE_FAILED", "ERROR", code, http.StatusBadGateway, false, derr.Error())
-			writeJSONError(tx.w, http.StatusBadGateway, code, msg, tx.intentHash)
+			tx.writeError(http.StatusBadGateway, code, msg, map[string]any{
+				"upstream_executed": true,
+				"upstream_status":   resp.StatusCode,
+				"do_not_retry":      true,
+			})
 			return
 		}
 		if didDecode {
@@ -482,32 +513,60 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 		outHeaders.Del("ETag")
 	}
 
-	copyResponseHeaders(outHeaders, tx.w.Header(), isBodyless, decodedModified || bodyRedacted)
-	if !isBodyless {
-		tx.w.Header().Set("Content-Length", strconv.Itoa(len(redactedBody)))
+	// Stage all response headers into a detached header map FIRST so a terminal
+	// audit write failure never leaks upstream headers or stale Content-Length
+	// into the 503 error response (fixes R-P0-02).
+	stagedHeaders := make(http.Header)
+	preserveCL := isHead || isNotModified
+	copyResponseHeaders(outHeaders, stagedHeaders, preserveCL, decodedModified || bodyRedacted)
+	if isNoContent {
+		// RFC 9110 §8.6: A server MUST NOT send a Content-Length header field in any 204 response.
+		stagedHeaders.Del("Content-Length")
+	} else if !isBodyless {
+		stagedHeaders.Set("Content-Length", strconv.Itoa(len(redactedBody)))
 	}
-	tx.w.Header().Set("X-WireFuse-Decision", "ALLOW")
+	stagedHeaders.Set(RequestIDHeader, tx.requestID)
+	stagedHeaders.Set("X-WireFuse-Decision", "ALLOW")
 	if wasRedacted {
-		tx.w.Header().Set("X-WireFuse-Redacted", "true")
+		stagedHeaders.Set("X-WireFuse-Redacted", "true")
 	}
 
+	// 2. Durably record terminal REQUEST_ALLOWED audit BEFORE writing any headers/body to client.
 	if err := tx.recordAudit("REQUEST_ALLOWED", string(policy.DecisionAllow), tx.eval.ReasonCode, resp.StatusCode, wasRedacted, ""); err != nil {
-		// Upstream already executed; emit audit failure error rather than silently returning un-audited traffic.
-		tx.failAuditUnavailable(err)
+		tx.srv.logger.Error("terminal audit log write failed after upstream execution", "request_id", tx.requestID, "err", err)
+		tx.failPostDispatchPersistence(
+			"AUDIT_UNAVAILABLE",
+			"upstream executed request, but terminal audit chain persistence failed; do NOT blindly retry — reconcile using request_id",
+			resp.StatusCode,
+		)
 		return
 	}
 
+	// 3. Commit staged headers and flush response within bounded downstream write deadline.
+	dst := tx.w.Header()
+	for k := range dst {
+		delete(dst, k)
+	}
+	for k, vv := range stagedHeaders {
+		for _, v := range vv {
+			dst.Add(k, v)
+		}
+	}
+	rc := http.NewResponseController(tx.w)
+	_ = rc.SetWriteDeadline(time.Now().Add(defaultDownstreamWriteTimeout))
 	tx.w.WriteHeader(resp.StatusCode)
 	if !isBodyless && len(redactedBody) > 0 {
-		_, _ = tx.w.Write(redactedBody)
+		if _, werr := tx.w.Write(redactedBody); werr != nil {
+			tx.srv.logger.Warn("downstream response body write failed", "request_id", tx.requestID, "err", werr)
+		}
 	}
 }
 
 // decodeResponseBodyStrict is WireFuse's single authoritative response decoding
-// layer when secret redaction is active. It decodes single-layer gzip or
-// deflate under maxBytes and fails closed on unsupported encodings (br, zstd,
-// stacked encodings) or malformed/oversized compressed payloads so secrets can
-// never slip through opaque compressed bytes.
+// layer when secret redaction is active. Supports gzip and standard HTTP
+// deflate (RFC 9110 §8.4.1.2 zlib wrapper, with bounded fallback to raw deflate),
+// failing closed on unsupported encodings (br, zstd, stacked encodings) or
+// malformed/oversized compressed streams.
 func decodeResponseBodyStrict(headers http.Header, raw []byte, maxBytes int64) ([]byte, bool, error) {
 	ceValues := headers.Values("Content-Encoding")
 	if len(ceValues) == 0 {
@@ -542,11 +601,23 @@ func decodeResponseBodyStrict(headers http.Header, raw []byte, maxBytes int64) (
 		}
 		return decoded, true, nil
 	case "deflate":
+		// RFC 9110 §8.4.1.2 specifies zlib-wrapped deflate as the standard HTTP deflate format.
+		if zr, zerr := zlib.NewReader(bytes.NewReader(raw)); zerr == nil {
+			decoded, derr := readCappedBody(zr, maxBytes)
+			_ = zr.Close()
+			if derr == nil {
+				return decoded, true, nil
+			}
+			if errors.Is(derr, errBodyTooLarge) {
+				return nil, false, derr
+			}
+		}
+		// Compatibility fallback for legacy servers emitting raw RFC 1951 deflate streams.
 		fr := flate.NewReader(bytes.NewReader(raw))
-		defer func() { _ = fr.Close() }()
-		decoded, err := readCappedBody(fr, maxBytes)
-		if err != nil {
-			return nil, false, err
+		decoded, ferr := readCappedBody(fr, maxBytes)
+		_ = fr.Close()
+		if ferr != nil {
+			return nil, false, fmt.Errorf("invalid deflate response body: %w", ferr)
 		}
 		return decoded, true, nil
 	default:
@@ -573,13 +644,62 @@ func (tx *txContext) failSecretError(err error) {
 	}
 	_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), code, status, false, err.Error())
 	tx.w.Header().Set("X-WireFuse-Decision", "DENY")
-	writeJSONError(tx.w, status, code, err.Error(), tx.intentHash)
+	tx.writeError(status, code, err.Error(), nil)
 }
 
-func (tx *txContext) failAuditUnavailable(err error) {
-	tx.srv.logger.Error("audit log write failed (fail-closed)", "request_id", tx.requestID, "err", err)
+func (tx *txContext) failPreDispatchAudit(err error) {
+	tx.srv.logger.Error("pre-dispatch audit log write failed (fail-closed)", "request_id", tx.requestID, "err", err)
 	tx.w.Header().Set("X-WireFuse-Decision", "DENY")
-	writeJSONError(tx.w, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit chain persistence failed (fail-closed)", tx.intentHash)
+	tx.writeError(http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit chain persistence failed before upstream dispatch (fail-closed)", map[string]any{
+		"upstream_executed": false,
+	})
+}
+
+func (tx *txContext) failPostDispatchPersistence(code, msg string, upstreamStatus int) {
+	tx.w.Header().Set("X-WireFuse-Decision", "UNKNOWN")
+	tx.writeError(http.StatusServiceUnavailable, code, msg, map[string]any{
+		"upstream_executed": true,
+		"upstream_status":   upstreamStatus,
+		"do_not_retry":      true,
+	})
+}
+
+func (tx *txContext) writeError(status int, code, msg string, extra map[string]any) {
+	payload := map[string]any{
+		"error":      code,
+		"message":    msg,
+		"request_id": tx.requestID,
+	}
+	if tx.intentHash != "" {
+		payload["intent_hash"] = tx.intentHash
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	tx.writeJSONPayload(status, payload)
+}
+
+func (tx *txContext) writeJSONPayload(status int, payload map[string]any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		body = []byte(`{"error":"INTERNAL_ENCODE_ERROR"}`)
+	}
+	body = append(body, '\n')
+
+	hdr := tx.w.Header()
+	// Ensure no stale Content-Encoding or mismatched Content-Length remains on error responses.
+	hdr.Del("Content-Encoding")
+	hdr.Del("Transfer-Encoding")
+	hdr.Set(RequestIDHeader, tx.requestID)
+	hdr.Set("Content-Type", "application/json")
+	hdr.Set("Content-Length", strconv.Itoa(len(body)))
+
+	rc := http.NewResponseController(tx.w)
+	_ = rc.SetWriteDeadline(time.Now().Add(defaultDownstreamWriteTimeout))
+	tx.w.WriteHeader(status)
+	if _, werr := tx.w.Write(body); werr != nil {
+		tx.srv.logger.Warn("downstream JSON response write failed", "request_id", tx.requestID, "err", werr)
+	}
 }
 
 func (tx *txContext) recordAudit(evType, decision, reason string, httpStatus int, redacted bool, note string) error {
@@ -694,9 +814,7 @@ func canonicalHostHeader(scheme, target string) string {
 	return target
 }
 
-func writeJSONError(w http.ResponseWriter, status int, code, msg, intentHash string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
+func writeJSONError(w http.ResponseWriter, status int, code, msg, intentHash string, extra map[string]any) {
 	resp := map[string]any{
 		"error":   code,
 		"message": msg,
@@ -704,7 +822,20 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg, intentHash str
 	if intentHash != "" {
 		resp["intent_hash"] = intentHash
 	}
-	_ = json.NewEncoder(w).Encode(resp)
+	for k, v := range extra {
+		resp[k] = v
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		body = []byte(`{"error":"INTERNAL_ENCODE_ERROR"}`)
+	}
+	body = append(body, '\n')
+	w.Header().Del("Content-Encoding")
+	w.Header().Del("Transfer-Encoding")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 func newRequestID() string {
