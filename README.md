@@ -1,6 +1,10 @@
 # WireFuse
 
-**Single-binary (`~8.3 MB`, 1 dependency) transparent `HTTPS_PROXY` payment & high-stakes API firewall for AI agents.**
+[![CI](https://github.com/1vk3y/wirefuse/actions/workflows/ci.yml/badge.svg)](https://github.com/1vk3y/wirefuse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/1vk3y/wirefuse?include_prereleases)](https://github.com/1vk3y/wirefuse/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**Single-binary (`~8.4 MB`, 1 dependency) transparent `HTTPS_PROXY` payment & high-stakes API firewall for AI agents.**
 
 WireFuse sits **on the wire** between an untrusted (or prompt-injected) AI agent and production financial/payment APIs—bank host-to-host transfers, Stripe refunds, treasury endpoints, or trading venues. Your agent **never holds real API keys**, needs **zero SDK rewrites** (`HTTPS_PROXY` + local Root CA), and cannot drain funds even if completely compromised.
 
@@ -313,7 +317,7 @@ services:
 We prefer being upfront about what this release is and isn't:
 
 - **Single-node durable ledger**: `state.json` enforces an exclusive single-writer file lock and crash recovery (`RESERVED` discarded, in-flight `DISPATCHING` conservatively promoted to `UNKNOWN`), suitable for single-instance sidecars/gateways. High-availability multi-replica clusters sharing a unified rolling 24h cap (Redis/PostgreSQL backend) are not yet implemented.
-- **Platform maturity**: Linux and macOS are continuously tested with `go test -race -shuffle=on`. Windows binaries cross-compile cleanly with `CGO_ENABLED=0` and use native zero-share file handle locks, but have not yet been tested natively on Windows CI and are currently marked **experimental**.
+- **Platform maturity**: Linux, macOS, and Windows are tested in GitHub Actions CI (`CGO_ENABLED=0` across all three OSes; `go test -race -shuffle=on` on Linux and macOS). Windows uses native zero-share `CreateFile` file-handle locks for the single-writer ledger and Root CA initialization (Windows ACL hardening beyond single-user environments is still evolving).
 - **HTTP/1.1 inside MITM tunnels**: WireFuse negotiates `http/1.1` ALPN inside intercepted `CONNECT` tunnels and disables upstream auto-compression to guarantee deterministic body inspection and redaction.
 - **Open-Core model**: The entire transparent proxy, zero-secret vault/redactor, financial policy engine, single-use HITL gate, self-hosted Slack/Telegram/Web/Webhook/CLI approval channels, and SHA-256 audit chain are permanently **Apache-2.0 open source**. Future commercial enterprise extensions will focus on organization-level governance: M-of-N multi-approver quorum workflows, SSO/OIDC RBAC, Feishu/WeCom/DingTalk enterprise multi-sign cards, bank mTLS / SM2 & exchange HMAC dynamic request re-signing, shared HA cluster ledgers, and SIEM/WORM compliance export.
 
