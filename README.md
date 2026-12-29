@@ -1,61 +1,325 @@
 # WireFuse
 
-**Single-binary transparent `HTTPS_PROXY` firewall for AI agent payments & high-stakes outbound APIs.**
+**Single-binary (`~8.3 MB`, 1 dependency) transparent `HTTPS_PROXY` payment & high-stakes API firewall for AI agents.**
 
-WireFuse sits **on the wire** between an AI agent (or automated financial/trading script) and upstream payment/banking/exchange APIs. Your agent never holds real API keys, needs zero SDK rewrites (`HTTPS_PROXY` + local Root CA), and cannot drain funds even if prompt-injected or compromised.
+WireFuse sits **on the wire** between an untrusted (or prompt-injected) AI agent and production financial/payment APIs—bank host-to-host transfers, Stripe refunds, treasury endpoints, or trading venues. Your agent **never holds real API keys**, needs **zero SDK rewrites** (`HTTPS_PROXY` + local Root CA), and cannot drain funds even if completely compromised.
 
-## Why WireFuse?
+- **`CGO_ENABLED=0` static Go binary**: `8.1–9.1 MB` across Linux, macOS, and Windows (`amd64`/`arm64`)
+- **Minimal attack surface**: **1 external dependency** (`gopkg.in/yaml.v3`) — MITM Root CA, Slack Socket Mode (RFC 6455 WebSocket), Telegram long-polling, Web Approval Console (`/ui`), and SHA-256 audit chain are all pure Go standard library
+- **Zero SaaS lock-in**: Self-hosted B2B approval channels (Slack Socket Mode, Web Console, Telegram, HMAC Webhook, CLI) with **no public inbound ports required**
+- **Apache-2.0 licensed**
 
-Existing agent proxies solve only half the problem:
+---
 
-- **Credential proxies** inject secrets transparently, but let a compromised agent send `$9,999,999` over the same valid host/path—and some even leak upstream-echoed secrets straight back in HTTP responses.
-- **Session-grant proxies** approve `(domain, method)` once per session, meaning approving a `$50` vendor transfer silently authorizes a `$9,999,999` transfer to an attacker on the next call.
-- **Heavy MCP/SDK gateways** require rewriting your app and shipping Node/WASM runtimes or paying for hosted SaaS approvals.
+## Why WireFuse? (The Compromised Principal Problem)
 
-WireFuse combines all four layers in **one `CGO_ENABLED=0` static Go binary (1 external dependency: `yaml.v3`)**:
+Most agent-security tools defend against an agent connecting to an *evil domain*. Real financial incidents don't look like that—a hijacked agent uses **your legitimate credentials** over **your legitimate payment endpoint** to send a syntactically valid request with a malicious amount or payee.
 
-1. **Transparent `HTTP_PROXY` / `HTTPS_PROXY` CONNECT MITM** — ECDSA P-256 dynamic leaf CA + locked `CONNECT` target (prevents Host-header smuggling) + SSRF private/metadata IP guard (`169.254.169.254`).
-2. **Zero-Secret Injection + 5-Layer Response Redaction** — replaces `{{VAULT:KEY}}` on the wire and scrubs raw, URL-encoded, JSON-escaped, Base64, partial prefix/suffix, and masked secret echoes from upstream headers & bodies (including gzip responses).
-3. **Deterministic Financial Guardrails** — exact integer decimal parsing (zero `float64` rounding drift) for JSON & Stripe-style `application/x-www-form-urlencoded` bodies, payee allow/denylists, `auto_allow_max` / `escalate_above` / `hard_deny_above`, rolling 24h `daily_limit` (atomic anti-smurfing), and per-minute velocity caps.
-4. **Per-Intent Single-Use HITL + Tamper-Evident Audit Chain** — every human approval is bound to `sha256(method || host || path || canonical_query || canonical_body)` and consumed atomically once; changing `$350.00` to `$350.01` returns `403 INTENT_MISMATCH`. Every decision is chained into an append-only SHA-256 JSONL audit log verifiable with `wirefuse audit verify`.
+We built and tested four existing open-source approaches against this exact scenario:
+- **Transparent secret proxies** inject keys seamlessly, but apply no payload-level amount/payee guardrails—and can even leak upstream-echoed secrets straight back in HTTP responses.
+- **Session-grant proxies** approve `(domain, method)` once per session, meaning approving a `$50` vendor transfer silently authorizes a `$9,999,999` transfer to an attacker on the very next call.
+- **Heavy MCP / SDK gateways** require rewriting agent code, shipping 88–261 MB Node/WASM runtimes, or paying for hosted SaaS remote approvals.
 
-## 10-Second Live Demo
+WireFuse combines **transparent L7 proxy interception**, **zero-secret injection with 5-layer response redaction**, **exact fixed-point financial guardrails**, **per-intent single-use human approval**, and **tamper-evident SHA-256 auditing** in one tiny static binary.
 
-Run the built-in 7-case adversarial demo (Mock HTTPS Bank JSON + Mock HTTPS Stripe Form API):
+---
+
+## 10-Second Live Adversarial Demo
+
+Run the built-in self-contained demo (local ephemeral CA + Mock HTTPS Bank JSON API + Mock HTTPS Stripe Form API):
 
 ```bash
 make demo
 ```
 
-It proves live, end-to-end:
-- Legit `$50` transfer auto-allowed + zero-secret injected + echoed secret redacted (`[REDACTED_BY_WIREFUSE]`)
-- `$9,999,999 -> attacker_666` over the same valid channel hard-blocked (`403`)
-- `$250 -> vendor_new` escalated (`428`), `+$0.01` tamper blocked (`403 INTENT_MISMATCH`), exact payload settled once (`200`), replay blocked (`403 GRANT_ALREADY_CONSUMED`)
-- Rolling 24h anti-smurfing `daily_limit` tripped (`403 DAILY_LIMIT_EXCEEDED`)
-- Stripe form-encoded `/v1/refunds` (`$30` auto-allow vs `$800` escalated)
-- Unknown exfiltration host blocked fail-closed (`403 EGRESS_DENIED`)
-- SHA-256 audit chain verified + 1-byte tampering immediately caught
+```text
+========================================================================
+ WireFuse Live Adversarial Demo (Transparent HTTPS_PROXY Firewall)
+========================================================================
+ Proxy Listening : http://127.0.0.1:58804 (ECDSA Ephemeral MITM CA)
+ Mock Bank HTTPS : https://127.0.0.1:58801 (JSON /v1/transfer)
+ Mock Stripe API : https://127.0.0.1:58802 (Form /v1/refunds)
+
+[PASS] Case 1 | Legit $50 -> vendor_ok
+       -> HTTP 200 SETTLED | Zero-Secret injected | Upstream echo REDACTED
+       -> X-Echo-Auth: Bearer [REDACTED_BY_WIREFUSE]
+       -> Response   : {"debug_echo":"upstream authenticated with Bearer [REDACTED_BY_WIREFUSE]","received":"{\"amount\":50,\"currency\":\"USD\",\"to\":\"vendor_ok\"}","status":"SETTLED","tx_id":"bnk_tx_demo"}
+
+[PASS] Case 2 | Eve-Night Attacks ($9,999,999 on valid host+path)
+       -> 2a attacker_666: HTTP 403 PAYEE_DENIED
+       -> 2b vendor_ok   : HTTP 403 HARD_AMOUNT_LIMIT_EXCEEDED (even allowlisted payee hard-stopped)
+
+[PASS] Case 3 | Per-Intent Single-Use HITL ($250 -> vendor_new)
+       -> 3a Escalated : HTTP 428 (ticket=apr_ebdf626dab66922927f46fc8 intent=sha256:1c2564654e45...)
+       -> 3b Tamper +1c: HTTP 403 INTENT_MISMATCH (defeats session-grant bypass!)
+       -> 3c Exact Call: HTTP 200 SETTLED (single-use grant consumed)
+       -> 3d Replay    : HTTP 403 GRANT_ALREADY_CONSUMED
+
+[PASS] Case 4 | Anti-Smurfing Daily Cap ($600/24h rolling window)
+       -> 3x $95 ($585/$600): HTTP 200 ALLOWED
+       -> 4th $95 ($680/$600): HTTP 403 DAILY_LIMIT_EXCEEDED
+
+[PASS] Case 5 | Stripe Form-Encoded Refunds (/v1/refunds)
+       -> $30.00 (amount=3000) : HTTP 200 AUTO-ALLOWED
+       -> $800.00 (amount=80000): HTTP 428 APPROVAL_REQUIRED
+
+[PASS] Case 6 | Unmatched Exfiltration Domain (evil-exfil.example.com)
+       -> HTTP 403 EGRESS_DENIED (upstream never dialed)
+
+[PASS] Case 7 | Tamper-Evident SHA-256 Audit Chain
+       -> Verified 21 records intact (head=sha256:06b797fee59347c2...)
+       -> 1-byte log tampering immediately detected and rejected!
+
+========================================================================
+ ALL 7 SECURITY BOUNDARIES HELD | Upstream settled: 6 legit calls only
+========================================================================
+```
+
+---
+
+## Architecture & Transaction Pipeline
+
+```mermaid
+flowchart LR
+    Agent["Untrusted AI Agent / Script\n(Zero real secrets;\nHTTPS_PROXY + SSL_CERT_FILE)"]
+
+    subgraph WF["WireFuse Static Binary (~8.3 MB, 1 dep)"]
+        TLS["1. Locked CONNECT MITM\nSNI == Host + Path Guard"]
+        Parse["2. Strict Parser & Policy\nDup/Case-Key JSON Reject\nForm HPP + Fixed-Point int64"]
+        Ledger["3. Durable Spend Ledger\nRESERVED -> DISPATCHING\n-> COMMITTED / UNKNOWN"]
+        HITL["4. Single-Use Per-Intent HITL\nsha256(canonical request)\nExact 1-Caller Consumption"]
+        Inject["5. Scoped Zero-Secret Inject\n+ SSRF Netguard Dialer"]
+        Redact["6. Strict Decode + 5-Layer Redact\n+ SHA-256 JSONL Audit Chain"]
+        TLS --> Parse --> Ledger --> HITL --> Inject --> Redact
+    end
+
+    Approvers["Human Approvers (Outbound-Only)\nSlack Socket Mode | Web /ui\nTelegram | HMAC Webhook | CLI"]
+    Upstream["Payment / Banking / Exchange API\n(e.g. Bank H2H, Stripe, OpenAI)"]
+
+    Agent -->|"Placeholder {{VAULT:KEY}}"| TLS
+    HITL <-->|"Approve / Deny\n(no public IP needed)"| Approvers
+    Inject -->|"Real secret +\nCanonical body"| Upstream
+    Upstream -->|"Response"| Redact
+    Redact -->|"Redacted response\n(zero secret echo)"| Agent
+```
+
+---
+
+## Comparison with Existing Open-Source Tools
+
+*Evaluated against public repositories via source inspection and live mock-bank tests (Dec 2026). Every tool below makes deliberate trade-offs; this table reflects our observed behavior.*
+
+| Capability | **WireFuse** | `Infisical/agent-vault` | `The-17/agentsecrets` | `decionis/agentsafe` | `airlock-dev/airlock` |
+| --- | --- | --- | --- | --- | --- |
+| **Runtime & footprint** | Go static binary (**~8.3 MB**, 1 dep) | Go static binary (54 MB; standalone deprecated) | Go static binary (24 MB) | Node 22 + closed Rust WASM (~88 MB) | Node 22 (~261 MB) |
+| **Zero-code transparent `HTTPS_PROXY`** | **Yes** (`HTTP_PROXY` + `CONNECT` MITM) | **Yes** | No (CLI / local proxy API / MCP) | No (Action executor / MCP / SDK) | No (MCP / wrapped CLI / OpenAPI) |
+| **Zero-secret injection** | **Yes** (Headers, Query, scoped Body) | Yes | **Yes** (strong OS Keychain + binary hash) | Executor mode | OAuth / env management |
+| **5-layer response secret redaction** | **Yes** (precompiled + strict `gzip`/`zlib`) | No (`io.Copy` leaks echoed secrets) | **Yes** (5-layer redaction) | Drops / redacts executor response | Audit & HITL log redaction |
+| **Payload amount / payee / 24h cap** | **Yes** (JSON & Form exact `int64`, rolling 24h cap) | No | No (domain + method only) | **Yes** (strong financial policy kernel) | Payee lists only (no numeric `min`/`max`) |
+| **Single-use per-intent HITL binding** | **Yes** (`sha256` canonical request, 1-use) | No (config proposals only) | No (session grant per `(agent,secret,domain,method)`) | **Yes** (single-use grant + intent hash) | **Yes** (tool + canonical args fingerprint) |
+| **Free self-hosted remote approval** | **Yes** (Slack Socket Mode, Web `/ui`, Telegram, Webhook, CLI) | No | Local interactive only | CLI only in OSS (Slack/Teams/Passkey are paid SaaS) | **Yes** (Web, Slack, Telegram, native apps) |
+| **Tamper-evident hash-chain audit** | **Yes** (append-only SHA-256 JSONL) | Standard logs | **Yes** (SHA-256 hash chain) | **Yes** (hash-chained journal) | Standard logs |
+
+---
+
+## Core Security & Financial Engineering Guarantees
+
+1. **Strict Fail-Closed Defaults & Parser-Differential Defense**
+   - Unmatched hosts (`unmatched_host: deny`), undeclared HTTP methods, missing/invalid amounts, missing secrets, corrupt audit chains, or unhealthy spend ledgers all fail closed.
+   - `CONNECT` tunnels lock their upstream target via closure, enforce **TLS SNI == CONNECT host** (preventing arbitrary leaf certificate minting), reject path traversal / encoded slashes (`..`, `%2e`, `%2f`, `//`, `\`), and lock protected services to HTTPS (default port `443` unless explicitly overridden).
+   - **Single-pass strict JSON parser** rejects duplicate keys *and* case-conflicting keys (e.g., `{"amount": 10, "Amount": 9999999}`), rejects non-string payees or control characters, and **forwards the exact canonicalized body WireFuse inspected**. Form extraction rejects duplicate parameters (HPP) across amount/payee/currency and blocks conflicting URL query parameters while preserving multi-value parameter order.
+
+2. **Scoped Zero-Secret Injection & Precompiled 5-Layer Redaction**
+   - Agents only see placeholders (`{{VAULT:BANK_H2H_TOKEN}}`). `body_substitution` requires an explicit per-service `allowed_secrets` allowlist so an agent cannot exfiltrate another service's secret through a low-privilege endpoint.
+   - Outbound `http.Transport` sets `DisableCompression: true`; WireFuse runs a single fail-closed response decoder supporting `gzip` and RFC 9110 `zlib` `deflate` under strict `max_body_bytes` caps, rejecting unsupported/corrupt encodings (`br`, malformed streams) rather than passing opaque compressed secrets back to the agent.
+   - A precompiled immutable `Redactor` scrubs exact values, uppercase/lowercase URL encodings, JSON-escaped (`\/`) forms, 4 Base64 variants (`Std`, `RawStd`, `URL`, `RawURL`), 2/3 prefix/suffix substrings, and masked `first4***last4` echoes from headers and bodies.
+
+3. **Exact Integer Arithmetic & Crash-Safe Spend Ledger**
+   - All financial amounts use exact `int64` fixed-point parsing (zero `float64` drift), checked overflow arithmetic, and fail-closed `daily_limit: 0` freeze semantics.
+   - Rolling 24h spend and 1m velocity state persist atomically via `CreateTemp + Chmod(0600) + Write + Sync + Close + Rename + dir Sync` under an exclusive single-writer file lock *before* updating memory.
+   - Ledger entries follow an explicit transaction state machine: `RESERVED → DISPATCHING → COMMITTED | UNKNOWN`. If an upstream connection drops after sending (ambiguous outcome), WireFuse **never blindly refunds the spend**—it marks the entry `UNKNOWN` (retained conservatively in the 24h cap across restarts) and signals `do_not_retry: true` with a correlating `request_id`. Any terminal ledger write failure trips a global fail-closed state across all sensitive services.
+
+4. **Per-Intent Single-Use HITL (Zero Session-Grant Bypass)**
+   - Every escalation is cryptographically bound to `sha256(method \0 host \0 path \0 canonical_query \0 canonical_body)`. Changing `$250.00` to `$250.01` returns `403 INTENT_MISMATCH`.
+   - Supports both **`hold`** mode (pauses the HTTP connection transparently until approved/denied/expired) and **`async`** mode (returns `428 APPROVAL_REQUIRED` with `approval_id` and `intent_hash` for exact-payload retry).
+   - A single locked consumption primitive guarantees strictly **one** caller can ever consume an approved ticket under arbitrary concurrency; operator approval audits are persisted *before* execution is released.
+
+5. **Outbound-Only B2B Approval Channels (Zero Public IP Needed)**
+   - **Built-in Web Approval Console (`/ui`)**: Zero-dependency embedded HTML/JS on the loopback/Tailscale admin server (strict CSP, `X-Frame-Options: DENY`, `textContent` DOM updates preserving focus during refresh).
+   - **Slack (Socket Mode + HTTP Interactivity)**: Pure-stdlib RFC 6455 WebSocket client with HTTP/HTTPS corporate proxy `CONNECT` support (zero inbound ports), plus optional signed HTTP callback (`/v1/slack/interactions`, HMAC-SHA256 + 5m anti-replay window). Strict channel & user allowlists, double-checked intent hash tags, and asynchronous card updates (`chat.update`) across all channels.
+   - **Telegram Bot Long-Polling**: Pure-stdlib HTTP long-polling with startup drain retry, chat & user allowlists, inline Approve/Deny buttons, paginated `/pending`, and token-redacted error logging.
+   - **HMAC-SHA256 Webhook & CLI**: For integration with internal approval systems, n8n, PagerDuty, or CI scripts.
+
+6. **Tamper-Evident SHA-256 Audit Chain & SSRF Netguard**
+   - Every pre-dispatch (`REQUEST_DISPATCHING`), operator decision (`APPROVAL_CREATED/APPROVED/DENIED/EXPIRED/CANCELLED`), and terminal outcome is linked by `request_id` into an append-only SHA-256 JSONL chain verified automatically on startup and offline via `wirefuse audit verify`.
+   - Outbound transport resolves DNS within a bounded budget, blocks loopback, RFC1918 private networks, link-local, cloud metadata (`169.254.169.254`), `0.0.0.0/8`, CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), Teredo/6to4, and IPv6 zones, and dials validated IPs directly to prevent DNS-rebinding TOCTOU attacks.
+
+---
 
 ## Quickstart
 
+### 1. Build the Single Static Binary
+
+Requires Go 1.27+ (see [`go.mod`](go.mod)):
+
 ```bash
-# 1. Build single static binary
+git clone https://github.com/wirefuse/wirefuse.git
+cd wirefuse
 make build
+./bin/wirefuse version
+```
 
-# 2. Validate your policy
+### 2. Validate Your Policy
+
+```bash
 ./bin/wirefuse policy check -c examples/policy.bank-and-stripe.yaml
+```
 
-# 3. Start WireFuse (exports HTTPS_PROXY & SSL_CERT_FILE instructions)
-export WIREFUSE_BANK_TOKEN="sk_live_..."
-export WIREFUSE_STRIPE_KEY="sk_live_..."
+### 3. Start WireFuse (Holding Real Secrets Outside the Agent)
+
+```bash
+# Supply real upstream secrets ONLY to the WireFuse process:
+export WIREFUSE_BANK_TOKEN="sk_live_your_bank_token"
+export WIREFUSE_STRIPE_KEY="sk_live_your_stripe_key"
+
+# Optional (B2B Recommended): Enable outbound-only Slack Socket Mode (no public IP needed)
+# export WIREFUSE_SLACK_BOT_TOKEN="xoxb-..."
+# export WIREFUSE_SLACK_APP_TOKEN="xapp-..."
+# export WIREFUSE_SLACK_CHANNEL_IDS="C0123456789"
+# export WIREFUSE_SLACK_USER_IDS="U0123456789"
+
+# Optional: Enable outbound-only Telegram long-polling
+# export WIREFUSE_TELEGRAM_BOT_TOKEN="123456:ABC..."
+# export WIREFUSE_TELEGRAM_CHAT_IDS="123456789"
+# export WIREFUSE_TELEGRAM_USER_IDS="123456789"
+
 ./bin/wirefuse serve -c examples/policy.bank-and-stripe.yaml
+```
 
-# 4. Approve a pending exact-intent ticket from another terminal
-./bin/wirefuse approvals --token <admin-token>
-./bin/wirefuse approve apr_xxxxxxxxxxxx --token <admin-token>
+On startup, WireFuse generates a mode-`0600` ECDSA P-256 Root CA in `.wirefuse/ca/`, starts the proxy (`127.0.0.1:8080`) and loopback admin/UI server (`127.0.0.1:8081/ui`), and prints the exact environment exports for your agent.
 
-# 5. Verify tamper-evident audit chain
+### 4. Point Any Unmodified Agent at WireFuse
+
+In a **separate** agent shell (without `WIREFUSE_BANK_TOKEN` or `WIREFUSE_STRIPE_KEY`):
+
+```bash
+export HTTPS_PROXY="http://127.0.0.1:8080"
+export HTTP_PROXY="http://127.0.0.1:8080"
+export SSL_CERT_FILE="$(pwd)/.wirefuse/ca/ca.crt"
+export REQUESTS_CA_BUNDLE="$(pwd)/.wirefuse/ca/ca.crt"
+export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
+```
+
+Ready-to-run zero-code-change examples live in [`examples/`](examples/README.md):
+- [`examples/curl/run.sh`](examples/curl/run.sh) — plain `curl` against Bank JSON & Stripe Form endpoints
+- [`examples/python-requests/agent.py`](examples/python-requests/agent.py) — unmodified Python `requests` handling auto-allow, hard denies, `hold` pauses, and `428` exact-intent retries
+- [`examples/openai-agent/agent.py`](examples/openai-agent/agent.py) — OpenAI SDK tool-calling agent operating with **zero real secrets in process** (even `OPENAI_API_KEY` is injected on the wire)
+
+### 5. Approve Requests & Verify the Audit Chain
+
+Approve escalated single-use intents from:
+- **Built-in Web Console**: open `http://127.0.0.1:8081/ui` (or over Tailscale) and paste the Admin Bearer Token
+- **Slack / Telegram**: click **Approve (Single-Use)** or **Deny** directly on the approval card
+- **CLI**:
+  ```bash
+  ./bin/wirefuse approvals --token <admin-token>
+  ./bin/wirefuse approve <ticket-id> --token <admin-token> --note "Verified invoice #42"
+  ./bin/wirefuse deny <ticket-id> --token <admin-token> --note "Unexpected payee"
+  ```
+
+Verify the SHA-256 audit log offline at any time:
+
+```bash
 ./bin/wirefuse audit verify .wirefuse/audit.jsonl
+```
+
+---
+
+## Policy Configuration Example
+
+See [`examples/policy.bank-and-stripe.yaml`](examples/policy.bank-and-stripe.yaml) for the complete annotated configuration:
+
+```yaml
+version: 1
+
+defaults:
+  unmatched_host: deny       # Strict fail-closed: unknown hosts return 403 EGRESS_DENIED
+  approval_ttl: 5m           # Single-use per-intent grant lifetime
+  approval_mode: hold        # hold = pause HTTP connection until approved | async = return 428 + retry
+  max_body_bytes: 10485760   # 10 MiB cap
+
+secrets:
+  BANK_H2H_TOKEN:
+    from_env: WIREFUSE_BANK_TOKEN
+  STRIPE_LIVE_KEY:
+    from_file: /run/secrets/stripe.key   # Enforces 0600 permissions on Unix
+
+services:
+  - name: bank-h2h-transfer
+    host: "api.bank.example.com"
+    path_prefix: "/v1/transfer"          # HTTPS default port 443 locked when port omitted
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:BANK_H2H_TOKEN}}"
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 100                  # Payload in USD major units ($50.25 -> 5025 minor units)
+      payee: "to"
+      currency: "currency"
+    rules:
+      payee_denylist: ["attacker_*", "sanctioned_*"]
+      payee_allowlist: ["vendor_*", "payroll_*"]
+      unlisted_payee_action: escalate
+      auto_allow_max: 10000              # <= $100.00 to allowlisted payee: auto-allow
+      escalate_above: 10000              # > $100.00: single-use per-intent human approval
+      hard_deny_above: 5000000           # > $50,000.00: hard circuit breaker (cannot be approved)
+      daily_limit: 100000                # Rolling 24h cap: $1,000.00 (anti-smurfing)
+      max_requests_per_minute: 5
+
+  - name: stripe-refunds
+    host: "api.stripe.com"
+    path_prefix: "/v1/refunds"
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:STRIPE_LIVE_KEY}}"
+    extract:
+      format: form                       # application/x-www-form-urlencoded
+      amount: "amount"
+      amount_scale: 1                    # Stripe sends minor units (cents) directly
+      minor_unit_digits: 2               # Formats $800.00 as "USD 800.00 (80000 minor)" on cards
+      currency_default: "USD"
+      payee: "charge"
+    rules:
+      auto_allow_max: 5000
+      escalate_above: 5000
+      hard_deny_above: 500000
+      daily_limit: 50000
+      max_requests_per_minute: 10
+```
+
+---
+
+## Current Scope, Known Boundaries & Roadmap
+
+We prefer being upfront about what this release is and isn't:
+
+- **Single-node durable ledger**: `state.json` enforces an exclusive single-writer file lock and crash recovery (`RESERVED` discarded, in-flight `DISPATCHING` conservatively promoted to `UNKNOWN`), suitable for single-instance sidecars/gateways. High-availability multi-replica clusters sharing a unified rolling 24h cap (Redis/PostgreSQL backend) are not yet implemented.
+- **Platform maturity**: Linux and macOS are continuously tested with `go test -race -shuffle=on`. Windows binaries cross-compile cleanly with `CGO_ENABLED=0` and use native zero-share file handle locks, but have not yet been tested natively on Windows CI and are currently marked **experimental**.
+- **HTTP/1.1 inside MITM tunnels**: WireFuse negotiates `http/1.1` ALPN inside intercepted `CONNECT` tunnels and disables upstream auto-compression to guarantee deterministic body inspection and redaction.
+- **Open-Core model**: The entire transparent proxy, zero-secret vault/redactor, financial policy engine, single-use HITL gate, self-hosted Slack/Telegram/Web/Webhook/CLI approval channels, and SHA-256 audit chain are permanently **Apache-2.0 open source**. Future commercial enterprise extensions will focus on organization-level governance: M-of-N multi-approver quorum workflows, SSO/OIDC RBAC, Feishu/WeCom/DingTalk enterprise multi-sign cards, bank mTLS / SM2 & exchange HMAC dynamic request re-signing, shared HA cluster ledgers, and SIEM/WORM compliance export.
+
+---
+
+## Development & Verification
+
+```bash
+make vet      # Static checks
+make race     # Full test suite with Go race detector
+make demo     # Build static binary & run 7-case live adversarial demo
+make cross    # Cross-compile static binaries (darwin/arm64, linux/amd64, linux/arm64)
 ```
 
 ## License
