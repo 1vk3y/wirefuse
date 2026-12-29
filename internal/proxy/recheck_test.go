@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -650,4 +651,209 @@ func TestManualDenialWithReleaseSpendFailureReturns503AndPreservesReason(t *test
 	if !strings.Contains(string(auditData), "STATE_PERSISTENCE_ERROR") || !strings.Contains(string(auditData), "original_reason=APPROVAL_DENIED") {
 		t.Fatalf("RC-P2-02 REGRESSION: audit log missing original_reason=APPROVAL_DENIED: %s", string(auditData))
 	}
+}
+
+// TestHoldAuditSuccessAfterCloseOrCancelNeverCallsUpstream verifies Codex V-P1-04
+// end-to-end through the HTTP proxy:
+//  1. Gate.Close() during APPROVAL_APPROVED audit (which succeeds) -> 0 upstream calls.
+//  2. Caller cancel during APPROVAL_APPROVED audit (which succeeds) -> 0 upstream calls
+//     even on a subsequent identical-intent retry!
+func TestHoldAuditSuccessAfterCloseOrCancelNeverCallsUpstream(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	makeCfg := func() *policy.Config {
+		cfg := &policy.Config{
+			Version: 1,
+			Defaults: policy.DefaultsConfig{
+				UnmatchedHost: "deny",
+				ApprovalMode:  "hold",
+			},
+			Services: []policy.ServiceRule{
+				{
+					Name:       "bank",
+					Host:       "api.bank.test",
+					PathPrefix: "/v1/transfer",
+					Methods:    []string{"POST"},
+					Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+					Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000), EscalateAbove: i64(10000)},
+				},
+			},
+		}
+		if err := cfg.NormalizeAndValidate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		return cfg
+	}
+
+	t.Run("CloseDuringApprovalAuditNeverDispatches", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			upstreamCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+			}, nil
+		})
+		st, _ := policy.OpenState("")
+		auditLog, _ := audit.Open("")
+		epCA, _ := ca.NewEphemeral()
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		gate := hitl.NewGate(time.Minute, "hold", nil)
+		gate.SetAuditSink(func(ev string, _ hitl.Ticket) error {
+			if ev == "APPROVAL_APPROVED" {
+				close(auditEntered)
+				<-releaseAudit
+			}
+			return nil
+		})
+		srv := proxy.New("127.0.0.1:0", proxy.Options{
+			CA:                   epCA,
+			Engine:               policy.NewEngine(makeCfg(), st),
+			Gate:                 gate,
+			Audit:                auditLog,
+			AllowPrivateUpstream: true,
+			UpstreamRoundTripper: rt,
+		})
+		ln, _ := net.Listen("tcp", "127.0.0.1:0")
+		go func() { _ = srv.Serve(ln) }()
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+
+		pURL, _ := url.Parse("http://" + ln.Addr().String())
+		client := &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyURL(pURL),
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+			},
+		}
+
+		respCh := make(chan int, 1)
+		go func() {
+			resp, err := client.Post("https://api.bank.test/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_new","amount":250}`))
+			if err != nil {
+				respCh <- -1
+				return
+			}
+			_ = resp.Body.Close()
+			respCh <- resp.StatusCode
+		}()
+
+		var tkID string
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if p := gate.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if tkID == "" {
+			t.Fatal("pending ticket not created")
+		}
+		go func() { _, _ = gate.Approve(tkID, "ops") }()
+		<-auditEntered
+
+		gate.Close()
+		close(releaseAudit)
+
+		status := <-respCh
+		if status == http.StatusOK || upstreamCalls.Load() != 0 {
+			t.Fatalf("V-P1-04 REGRESSION: proxy dispatched after Gate.Close(): status=%d upstreamCalls=%d", status, upstreamCalls.Load())
+		}
+	})
+
+	t.Run("CallerCancelDuringApprovalAuditBlocksSubsequentRetry", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			upstreamCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+			}, nil
+		})
+		st, _ := policy.OpenState("")
+		auditLog, _ := audit.Open("")
+		epCA, _ := ca.NewEphemeral()
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var enteredOnce sync.Once
+		gate := hitl.NewGate(time.Minute, "hold", nil)
+		defer gate.Close()
+		gate.SetAuditSink(func(ev string, _ hitl.Ticket) error {
+			if ev == "APPROVAL_APPROVED" {
+				enteredOnce.Do(func() { close(auditEntered) })
+				<-releaseAudit
+			}
+			return nil
+		})
+		srv := proxy.New("127.0.0.1:0", proxy.Options{
+			CA:                   epCA,
+			Engine:               policy.NewEngine(makeCfg(), st),
+			Gate:                 gate,
+			Audit:                auditLog,
+			AllowPrivateUpstream: true,
+			UpstreamRoundTripper: rt,
+		})
+		ln, _ := net.Listen("tcp", "127.0.0.1:0")
+		go func() { _ = srv.Serve(ln) }()
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+
+		pURL, _ := url.Parse("http://" + ln.Addr().String())
+		client := &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyURL(pURL),
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+			},
+		}
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		req1, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(`{"to":"vendor_new","amount":250}`))
+		req1.Header.Set("Content-Type", "application/json")
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			if resp, err := client.Do(req1); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+
+		var tkID string
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if p := gate.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		approveDone := make(chan error, 1)
+		go func() {
+			_, err := gate.Approve(tkID, "ops")
+			approveDone <- err
+		}()
+		<-auditEntered
+
+		// Cancel caller 1 mid-audit, wait briefly so server observes cancellation, then release audit!
+		reqCancel()
+		<-done1
+		time.Sleep(40 * time.Millisecond)
+		close(releaseAudit)
+		<-approveDone
+
+		// Subsequent identical-intent request MUST NOT silently succeed on the cancelled ticket!
+		req2Ctx, req2Cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer req2Cancel()
+		req2, _ := http.NewRequestWithContext(req2Ctx, http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(`{"to":"vendor_new","amount":250}`))
+		req2.Header.Set("Content-Type", "application/json")
+		if resp2, err := client.Do(req2); err == nil {
+			_ = resp2.Body.Close()
+			if resp2.StatusCode == http.StatusOK {
+				t.Fatal("V-P1-04 REGRESSION: subsequent request consumed grant from cancelled hold request!")
+			}
+		}
+		if got := upstreamCalls.Load(); got != 0 {
+			t.Fatalf("V-P1-04 REGRESSION: expected 0 upstream calls, got %d", got)
+		}
+	})
 }

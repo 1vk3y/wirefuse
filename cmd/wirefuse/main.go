@@ -353,7 +353,9 @@ func runServe(args []string) error {
 			tgBot.Close()
 		}
 		if slackBot != nil {
-			slackBot.Close()
+			if err := slackBot.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("slack shutdown: %w", err))
+			}
 		}
 		botsDone := make(chan struct{})
 		go func() {

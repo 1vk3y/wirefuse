@@ -44,7 +44,6 @@ type Options struct {
 type activeTunnel struct {
 	srv      *http.Server
 	conn     net.Conn
-	inFlight sync.WaitGroup
 	shutDone chan struct{}
 	shutOnce sync.Once
 }
@@ -317,8 +316,6 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	tunnelSrv := &http.Server{
 		Handler: http.HandlerFunc(func(tw http.ResponseWriter, tr *http.Request) {
-			at.inFlight.Add(1)
-			defer at.inFlight.Done()
 			s.handlePipeline(tw, tr, canonicalTarget, host, port, true)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -338,17 +335,14 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() {
-		// Wait for all in-flight handlers AND either graceful Server.Shutdown
-		// completion or connection close before closing the underlying TLS conn
-		// (eliminating the hardcoded 100ms delay while preventing response truncation).
-		at.inFlight.Wait()
+		// Wait for graceful Server.Shutdown completion (when closing) AND for the
+		// accepted connection goroutine to reach StateClosed before returning and
+		// tearing down the tunnel (eliminates any Handler/defer race on shutdown).
 		if s.closing.Load() {
 			<-at.shutDone
-		} else {
-			select {
-			case <-connClosed:
-			case <-at.shutDone:
-			}
+		}
+		if listener.wasAccepted() {
+			<-connClosed
 		}
 		_ = listener.Close()
 		_ = tlsConn.Close()
@@ -381,6 +375,7 @@ type oneShotListener struct {
 	yield     chan net.Conn
 	closed    chan struct{}
 	closeOnce sync.Once
+	accepted  atomic.Bool
 }
 
 func newOneShotListener(c net.Conn) *oneShotListener {
@@ -398,10 +393,15 @@ var errOneShotClosed = errors.New("proxy: one-shot listener closed")
 func (l *oneShotListener) Accept() (net.Conn, error) {
 	select {
 	case c := <-l.yield:
+		l.accepted.Store(true)
 		return c, nil
 	case <-l.closed:
 		return nil, errOneShotClosed
 	}
+}
+
+func (l *oneShotListener) wasAccepted() bool {
+	return l.accepted.Load()
 }
 
 func (l *oneShotListener) Close() error {

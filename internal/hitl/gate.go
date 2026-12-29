@@ -537,7 +537,10 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		}
 
 		// 3. Deduplicate concurrent in-flight creation for the exact same IntentHash
-		// so parallel requests share ONE ticket and ONE APPROVAL_CREATED audit (fixes RC-P2-01).
+		// so parallel requests share ONE ticket and ONE APPROVAL_CREATED audit.
+		// Once creation finishes, bind strictly to inflight.ticketID so waiters observe
+		// that first ticket's exact outcome rather than minting a 2nd ticket if it was
+		// immediately approved or denied (fixes RC-P2-01 & V-P2-01).
 		if inflight, exists := g.inflightCreate[req.IntentHash]; exists {
 			g.mu.Unlock()
 			emitAudits(sink, expiredAudits)
@@ -546,6 +549,9 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			case <-inflight.done:
 				if inflight.err != nil {
 					return Outcome{Err: inflight.err}
+				}
+				if inflight.ticketID != "" {
+					req.ApprovalID = inflight.ticketID
 				}
 				continue
 			case <-ctx.Done():
@@ -845,6 +851,11 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-cha
 		g.mu.Unlock()
 		return Outcome{Err: ErrTicketNotFound}
 	}
+	if g.closed {
+		cp := *t
+		g.mu.Unlock()
+		return Outcome{Ticket: cp, Err: ErrGateClosed}
+	}
 	if t.Status == StatusCancelled {
 		cp := *t
 		g.mu.Unlock()
@@ -1009,10 +1020,34 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 		}
 	}
 
+	nowAfter := g.now().UTC()
 	g.mu.Lock()
 	t.deciding = false
 	t.decideDone = nil
 	close(decideDone)
+
+	// Re-check Gate shutdown and hold-caller cancellation BEFORE publishing a
+	// consumable Approved grant so neither a closed gate nor a cancelled hold
+	// request can deliver or leave behind an active approval (fixes V-P1-04).
+	if t.Status == StatusPending && (g.closed || (next == StatusApproved && t.cancelRequested)) {
+		reason := "gate shutting down after decision audit"
+		retErr := ErrGateClosed
+		if !g.closed && t.cancelRequested {
+			reason = "caller cancelled request before approval published"
+			retErr = context.Canceled
+		}
+		g.transitionPendingLocked(t, StatusCancelled, reason, nowAfter)
+		cp := *t
+		postListeners := append([]DecisionListener(nil), g.listeners...)
+		g.mu.Unlock()
+
+		if sink != nil {
+			_ = sink("APPROVAL_CANCELLED", cp)
+		}
+		notifyListeners(postListeners, []Ticket{cp})
+		return cp, retErr
+	}
+
 	if !g.transitionPendingLocked(t, next, note, now) {
 		cp := *t
 		g.mu.Unlock()
@@ -1044,6 +1079,19 @@ func (g *Gate) transitionPendingLocked(t *Ticket, next Status, note string, now 
 	t.Version++
 	close(t.done)
 	return true
+}
+
+// Peek returns a pure in-memory snapshot of a published ticket WITHOUT running
+// pruneLocked or executing any synchronous AuditSink I/O. Used by latency-bounded
+// admission handlers (e.g. Slack's 3-second HTTP ACK path, fixes V-P1-03).
+func (g *Gate) Peek(id string) (Ticket, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	t, ok := g.byID[id]
+	if !ok || t.creating {
+		return Ticket{}, false
+	}
+	return *t, true
 }
 
 // Get returns a snapshot of a ticket by ID with expiration evaluated.

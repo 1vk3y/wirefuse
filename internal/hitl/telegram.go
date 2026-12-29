@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,9 +45,11 @@ type TelegramConfig struct {
 }
 
 type sentTelegramMsg struct {
-	ChatID    int64
-	MessageID int64
-	BaseText  string
+	ChatID          int64
+	MessageID       int64
+	BaseText        string
+	lastSyncVersion uint64
+	syncAttempts    int
 }
 
 // TelegramBot delivers per-intent approval cards via Telegram and runs a
@@ -71,18 +74,20 @@ type TelegramBot struct {
 	readyCh    chan struct{}
 	readyOnce  sync.Once
 
-	cardCh chan cardSyncTask
-	cardWG sync.WaitGroup
+	cardCh          chan cardSyncTask
+	deferredFlushCh chan []string
+	cardWG          sync.WaitGroup
+	deferredDropped atomic.Uint64
 
-	mu             sync.Mutex
-	sentByID       map[string][]sentTelegramMsg
-	sentOrder      []string
-	activeCardSync map[string]uint64
-	lastOffset     int64
-	drainedOnce    bool
-	ready          bool
-	deferredSet    map[string]struct{}
-	deferredOrder  []string
+	mu               sync.Mutex
+	sentByID         map[string][]sentTelegramMsg
+	sentOrder        []string
+	cardSyncInFlight map[string]bool
+	lastOffset       int64
+	drainedOnce      bool
+	ready            bool
+	deferredSet      map[string]struct{}
+	deferredOrder    []string
 }
 
 // NewTelegramBot validates cfg (fail-closed) and constructs a TelegramBot
@@ -158,39 +163,62 @@ func NewTelegramBot(gate *Gate, cfg TelegramConfig) (*TelegramBot, error) {
 
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	bot := &TelegramBot{
-		gate:           gate,
-		token:          token,
-		baseURL:        baseURL,
-		allowedChats:   allowedChats,
-		chatOrder:      chatOrder,
-		allowedUsers:   allowedUsers,
-		pollTimeout:    pollTimeout,
-		drainOnStart:   cfg.DrainOldUpdatesOnStart,
-		apiClient:      apiClient,
-		pollClient:     pollClient,
-		logger:         logger,
-		lifeCtx:        lifeCtx,
-		lifeCancel:     lifeCancel,
-		readyCh:        make(chan struct{}),
-		cardCh:         make(chan cardSyncTask, 128),
-		sentByID:       make(map[string][]sentTelegramMsg),
-		activeCardSync: make(map[string]uint64),
-		ready:          !cfg.DrainOldUpdatesOnStart,
-		deferredSet:    make(map[string]struct{}),
+		gate:             gate,
+		token:            token,
+		baseURL:          baseURL,
+		allowedChats:     allowedChats,
+		chatOrder:        chatOrder,
+		allowedUsers:     allowedUsers,
+		pollTimeout:      pollTimeout,
+		drainOnStart:     cfg.DrainOldUpdatesOnStart,
+		apiClient:        apiClient,
+		pollClient:       pollClient,
+		logger:           logger,
+		lifeCtx:          lifeCtx,
+		lifeCancel:       lifeCancel,
+		readyCh:          make(chan struct{}),
+		cardCh:           make(chan cardSyncTask, 128),
+		deferredFlushCh:  make(chan []string, 1),
+		sentByID:         make(map[string][]sentTelegramMsg),
+		cardSyncInFlight: make(map[string]bool),
+		ready:            !cfg.DrainOldUpdatesOnStart,
+		deferredSet:      make(map[string]struct{}),
 	}
 	if !cfg.DrainOldUpdatesOnStart {
 		bot.readyOnce.Do(func() { close(bot.readyCh) })
 	}
 
-	bot.cardWG.Add(1)
+	bot.cardWG.Add(2)
 	go bot.cardSyncLoop()
+	go bot.deferredFlushLoop()
 
 	// Gate's DecisionListener is the SINGLE authoritative trigger for normal card sync
-	// so each card version never exceeds 1 initial attempt + 3 retries (fixes RC-P2-03).
+	// so each message ref for a ticket version never exceeds 4 attempts (fixes RC-P2-03 & V-P2-02).
 	gate.AddDecisionListener(func(tk Ticket) {
 		bot.enqueueCardUpdate(tk)
 	})
 	return bot, nil
+}
+
+func (b *TelegramBot) deferredFlushLoop() {
+	defer b.cardWG.Done()
+	for {
+		select {
+		case <-b.lifeCtx.Done():
+			return
+		case ids := <-b.deferredFlushCh:
+			if b.lifeCtx.Err() != nil {
+				return
+			}
+			b.flushDeferredTickets(b.lifeCtx, ids)
+		}
+	}
+}
+
+// DroppedDeferredNotifications returns the count of pre-Ready deferred
+// approval notifications evicted due to bounded startup queue overflow (V-P2-03).
+func (b *TelegramBot) DroppedDeferredNotifications() uint64 {
+	return b.deferredDropped.Load()
 }
 
 func (b *TelegramBot) cardSyncLoop() {
@@ -208,17 +236,19 @@ func (b *TelegramBot) cardSyncLoop() {
 				tk = latest
 			}
 			if tk.Status == StatusPending || tk.Status == "" {
-				b.clearActiveCardSync(tk.ID, task.ticket.Version)
+				b.clearCardSyncInFlight(tk.ID)
 				continue
 			}
-			failed := b.updateSentCards(b.lifeCtx, tk, formatTelegramStatusLine(tk))
-			if failed == 0 {
-				if b.hasTrackedRefs(tk.ID) && b.lifeCtx.Err() == nil {
-					failed = b.updateSentCards(b.lifeCtx, tk, formatTelegramStatusLine(tk))
-				}
+			failedAttempted, retryable := b.updateSentCards(b.lifeCtx, tk, formatTelegramStatusLine(tk))
+			if failedAttempted == 0 && retryable > 0 && b.lifeCtx.Err() == nil {
+				failedAttempted, retryable = b.updateSentCards(b.lifeCtx, tk, formatTelegramStatusLine(tk))
 			}
-			if failed > 0 && task.attempt < maxTelegramCardRetries && b.lifeCtx.Err() == nil {
-				delay := time.Duration(150*(1<<task.attempt)) * time.Millisecond
+			if retryable > 0 && b.lifeCtx.Err() == nil {
+				shift := task.attempt
+				if shift >= maxTelegramCardRetries {
+					shift = maxTelegramCardRetries - 1
+				}
+				delay := time.Duration(150*(1<<shift)) * time.Millisecond
 				nextTask := cardSyncTask{ticket: tk, attempt: task.attempt + 1}
 				b.cardWG.Add(1)
 				go func() {
@@ -233,30 +263,31 @@ func (b *TelegramBot) cardSyncLoop() {
 						case b.cardCh <- nextTask:
 						case <-b.lifeCtx.Done():
 						default:
-							b.clearActiveCardSync(tk.ID, tk.Version)
+							b.clearCardSyncInFlight(tk.ID)
 						}
 					}
 				}()
 			} else {
-				b.clearActiveCardSync(tk.ID, tk.Version)
+				b.clearCardSyncInFlight(tk.ID)
 			}
 		}
 	}
 }
 
-func (b *TelegramBot) hasTrackedRefs(ticketID string) bool {
+func (b *TelegramBot) clearCardSyncInFlight(ticketID string) {
 	b.mu.Lock()
-	n := len(b.sentByID[ticketID])
+	delete(b.cardSyncInFlight, ticketID)
 	b.mu.Unlock()
-	return n > 0
 }
 
-func (b *TelegramBot) clearActiveCardSync(ticketID string, ver uint64) {
-	b.mu.Lock()
-	if cur, ok := b.activeCardSync[ticketID]; ok && cur <= ver {
-		delete(b.activeCardSync, ticketID)
+func (b *TelegramBot) hasEligibleRefsLocked(ticketID string, ver uint64) bool {
+	maxAttempts := 1 + maxTelegramCardRetries
+	for _, ref := range b.sentByID[ticketID] {
+		if ref.lastSyncVersion < ver || ref.syncAttempts < maxAttempts {
+			return true
+		}
 	}
-	b.mu.Unlock()
+	return false
 }
 
 func (b *TelegramBot) enqueueCardUpdate(tk Ticket) {
@@ -264,21 +295,17 @@ func (b *TelegramBot) enqueueCardUpdate(tk Ticket) {
 		return
 	}
 	b.mu.Lock()
-	if len(b.sentByID[tk.ID]) == 0 {
+	if !b.hasEligibleRefsLocked(tk.ID, tk.Version) || b.cardSyncInFlight[tk.ID] {
 		b.mu.Unlock()
 		return
 	}
-	if curVer, active := b.activeCardSync[tk.ID]; active && tk.Version <= curVer {
-		b.mu.Unlock()
-		return
-	}
-	b.activeCardSync[tk.ID] = tk.Version
+	b.cardSyncInFlight[tk.ID] = true
 	b.mu.Unlock()
 
 	select {
 	case b.cardCh <- cardSyncTask{ticket: tk, attempt: 0}:
 	default:
-		b.clearActiveCardSync(tk.ID, tk.Version)
+		b.clearCardSyncInFlight(tk.ID)
 		b.logger.Warn("telegram: card update queue full; dropping update", "ticket_id", tk.ID)
 	}
 }
@@ -328,28 +355,35 @@ func ParseIDList(raw string) ([]int64, error) {
 func (b *TelegramBot) Notify(ctx context.Context, ticket Ticket) error {
 	b.mu.Lock()
 	if !b.ready {
-		b.deferTicketLocked(ticket.ID)
+		droppedID := b.deferTicketLocked(ticket.ID)
 		b.mu.Unlock()
+		if droppedID != "" {
+			b.deferredDropped.Add(1)
+			b.logger.Warn("telegram: pre-ready deferred notification queue full; evicted oldest ticket",
+				"dropped_ticket_id", droppedID, "new_ticket_id", ticket.ID)
+			return fmt.Errorf("hitl/telegram: deferred startup notification queue full (evicted oldest ticket %s)", droppedID)
+		}
 		return nil
 	}
 	b.mu.Unlock()
 	return b.sendTicketCards(ctx, ticket)
 }
 
-func (b *TelegramBot) deferTicketLocked(ticketID string) {
+func (b *TelegramBot) deferTicketLocked(ticketID string) (evictedID string) {
 	if ticketID == "" {
-		return
+		return ""
 	}
 	if _, dup := b.deferredSet[ticketID]; dup {
-		return
+		return ""
 	}
 	if len(b.deferredOrder) >= maxDeferredTelegramNotify {
-		oldest := b.deferredOrder[0]
+		evictedID = b.deferredOrder[0]
 		b.deferredOrder = b.deferredOrder[1:]
-		delete(b.deferredSet, oldest)
+		delete(b.deferredSet, evictedID)
 	}
 	b.deferredSet[ticketID] = struct{}{}
 	b.deferredOrder = append(b.deferredOrder, ticketID)
+	return evictedID
 }
 
 func (b *TelegramBot) takeDeferredLocked() []string {
@@ -597,8 +631,14 @@ func (b *TelegramBot) drainOldUpdates(ctx context.Context) error {
 	b.mu.Unlock()
 
 	b.readyOnce.Do(func() { close(b.readyCh) })
+	// Dispatch deferred card delivery asynchronously on the lifecycle-managed
+	// background flusher so slow sendMessage calls never block Run() from starting
+	// long-polling immediately after Ready() (fixes V-P2-03).
 	if len(deferred) > 0 {
-		b.flushDeferredTickets(ctx, deferred)
+		select {
+		case b.deferredFlushCh <- deferred:
+		case <-b.lifeCtx.Done():
+		}
 	}
 	return nil
 }
@@ -826,19 +866,35 @@ func (b *TelegramBot) sendSimpleText(ctx context.Context, chatID int64, htmlText
 	}, nil)
 }
 
-func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, statusLine string) int {
+func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, statusLine string) (failedAttempted int, retryableRemaining int) {
+	maxAttempts := 1 + maxTelegramCardRetries
 	b.mu.Lock()
-	refs := append([]sentTelegramMsg(nil), b.sentByID[ticket.ID]...)
+	cur := b.sentByID[ticket.ID]
+	var toAttempt []sentTelegramMsg
+	for i := range cur {
+		if cur[i].lastSyncVersion < ticket.Version {
+			cur[i].lastSyncVersion = ticket.Version
+			cur[i].syncAttempts = 0
+		}
+		if cur[i].syncAttempts < maxAttempts {
+			cur[i].syncAttempts++
+			toAttempt = append(toAttempt, cur[i])
+		}
+	}
 	b.mu.Unlock()
 
-	if len(refs) == 0 {
-		return 0
+	if len(toAttempt) == 0 {
+		return 0, 0
 	}
 	callCtx, cancel := context.WithTimeout(ctx, defaultTelegramAPITimeout)
 	defer cancel()
 
-	var remaining []sentTelegramMsg
-	for _, ref := range refs {
+	type tgMsgKey struct {
+		chatID int64
+		msgID  int64
+	}
+	succeeded := make(map[tgMsgKey]struct{}, len(toAttempt))
+	for _, ref := range toAttempt {
 		updated := ref.BaseText + "\n\n" + statusLine
 		err := b.callAPI(callCtx, b.apiClient, "editMessageText", map[string]any{
 			"chat_id":                  ref.ChatID,
@@ -848,37 +904,24 @@ func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, status
 			"disable_web_page_preview": true,
 		}, nil)
 		if err != nil {
-			b.logger.Warn("telegram: editMessageText failed", "ticket_id", ticket.ID, "chat_id", ref.ChatID, "err", b.redactErr(err))
-			remaining = append(remaining, ref)
+			b.logger.Warn("telegram: editMessageText failed", "ticket_id", ticket.ID, "chat_id", ref.ChatID, "attempt", ref.syncAttempts, "err", b.redactErr(err))
+			failedAttempted++
+		} else {
+			succeeded[tgMsgKey{chatID: ref.ChatID, msgID: ref.MessageID}] = struct{}{}
 		}
 	}
 
 	b.mu.Lock()
-	cur := b.sentByID[ticket.ID]
-	editedSet := make(map[int64]map[int64]struct{})
-	for _, ref := range refs {
-		failed := false
-		for _, rem := range remaining {
-			if rem.ChatID == ref.ChatID && rem.MessageID == ref.MessageID {
-				failed = true
-				break
-			}
-		}
-		if !failed {
-			if editedSet[ref.ChatID] == nil {
-				editedSet[ref.ChatID] = make(map[int64]struct{})
-			}
-			editedSet[ref.ChatID][ref.MessageID] = struct{}{}
-		}
-	}
+	latest := b.sentByID[ticket.ID]
 	var kept []sentTelegramMsg
-	for _, item := range cur {
-		if m, ok := editedSet[item.ChatID]; ok {
-			if _, done := m[item.MessageID]; done {
-				continue
-			}
+	for _, item := range latest {
+		if _, ok := succeeded[tgMsgKey{chatID: item.ChatID, msgID: item.MessageID}]; ok {
+			continue
 		}
 		kept = append(kept, item)
+		if item.lastSyncVersion < ticket.Version || item.syncAttempts < maxAttempts {
+			retryableRemaining++
+		}
 	}
 	if len(kept) == 0 {
 		delete(b.sentByID, ticket.ID)
@@ -886,7 +929,7 @@ func (b *TelegramBot) updateSentCards(ctx context.Context, ticket Ticket, status
 		b.sentByID[ticket.ID] = kept
 	}
 	b.mu.Unlock()
-	return len(remaining)
+	return failedAttempted, retryableRemaining
 }
 
 func (b *TelegramBot) trackSentMessages(ticketID string, refs []sentTelegramMsg) {
