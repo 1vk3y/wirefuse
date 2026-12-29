@@ -111,10 +111,12 @@ type SlackBot struct {
 	acceptStopOnce sync.Once
 	lifeStopOnce   sync.Once
 	decisionDone   chan struct{}
+	cardDone       chan struct{}
 
 	decisionCh      chan slackDecisionTask
 	decisionWG      sync.WaitGroup
 	failedDecisions atomic.Uint64
+	closedRejects   atomic.Uint64
 
 	cardCh chan cardSyncTask
 	cardWG sync.WaitGroup
@@ -224,6 +226,7 @@ func NewSlackBot(gate *Gate, cfg SlackConfig) (*SlackBot, error) {
 		lifeCtx:          lifeCtx,
 		lifeCancel:       lifeCancel,
 		decisionDone:     make(chan struct{}),
+		cardDone:         make(chan struct{}),
 		decisionCh:       make(chan slackDecisionTask, slackDecisionQueueSize),
 		cardCh:           make(chan cardSyncTask, 128),
 		accepting:        true,
@@ -299,9 +302,16 @@ func (s *SlackBot) clearInFlightDecision(ticketID string) {
 }
 
 // FailedDecisions returns the number of asynchronous Slack decision tasks that
-// returned an error (e.g. audit failure, expiration, queue overflow, or shutdown drop).
+// returned an error (e.g. audit failure, expiration, queue overflow, closing
+// rejection, or shutdown drop).
 func (s *SlackBot) FailedDecisions() uint64 {
 	return s.failedDecisions.Load()
+}
+
+// ClosedRejectedDecisions returns the number of interactive decisions rejected
+// because Shutdown/Close had already stopped accepting new work (S-P3-01).
+func (s *SlackBot) ClosedRejectedDecisions() uint64 {
+	return s.closedRejects.Load()
 }
 
 func (s *SlackBot) cardSyncLoop() {
@@ -314,10 +324,10 @@ func (s *SlackBot) cardSyncLoop() {
 			if s.lifeCtx.Err() != nil {
 				return
 			}
-			// Re-fetch authoritative ticket state from Gate so stale updates never
-			// overwrite a newer status (F-P1-07).
+			// Pure in-memory Gate.Peek avoids running unrelated expiration audits
+			// inside the card worker so Shutdown deadlines are never stalled (fixes S-P2-01).
 			tk := task.ticket
-			if latest, ok := s.gate.Get(tk.ID); ok {
+			if latest, ok := s.gate.Peek(tk.ID); ok {
 				tk = latest
 			}
 			if tk.Status == StatusPending || tk.Status == "" {
@@ -410,10 +420,13 @@ func (s *SlackBot) stopAccepting() {
 	})
 }
 
-func (s *SlackBot) stopCardWorkers() {
+func (s *SlackBot) startStopCardWorkers() {
 	s.lifeStopOnce.Do(func() {
 		s.lifeCancel()
-		s.cardWG.Wait()
+		go func() {
+			s.cardWG.Wait()
+			close(s.cardDone)
+		}()
 	})
 }
 
@@ -435,27 +448,35 @@ func (s *SlackBot) drainUnstartedDecisions() int {
 	return dropped
 }
 
-// Shutdown performs two-phase graceful shutdown:
+// Shutdown performs two-phase graceful shutdown while enforcing ctx across BOTH
+// decision draining AND card-worker termination:
 //  1. Stops accepting new Socket Mode / HTTP interactive decisions and stops Run().
 //  2. Waits up to ctx for all already-accepted queued decisions to finish auditing
 //     and executing (explicitly draining, counting, and reporting any unstarted
 //     tasks if ctx expires).
-//  3. Cancels outbound card-sync workers and waits for clean exit (fixes V-P1-01).
+//  3. Cancels outbound card-sync workers and waits up to ctx for clean exit
+//     (fixes V-P1-01 & S-P2-01).
 func (s *SlackBot) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.stopAccepting()
 
+	var errs []error
 	select {
 	case <-s.decisionDone:
-		s.stopCardWorkers()
-		return nil
 	case <-ctx.Done():
 		dropped := s.drainUnstartedDecisions()
-		s.stopCardWorkers()
-		return fmt.Errorf("hitl/slack: shutdown timed out (dropped_queued=%d): %w", dropped, ctx.Err())
+		errs = append(errs, fmt.Errorf("hitl/slack: shutdown timed out draining decisions (dropped_queued=%d): %w", dropped, ctx.Err()))
 	}
+
+	s.startStopCardWorkers()
+	select {
+	case <-s.cardDone:
+	case <-ctx.Done():
+		errs = append(errs, fmt.Errorf("hitl/slack: shutdown timed out waiting for card workers: %w", ctx.Err()))
+	}
+	return errors.Join(errs...)
 }
 
 // Close stops Run() and new admissions, drains all already-accepted queued
@@ -529,7 +550,7 @@ func (s *SlackBot) Notify(ctx context.Context, ticket Ticket) error {
 				TS:      resp.TS,
 				Ticket:  ticket,
 			}})
-			if latest, ok := s.gate.Get(ticket.ID); ok && latest.Status != StatusPending {
+			if latest, ok := s.gate.Peek(ticket.ID); ok && latest.Status != StatusPending {
 				s.enqueueCardUpdate(latest)
 			}
 		}
@@ -836,6 +857,8 @@ func (s *SlackBot) enqueueDecision(task slackDecisionTask) (alreadyInProgress bo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.accepting {
+		s.failedDecisions.Add(1)
+		s.closedRejects.Add(1)
 		return false, ErrGateClosed
 	}
 	if _, dup := s.inFlightDec[task.ticketID]; dup {

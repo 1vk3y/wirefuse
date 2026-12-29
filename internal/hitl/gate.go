@@ -60,6 +60,12 @@ const (
 	StatusCancelled Status = "cancelled"
 )
 
+type holdWaiter struct {
+	id      uint64
+	ctx     context.Context
+	primary bool
+}
+
 // Ticket represents a single escalated action bound cryptographically to one
 // exact canonical IntentHash.
 type Ticket struct {
@@ -85,12 +91,70 @@ type Ticket struct {
 	ConsumedByRequestID string     `json:"consumed_by_request_id,omitempty"`
 	Version             uint64     `json:"version,omitempty"`
 
+	mode            string // "hold" or "async"
 	done            chan struct{}
 	decideDone      chan struct{} // non-nil while deciding == true; closed when decision attempt finishes
 	waiters         int
+	holdWaiters     []holdWaiter
+	nextWaiterID    uint64
 	creating        bool
 	deciding        bool
 	cancelRequested bool
+}
+
+func (t *Ticket) addHoldWaiterLocked(ctx context.Context, primary bool) uint64 {
+	t.nextWaiterID++
+	id := t.nextWaiterID
+	t.holdWaiters = append(t.holdWaiters, holdWaiter{id: id, ctx: ctx, primary: primary})
+	t.waiters = len(t.holdWaiters)
+	return id
+}
+
+func (t *Ticket) removeHoldWaiterLocked(id uint64) {
+	for i, w := range t.holdWaiters {
+		if w.id == id {
+			t.holdWaiters = append(t.holdWaiters[:i], t.holdWaiters[i+1:]...)
+			break
+		}
+	}
+	t.waiters = len(t.holdWaiters)
+}
+
+// isHoldCancelledLocked directly inspects live hold-mode waiter contexts under g.mu
+// without waiting for a waiter goroutine to be scheduled (fixes S-P1-01).
+// A hold ticket is non-deliverable if cancelRequested was set, the primary requester
+// cancelled, or no live (uncancelled) hold waiters remain.
+func (t *Ticket) isHoldCancelledLocked() bool {
+	if t.mode != "hold" {
+		return false
+	}
+	if t.cancelRequested || len(t.holdWaiters) == 0 {
+		return true
+	}
+	live := 0
+	for _, w := range t.holdWaiters {
+		if w.ctx != nil && w.ctx.Err() != nil {
+			if w.primary {
+				return true
+			}
+			continue
+		}
+		live++
+	}
+	return live == 0
+}
+
+func (t *Ticket) liveHoldWaitersExcludingLocked(excludeID uint64) int {
+	live := 0
+	for _, w := range t.holdWaiters {
+		if w.id == excludeID {
+			continue
+		}
+		if w.ctx == nil || w.ctx.Err() == nil {
+			live++
+		}
+	}
+	return live
 }
 
 func (t *Ticket) isTerminal() bool {
@@ -453,12 +517,19 @@ func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, now time.Time) (er
 // If req.ApprovalID is supplied and belongs to a DIFFERENT IntentHash, Authorize
 // fails closed with ErrIntentMismatch.
 func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
+	if ctx != nil && ctx.Err() != nil {
+		return Outcome{Err: ctx.Err()}
+	}
 	for {
 		now := g.now().UTC()
 		g.mu.Lock()
 		if g.closed {
 			g.mu.Unlock()
 			return Outcome{Err: ErrGateClosed}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			g.mu.Unlock()
+			return Outcome{Err: ctx.Err()}
 		}
 		expiredAudits, expiredTickets := g.pruneLocked(now)
 		sink := g.auditSink
@@ -488,13 +559,13 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 					notifyListeners(listeners, expiredTickets)
 					return Outcome{Pending: true, Ticket: cp}
 				}
-				t.waiters++
+				waiterID := t.addHoldWaiterLocked(ctx, false)
 				ch := t.done
 				exp := t.ExpiresAt
 				g.mu.Unlock()
 				emitAudits(sink, expiredAudits)
 				notifyListeners(listeners, expiredTickets)
-				return g.waitForDecision(ctx, t.ID, req.RequestID, ch, exp)
+				return g.waitForDecision(ctx, t.ID, req.RequestID, waiterID, false, ch, exp)
 			}
 			err, expA, expT := g.consumeApprovedLocked(t, req.RequestID, now)
 			if expA != nil {
@@ -514,8 +585,10 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		}
 
 		// 2. Check for an existing unused Approved grant matching exact IntentHash.
+		// Hold-mode grants belong strictly to their in-flight hold waiters and are
+		// NEVER silently inherited by unrelated anonymous retries (fixes S-P1-01).
 		for _, t := range g.byIntent[req.IntentHash] {
-			if t.creating {
+			if t.creating || t.mode == "hold" {
 				continue
 			}
 			if t.Status == StatusApproved {
@@ -569,14 +642,14 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 					notifyListeners(listeners, expiredTickets)
 					return Outcome{Pending: true, Ticket: cp}
 				}
-				t.waiters++
+				waiterID := t.addHoldWaiterLocked(ctx, false)
 				ch := t.done
 				exp := t.ExpiresAt
 				id := t.ID
 				g.mu.Unlock()
 				emitAudits(sink, expiredAudits)
 				notifyListeners(listeners, expiredTickets)
-				return g.waitForDecision(ctx, id, req.RequestID, ch, exp)
+				return g.waitForDecision(ctx, id, req.RequestID, waiterID, false, ch, exp)
 			}
 		}
 
@@ -608,11 +681,13 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			CreatedAt:     now,
 			ExpiresAt:     now.Add(g.ttl),
 			Version:       1,
+			mode:          g.mode,
 			done:          make(chan struct{}),
 			creating:      true,
 		}
+		var primaryWaiterID uint64
 		if g.mode == "hold" {
-			ticket.waiters = 1
+			primaryWaiterID = ticket.addHoldWaiterLocked(ctx, true)
 		}
 		ic := &inflightTicketCreate{done: make(chan struct{})}
 		g.inflightCreate[req.IntentHash] = ic
@@ -630,8 +705,8 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				wrapped := fmt.Errorf("%w: %v", ErrAuditFailed, err)
 				g.mu.Lock()
 				ticket.creating = false
-				if ticket.waiters > 0 {
-					ticket.waiters--
+				if primaryWaiterID != 0 {
+					ticket.removeHoldWaiterLocked(primaryWaiterID)
 				}
 				g.removeTicketLocked(ticket)
 				ic.err = wrapped
@@ -644,16 +719,22 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			}
 		}
 
-		// Publish ticket atomically (unless Gate closed while auditing creation).
+		// Publish ticket atomically (unless Gate closed or hold caller cancelled during creation audit).
 		g.mu.Lock()
 		ticket.creating = false
-		if g.closed {
-			if ticket.waiters > 0 {
-				ticket.waiters--
+		if g.closed || (g.mode == "hold" && ctx != nil && ctx.Err() != nil) {
+			if primaryWaiterID != 0 {
+				ticket.removeHoldWaiterLocked(primaryWaiterID)
 			}
-			g.transitionPendingLocked(ticket, StatusCancelled, "gate shutting down", g.now().UTC())
+			reason := "gate shutting down"
+			retErr := ErrGateClosed
+			if !g.closed && ctx != nil && ctx.Err() != nil {
+				reason = "caller cancelled request during approval creation"
+				retErr = ctx.Err()
+			}
+			g.transitionPendingLocked(ticket, StatusCancelled, reason, g.now().UTC())
 			cp := *ticket
-			ic.err = ErrGateClosed
+			ic.err = retErr
 			if g.inflightCreate[req.IntentHash] == ic {
 				delete(g.inflightCreate, req.IntentHash)
 			}
@@ -662,7 +743,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			if sink != nil {
 				_ = sink("APPROVAL_CANCELLED", cp)
 			}
-			return Outcome{Ticket: cp, Err: ErrGateClosed}
+			return Outcome{Ticket: cp, Err: retErr}
 		}
 		ic.ticketID = ticket.ID
 		if g.inflightCreate[req.IntentHash] == ic {
@@ -718,7 +799,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			}
 			return Outcome{Approved: true, Ticket: latest}
 		}
-		return g.waitForDecision(ctx, ticket.ID, req.RequestID, ticket.done, ticket.ExpiresAt)
+		return g.waitForDecision(ctx, ticket.ID, req.RequestID, primaryWaiterID, true, ticket.done, ticket.ExpiresAt)
 	}
 }
 
@@ -763,11 +844,11 @@ func (g *Gate) recordDroppedNotification(tk Ticket, err error) {
 	}
 }
 
-func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-chan struct{}, expiresAt time.Time) Outcome {
+func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, waiterID uint64, isPrimary bool, done <-chan struct{}, expiresAt time.Time) Outcome {
 	defer func() {
 		g.mu.Lock()
-		if t, ok := g.byID[id]; ok && t.waiters > 0 {
-			t.waiters--
+		if t, ok := g.byID[id]; ok {
+			t.removeHoldWaiterLocked(waiterID)
 		}
 		g.mu.Unlock()
 	}()
@@ -795,7 +876,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-cha
 			case <-done:
 			case <-decideDone:
 			case <-ctx.Done():
-				return g.handleWaiterCancel(ctx, id)
+				return g.handleWaiterCancel(ctx, id, waiterID, isPrimary)
 			}
 			continue
 		}
@@ -840,7 +921,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-cha
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return g.handleWaiterCancel(ctx, id)
+			return g.handleWaiterCancel(ctx, id, waiterID, isPrimary)
 		}
 	}
 
@@ -851,10 +932,36 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-cha
 		g.mu.Unlock()
 		return Outcome{Err: ErrTicketNotFound}
 	}
+	// Check Gate closure and caller context cancellation BEFORE consuming any
+	// Approved hold grant, revoking the grant to StatusCancelled if no valid
+	// hold waiter can consume it (closes Window 2 of S-P1-01).
 	if g.closed {
+		var revAudits []auditEmission
+		var revTickets []Ticket
+		if t.mode == "hold" && t.Status == StatusApproved {
+			g.revokeApprovedHoldLocked(t, "gate shutting down before grant consumption", now, &revAudits, &revTickets)
+		}
 		cp := *t
+		sink := g.auditSink
+		listeners := append([]DecisionListener(nil), g.listeners...)
 		g.mu.Unlock()
+		emitAudits(sink, revAudits)
+		notifyListeners(listeners, revTickets)
 		return Outcome{Ticket: cp, Err: ErrGateClosed}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		var revAudits []auditEmission
+		var revTickets []Ticket
+		if t.mode == "hold" && t.Status == StatusApproved && (isPrimary || t.liveHoldWaitersExcludingLocked(waiterID) == 0) {
+			g.revokeApprovedHoldLocked(t, "caller cancelled hold request before grant consumption", now, &revAudits, &revTickets)
+		}
+		cp := *t
+		sink := g.auditSink
+		listeners := append([]DecisionListener(nil), g.listeners...)
+		g.mu.Unlock()
+		emitAudits(sink, revAudits)
+		notifyListeners(listeners, revTickets)
+		return Outcome{Ticket: cp, Err: ctx.Err()}
 	}
 	if t.Status == StatusCancelled {
 		cp := *t
@@ -883,23 +990,46 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, done <-cha
 	return Outcome{Approved: true, Ticket: cp}
 }
 
-func (g *Gate) handleWaiterCancel(ctx context.Context, id string) Outcome {
+func (g *Gate) revokeApprovedHoldLocked(t *Ticket, note string, now time.Time, audits *[]auditEmission, decided *[]Ticket) {
+	if t == nil || t.Status != StatusApproved {
+		return
+	}
+	t.Status = StatusCancelled
+	t.DecisionNote = note
+	ts := now
+	t.DecidedAt = &ts
+	t.Version++
+	cp := *t
+	*audits = append(*audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
+	*decided = append(*decided, cp)
+}
+
+func (g *Gate) handleWaiterCancel(ctx context.Context, id string, waiterID uint64, isPrimary bool) Outcome {
 	now := g.now().UTC()
 	g.mu.Lock()
 	var audits []auditEmission
 	var decided []Ticket
 	var cp Ticket
 	if tk, ok := g.byID[id]; ok {
-		if tk.deciding {
-			tk.cancelRequested = true
-			cp = *tk
-		} else if g.transitionPendingLocked(tk, StatusCancelled, "caller cancelled request", now) {
-			cp = *tk
-			audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
-			decided = append(decided, cp)
-		} else {
-			cp = *tk
+		tk.removeHoldWaiterLocked(waiterID)
+		shouldCancel := isPrimary || tk.isHoldCancelledLocked()
+		if shouldCancel {
+			switch tk.Status {
+			case StatusPending:
+				if tk.deciding {
+					tk.cancelRequested = true
+				} else if g.transitionPendingLocked(tk, StatusCancelled, "caller cancelled request", now) {
+					cp = *tk
+					audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
+					decided = append(decided, cp)
+				}
+			case StatusApproved:
+				if tk.mode == "hold" {
+					g.revokeApprovedHoldLocked(tk, "caller cancelled hold request before grant consumption", now, &audits, &decided)
+				}
+			}
 		}
+		cp = *tk
 	}
 	sink := g.auditSink
 	listeners := append([]DecisionListener(nil), g.listeners...)
@@ -1003,7 +1133,7 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
 						postDecided = append(postDecided, cp)
 					}
-				case t.cancelRequested:
+				case t.cancelRequested || t.isHoldCancelledLocked():
 					if g.transitionPendingLocked(t, StatusCancelled, "caller cancelled request", nowAfter) {
 						cp := *t
 						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
@@ -1026,13 +1156,14 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 	t.decideDone = nil
 	close(decideDone)
 
-	// Re-check Gate shutdown and hold-caller cancellation BEFORE publishing a
-	// consumable Approved grant so neither a closed gate nor a cancelled hold
-	// request can deliver or leave behind an active approval (fixes V-P1-04).
-	if t.Status == StatusPending && (g.closed || (next == StatusApproved && t.cancelRequested)) {
+	// Re-check Gate shutdown AND live hold-waiter context cancellation directly
+	// under g.mu BEFORE publishing a consumable Approved grant — eliminating any
+	// scheduling race between ctx cancellation and audit completion (fixes V-P1-04 & S-P1-01).
+	holdCancelled := next == StatusApproved && (t.cancelRequested || t.isHoldCancelledLocked())
+	if t.Status == StatusPending && (g.closed || holdCancelled) {
 		reason := "gate shutting down after decision audit"
 		retErr := ErrGateClosed
-		if !g.closed && t.cancelRequested {
+		if !g.closed && holdCancelled {
 			reason = "caller cancelled request before approval published"
 			retErr = context.Canceled
 		}

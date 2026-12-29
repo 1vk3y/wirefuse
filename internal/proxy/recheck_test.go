@@ -857,3 +857,164 @@ func TestHoldAuditSuccessAfterCloseOrCancelNeverCallsUpstream(t *testing.T) {
 		}
 	})
 }
+
+// TestRealConnectTLSHoldCancelZeroDelayNeverLeavesOrphanGrant reproduces Codex S-P1-01
+// across 40 rounds over a real HTTPS CONNECT/TLS proxy: once the client cancels and the
+// server observes request cancellation, releasing APPROVAL_APPROVED audit IMMEDIATELY
+// (ZERO sleep!) MUST leave 0 orphan grants — 0/40 subsequent requests may reach upstream.
+func TestRealConnectTLSHoldCancelZeroDelayNeverLeavesOrphanGrant(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	cfg := &policy.Config{
+		Version: 1,
+		Defaults: policy.DefaultsConfig{
+			UnmatchedHost: "deny",
+			ApprovalMode:  "hold",
+		},
+		Services: []policy.ServiceRule{
+			{
+				Name:       "bank",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/transfer",
+				Methods:    []string{"POST"},
+				Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000), EscalateAbove: i64(10000)},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	const rounds = 40
+	var totalUpstreamCalls atomic.Int32
+
+	for i := 0; i < rounds; i++ {
+		st, _ := policy.OpenState("")
+		auditLog, _ := audit.Open("")
+		epCA, _ := ca.NewEphemeral()
+
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var enteredOnce sync.Once
+		serverCanceled := make(chan struct{})
+		var cancelOnce sync.Once
+
+		gate := hitl.NewGate(time.Minute, "hold", hitl.NotifierFunc(func(ctx context.Context, _ hitl.Ticket) error {
+			// Watch the exact server-side request context inside the CONNECT tunnel!
+			context.AfterFunc(ctx, func() {
+				cancelOnce.Do(func() { close(serverCanceled) })
+			})
+			return nil
+		}))
+		gate.SetAuditSink(func(ev string, _ hitl.Ticket) error {
+			if ev == "APPROVAL_APPROVED" {
+				enteredOnce.Do(func() { close(auditEntered) })
+				<-releaseAudit
+			}
+			return nil
+		})
+
+		rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			totalUpstreamCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+			}, nil
+		})
+
+		srv := proxy.New("127.0.0.1:0", proxy.Options{
+			CA:                   epCA,
+			Engine:               policy.NewEngine(cfg, st),
+			Gate:                 gate,
+			Audit:                auditLog,
+			AllowPrivateUpstream: true,
+			UpstreamRoundTripper: rt,
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("round %d listen: %v", i, err)
+		}
+		go func() { _ = srv.Serve(ln) }()
+
+		pURL, _ := url.Parse("http://" + ln.Addr().String())
+		client := &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyURL(pURL),
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+			},
+		}
+
+		payload := `{"to":"vendor_new","amount":` + strconv.Itoa(250+i) + `}`
+		req1Ctx, req1Cancel := context.WithCancel(context.Background())
+		req1, _ := http.NewRequestWithContext(req1Ctx, http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+		req1.Header.Set("Content-Type", "application/json")
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			if resp, err := client.Do(req1); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+
+		var tkID string
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if p := gate.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if tkID == "" {
+			req1Cancel()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			t.Fatalf("round %d: pending ticket not created", i)
+		}
+
+		approveDone := make(chan error, 1)
+		go func() {
+			_, err := gate.Approve(tkID, "ops")
+			approveDone <- err
+		}()
+		<-auditEntered
+
+		// Cancel client over real CONNECT/TLS, wait ONLY for server-side ctx cancel,
+		// and IMMEDIATELY release APPROVAL_APPROVED audit with ZERO delay!
+		req1Cancel()
+		select {
+		case <-serverCanceled:
+		case <-time.After(2 * time.Second):
+			close(releaseAudit)
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			t.Fatalf("round %d: server did not observe client TLS cancel", i)
+		}
+		close(releaseAudit)
+		<-approveDone
+		<-done1
+
+		// Send subsequent identical-intent request -> MUST NOT receive HTTP 200 or reach upstream!
+		req2Ctx, req2Cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		req2, _ := http.NewRequestWithContext(req2Ctx, http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+		req2.Header.Set("Content-Type", "application/json")
+		if resp2, err := client.Do(req2); err == nil {
+			_ = resp2.Body.Close()
+			if resp2.StatusCode == http.StatusOK {
+				req2Cancel()
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("S-P1-01 REGRESSION (round %d): subsequent request got HTTP 200 using cancelled hold grant!", i)
+			}
+		}
+		req2Cancel()
+		client.CloseIdleConnections()
+		_ = srv.Shutdown(context.Background())
+		gate.Close()
+	}
+
+	if got := totalUpstreamCalls.Load(); got != 0 {
+		t.Fatalf("S-P1-01 REGRESSION: expected 0 unauthorized upstream calls across %d real CONNECT/TLS cancel rounds, got %d", rounds, got)
+	}
+}

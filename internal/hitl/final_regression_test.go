@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1465,8 +1466,9 @@ func TestSlackCloseDrainsAllAcceptedQueuedDecisionsAndBoundedShutdownReportsDrop
 			}
 			approved++
 		}
-		if approved != total || len(bot.decisionCh) != 0 || bot.FailedDecisions() != 0 {
-			t.Fatalf("V-P1-01 REGRESSION: approved=%d/%d queued=%d failed=%d", approved, total, len(bot.decisionCh), bot.FailedDecisions())
+		if approved != total || len(bot.decisionCh) != 0 || bot.FailedDecisions() != bot.ClosedRejectedDecisions() {
+			t.Fatalf("V-P1-01 REGRESSION: approved=%d/%d queued=%d failed=%d closedRejects=%d",
+				approved, total, len(bot.decisionCh), bot.FailedDecisions(), bot.ClosedRejectedDecisions())
 		}
 	})
 
@@ -2211,4 +2213,422 @@ func TestTelegramAsyncDeferredFlushDoesNotBlockPollingAndReportsOverflow(t *test
 			t.Fatalf("V-P2-03 REGRESSION: expected DroppedDeferredNotifications=1, got %d", got)
 		}
 	})
+}
+
+// TestHoldZeroDelayCancelAndSingleCoreNeverLeavesConsumableGrant reproduces Codex S-P1-01:
+// cancelling a hold caller's ctx and IMMEDIATELY releasing APPROVAL_APPROVED audit (with ZERO
+// sleep and WITHOUT waiting for the waiter goroutine to be scheduled — both multi-core and
+// GOMAXPROCS=1) MUST NEVER publish a consumable Approved grant for subsequent requests.
+func TestHoldZeroDelayCancelAndSingleCoreNeverLeavesConsumableGrant(t *testing.T) {
+	runRounds := func(t *testing.T, rounds int) {
+		t.Helper()
+		for i := 0; i < rounds; i++ {
+			g := NewGate(time.Minute, "hold", nil)
+			auditEntered := make(chan struct{})
+			releaseAudit := make(chan struct{})
+			var enteredOnce sync.Once
+			g.SetAuditSink(func(ev string, _ Ticket) error {
+				if ev == "APPROVAL_APPROVED" {
+					enteredOnce.Do(func() { close(auditEntered) })
+					<-releaseAudit
+				}
+				return nil
+			})
+
+			intent := fmt.Sprintf("sha256:zd%062d", i)
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			auth1Done := make(chan Outcome, 1)
+			go func() {
+				auth1Done <- g.Authorize(ctx1, Request{RequestID: fmt.Sprintf("req1_%d", i), Service: "bank", IntentHash: intent})
+			}()
+
+			var tkID string
+			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+				if p := g.ListPending(); len(p) == 1 {
+					tkID = p[0].ID
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if tkID == "" {
+				g.Close()
+				t.Fatalf("round %d: pending ticket not created", i)
+			}
+
+			approveDone := make(chan error, 1)
+			go func() {
+				_, err := g.Approve(tkID, "ops")
+				approveDone <- err
+			}()
+			<-auditEntered
+
+			// ZERO-DELAY INTERLEAVING: cancel ctx1 and IMMEDIATELY release audit on the very next statement!
+			cancel1()
+			close(releaseAudit)
+
+			approveErr := <-approveDone
+			out1 := <-auth1Done
+			if out1.Approved {
+				g.Close()
+				t.Fatalf("S-P1-01 REGRESSION (round %d): cancelled caller 1 got Approved=true", i)
+			}
+			if !errors.Is(approveErr, context.Canceled) {
+				g.Close()
+				t.Fatalf("S-P1-01 REGRESSION (round %d): Approve succeeded after caller cancel (err=%v)", i, approveErr)
+			}
+			if tk, ok := g.Peek(tkID); !ok || tk.Status != StatusCancelled {
+				g.Close()
+				t.Fatalf("S-P1-01 REGRESSION (round %d): expected StatusCancelled, got %s", i, tk.Status)
+			}
+
+			// Subsequent identical-intent request MUST NOT consume the cancelled hold ticket!
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			out2 := g.Authorize(ctx2, Request{RequestID: fmt.Sprintf("req2_%d", i), Service: "bank", IntentHash: intent})
+			cancel2()
+			g.Close()
+			if out2.Approved {
+				t.Fatalf("S-P1-01 REGRESSION (round %d): subsequent request consumed orphan grant from cancelled hold request! %+v", i, out2)
+			}
+		}
+	}
+
+	t.Run("ZeroDelayCancelMultiCore50Rounds", func(t *testing.T) {
+		runRounds(t, 50)
+	})
+
+	t.Run("ZeroDelayCancelSingleCoreGOMAXPROCS1", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prev)
+		runRounds(t, 50)
+	})
+
+	t.Run("MultiWaiterSecondaryCancelPreservesPrimaryAndPrimaryCancelCancelsAll", func(t *testing.T) {
+		// Case 1: Secondary waiter cancels while primary is still alive -> primary MUST still succeed!
+		g1 := NewGate(time.Minute, "hold", nil)
+		defer g1.Close()
+		intent1 := "sha256:mw_sec" + strings.Repeat("1", 58)
+		outPrimary := make(chan Outcome, 1)
+		go func() {
+			outPrimary <- g1.Authorize(context.Background(), Request{RequestID: "req_primary", Service: "bank", IntentHash: intent1})
+		}()
+		var tkID string
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			if p := g1.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		secCtx, secCancel := context.WithCancel(context.Background())
+		outSec := make(chan Outcome, 1)
+		go func() {
+			outSec <- g1.Authorize(secCtx, Request{RequestID: "req_sec", Service: "bank", IntentHash: intent1, ApprovalID: tkID})
+		}()
+		time.Sleep(15 * time.Millisecond)
+		secCancel()
+		secRes := <-outSec
+		if secRes.Approved || !errors.Is(secRes.Err, context.Canceled) {
+			t.Fatalf("expected secondary waiter canceled, got %+v", secRes)
+		}
+		if _, err := g1.Approve(tkID, "ops"); err != nil {
+			t.Fatalf("Approve after secondary cancel failed: %v", err)
+		}
+		primRes := <-outPrimary
+		if !primRes.Approved {
+			t.Fatalf("expected primary waiter to succeed after secondary cancelled, got %+v", primRes)
+		}
+
+		// Case 2: Primary waiter cancels with ZERO delay while secondary is alive -> ticket cancelled and BOTH exit non-approved!
+		g2 := NewGate(time.Minute, "hold", nil)
+		defer g2.Close()
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		g2.SetAuditSink(func(ev string, _ Ticket) error {
+			if ev == "APPROVAL_APPROVED" {
+				close(auditEntered)
+				<-releaseAudit
+			}
+			return nil
+		})
+		intent2 := "sha256:mw_pri" + strings.Repeat("2", 58)
+		priCtx, priCancel := context.WithCancel(context.Background())
+		outP2 := make(chan Outcome, 1)
+		go func() {
+			outP2 <- g2.Authorize(priCtx, Request{RequestID: "req_pri2", Service: "bank", IntentHash: intent2})
+		}()
+		var tkID2 string
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			if p := g2.ListPending(); len(p) == 1 {
+				tkID2 = p[0].ID
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		outS2 := make(chan Outcome, 1)
+		go func() {
+			outS2 <- g2.Authorize(context.Background(), Request{RequestID: "req_sec2", Service: "bank", IntentHash: intent2, ApprovalID: tkID2})
+		}()
+		time.Sleep(15 * time.Millisecond)
+		appDone := make(chan error, 1)
+		go func() {
+			_, err := g2.Approve(tkID2, "ops")
+			appDone <- err
+		}()
+		<-auditEntered
+		priCancel()
+		close(releaseAudit)
+		if err := <-appDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected primary zero-delay cancel to abort approval, got %v", err)
+		}
+		if p2 := <-outP2; p2.Approved {
+			t.Fatalf("primary must not be approved: %+v", p2)
+		}
+		if s2 := <-outS2; s2.Approved {
+			t.Fatalf("secondary must not be approved after primary cancelled: %+v", s2)
+		}
+	})
+}
+
+type blockingRoundTripper struct {
+	blockCh chan struct{}
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/chat.update") {
+		b.once.Do(func() { close(b.entered) })
+		// Deliberately ignore r.Context() to test Shutdown(ctx) card-worker deadline!
+		<-b.blockCh
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"ok":true,"channel":"C_OPS","ts":"1.1"}`)),
+	}, nil
+}
+
+// TestSlackShutdownHonorsDeadlineDuringSlowCardSyncAndUnrelatedExpiry reproduces Codex S-P2-01.
+func TestSlackShutdownHonorsDeadlineDuringSlowCardSyncAndUnrelatedExpiry(t *testing.T) {
+	t.Run("UnrelatedSlowExpiryAuditDoesNotStallCardSyncOrShutdown", func(t *testing.T) {
+		now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		gate := NewGate(time.Minute, "async", nil)
+		gate.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		defer gate.Close()
+
+		toExpire := gate.Authorize(context.Background(), Request{Service: "bank", IntentHash: "sha256:s2_exp" + strings.Repeat("1", 58)}).Ticket
+		nowMu.Lock()
+		now = now.Add(30 * time.Second)
+		nowMu.Unlock()
+		active := gate.Authorize(context.Background(), Request{Service: "bank", IntentHash: "sha256:s2_act" + strings.Repeat("2", 58)}).Ticket
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C_OPS","ts":"1.1"}`))
+		}))
+		defer apiSrv.Close()
+
+		bot, err := NewSlackBot(gate, SlackConfig{
+			BotToken:          "xoxb-S2-EXP",
+			SigningSecret:     "sec_s2",
+			AllowedChannelIDs: []string{"C_OPS"},
+			APIBaseURL:        apiSrv.URL,
+			HTTPClient:        apiSrv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewSlackBot: %v", err)
+		}
+		if err := bot.Notify(context.Background(), active); err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+
+		// Approve active FIRST, THEN advance clock so toExpire is expired and install 300ms expiry audit!
+		if _, err := gate.Approve(active.ID, "ops"); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		nowMu.Lock()
+		now = now.Add(40 * time.Second)
+		nowMu.Unlock()
+		gate.SetAuditSink(func(ev string, tk Ticket) error {
+			if ev == "APPROVAL_EXPIRED" && tk.ID == toExpire.ID {
+				time.Sleep(300 * time.Millisecond)
+			}
+			return nil
+		})
+
+		sCtx, sCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer sCancel()
+		start := time.Now()
+		err = bot.Shutdown(sCtx)
+		elapsed := time.Since(start)
+		if err != nil || elapsed > 100*time.Millisecond {
+			t.Fatalf("S-P2-01 REGRESSION: Slack Shutdown stalled on unrelated expiration audit: err=%v elapsed=%v", err, elapsed)
+		}
+	})
+
+	t.Run("BlockedCardWorkerReturnsDeadlineExceededWithinShutdownBudget", func(t *testing.T) {
+		gate := NewGate(time.Minute, "async", nil)
+		defer gate.Close()
+		rt := &blockingRoundTripper{blockCh: make(chan struct{}), entered: make(chan struct{})}
+		bot, err := NewSlackBot(gate, SlackConfig{
+			BotToken:          "xoxb-S2-BLK",
+			SigningSecret:     "sec_s2_blk",
+			AllowedChannelIDs: []string{"C_OPS"},
+			APIBaseURL:        "https://slack.invalid/api",
+			HTTPClient:        &http.Client{Transport: rt},
+		})
+		if err != nil {
+			t.Fatalf("NewSlackBot: %v", err)
+		}
+		out := gate.Authorize(context.Background(), Request{Service: "bank", IntentHash: "sha256:s2_blk" + strings.Repeat("3", 58)})
+		if err := bot.Notify(context.Background(), out.Ticket); err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+		if _, err := gate.Approve(out.Ticket.ID, "ops"); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		<-rt.entered
+
+		sCtx, sCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer sCancel()
+		start := time.Now()
+		serr := bot.Shutdown(sCtx)
+		elapsed := time.Since(start)
+		close(rt.blockCh)
+		bot.Close()
+
+		if !errors.Is(serr, context.DeadlineExceeded) {
+			t.Fatalf("S-P2-01 REGRESSION: expected DeadlineExceeded when card worker exceeds Shutdown budget, got %v", serr)
+		}
+		if elapsed > 120*time.Millisecond {
+			t.Fatalf("S-P2-01 REGRESSION: Shutdown exceeded 40ms budget significantly (%v)", elapsed)
+		}
+	})
+}
+
+// TestSlackSocketModeClosingRejectionCountsFailureAndWithholdsACK reproduces Codex S-P3-01.
+func TestSlackSocketModeClosingRejectionCountsFailureAndWithholdsACK(t *testing.T) {
+	gate := NewGate(time.Minute, "async", nil)
+	defer gate.Close()
+	out := gate.Authorize(context.Background(), Request{
+		Service:    "bank",
+		IntentHash: "sha256:s3_cls" + strings.Repeat("4", 58),
+	})
+
+	wsConnected := make(chan struct{})
+	sendEnv := make(chan struct{})
+	var ackCount atomic.Int32
+	var wsSrv *httptest.Server
+	wsSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apps.connections.open":
+			w.Header().Set("Content-Type", "application/json")
+			wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http") + "/link"
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "url": wsURL})
+		case "/link":
+			hj := w.(http.Hijacker)
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			accept := computeWSAccept(r.Header.Get("Sec-WebSocket-Key"))
+			_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+			_ = rw.Flush()
+			close(wsConnected)
+
+			go func() {
+				for {
+					op, _, err := readMaskedClientFrame(rw.Reader)
+					if err != nil {
+						return
+					}
+					if op == 0x1 {
+						ackCount.Add(1)
+					}
+				}
+			}()
+
+			<-sendEnv
+			envPayload, _ := json.Marshal(map[string]any{
+				"envelope_id": "env_closing_1",
+				"type":        "interactive",
+				"payload": map[string]any{
+					"type":    "block_actions",
+					"user":    map[string]any{"id": "U_CFO", "username": "cfo"},
+					"channel": map[string]any{"id": "C_OPS"},
+					"actions": []map[string]any{{
+						"action_id": "wirefuse_approve",
+						"value":     fmt.Sprintf("wf:approve:%s:%s", out.Ticket.ID, intentShortTag(out.Ticket.IntentHash)),
+					}},
+				},
+			})
+			_ = writeUnmaskedServerFrame(conn, 0x1, envPayload)
+			time.Sleep(100 * time.Millisecond)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer wsSrv.Close()
+
+	bot, err := NewSlackBot(gate, SlackConfig{
+		BotToken:          "xoxb-S3",
+		AppToken:          "xapp-S3",
+		AllowedChannelIDs: []string{"C_OPS"},
+		APIBaseURL:        wsSrv.URL,
+		HTTPClient:        wsSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewSlackBot: %v", err)
+	}
+
+	// Simulate closing state (accepting=false) while keeping the WebSocket read active
+	// via runSocketSession directly to test the exact S-P3-01 closing-reject branch.
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+	sessDone := make(chan error, 1)
+	go func() { sessDone <- bot.runSocketSession(sessCtx) }()
+	<-wsConnected
+
+	bot.mu.Lock()
+	bot.accepting = false
+	bot.mu.Unlock()
+	close(sendEnv)
+
+	select {
+	case err := <-sessDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on closing rejection, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runSocketSession did not exit after closing rejection")
+	}
+
+	// Restore accepting=true briefly only for clean Shutdown close of channel, then Close().
+	bot.mu.Lock()
+	bot.accepting = true
+	bot.mu.Unlock()
+	bot.Close()
+
+	if ackCount.Load() != 0 {
+		t.Fatalf("S-P3-01 REGRESSION: expected 0 ACK on closing rejection, got %d", ackCount.Load())
+	}
+	if tk, _ := gate.Peek(out.Ticket.ID); tk.Status != StatusPending {
+		t.Fatalf("S-P3-01 REGRESSION: ticket must remain pending on closing rejection, got %s", tk.Status)
+	}
+	if bot.FailedDecisions() < 1 || bot.ClosedRejectedDecisions() < 1 {
+		t.Fatalf("S-P3-01 REGRESSION: closing rejection did not increment failure counters (failed=%d closedRejects=%d)",
+			bot.FailedDecisions(), bot.ClosedRejectedDecisions())
+	}
 }

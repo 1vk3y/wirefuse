@@ -71,6 +71,7 @@ type TelegramBot struct {
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 	closeOnce  sync.Once
+	cardDone   chan struct{}
 	readyCh    chan struct{}
 	readyOnce  sync.Once
 
@@ -176,6 +177,7 @@ func NewTelegramBot(gate *Gate, cfg TelegramConfig) (*TelegramBot, error) {
 		logger:           logger,
 		lifeCtx:          lifeCtx,
 		lifeCancel:       lifeCancel,
+		cardDone:         make(chan struct{}),
 		readyCh:          make(chan struct{}),
 		cardCh:           make(chan cardSyncTask, 128),
 		deferredFlushCh:  make(chan []string, 1),
@@ -232,7 +234,7 @@ func (b *TelegramBot) cardSyncLoop() {
 				return
 			}
 			tk := task.ticket
-			if latest, ok := b.gate.Get(tk.ID); ok {
+			if latest, ok := b.gate.Peek(tk.ID); ok {
 				tk = latest
 			}
 			if tk.Status == StatusPending || tk.Status == "" {
@@ -316,13 +318,31 @@ func (b *TelegramBot) Ready() <-chan struct{} {
 	return b.readyCh
 }
 
+// Shutdown cancels Run() and all in-flight Telegram outbound API calls and
+// waits up to ctx for background card/flush workers to exit cleanly (S-P2-01).
+func (b *TelegramBot) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b.closeOnce.Do(func() {
+		b.lifeCancel()
+		go func() {
+			b.cardWG.Wait()
+			close(b.cardDone)
+		}()
+	})
+	select {
+	case <-b.cardDone:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("hitl/telegram: shutdown timed out waiting for workers: %w", ctx.Err())
+	}
+}
+
 // Close cancels Run() and all in-flight Telegram outbound API calls and waits
 // for background card sync workers to exit cleanly.
 func (b *TelegramBot) Close() {
-	b.closeOnce.Do(func() {
-		b.lifeCancel()
-		b.cardWG.Wait()
-	})
+	_ = b.Shutdown(context.Background())
 }
 
 // ParseIDList parses a comma-separated list of integer Telegram chat/user IDs.
@@ -401,8 +421,8 @@ func (b *TelegramBot) flushDeferredTickets(ctx context.Context, ids []string) {
 		if ctx.Err() != nil || b.lifeCtx.Err() != nil {
 			return
 		}
-		latest, ok := b.gate.Get(id)
-		if !ok || latest.Status != StatusPending {
+		latest, ok := b.gate.Peek(id)
+		if !ok || latest.Status != StatusPending || !b.gate.now().UTC().Before(latest.ExpiresAt) {
 			// Skip tickets that already expired, cancelled, or were decided via CLI/UI/Slack.
 			continue
 		}
@@ -461,7 +481,7 @@ func (b *TelegramBot) sendTicketCards(_ context.Context, ticket Ticket) error {
 			}})
 			// Re-check live ticket status immediately: if another chat/channel
 			// already decided this ticket while we were sending, synchronize now!
-			if latest, ok := b.gate.Get(ticket.ID); ok && latest.Status != StatusPending {
+			if latest, ok := b.gate.Peek(ticket.ID); ok && latest.Status != StatusPending {
 				b.enqueueCardUpdate(latest)
 			}
 		}

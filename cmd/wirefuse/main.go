@@ -350,7 +350,9 @@ func runServe(args []string) error {
 		}
 		botCancel()
 		if tgBot != nil {
-			tgBot.Close()
+			if err := tgBot.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("telegram shutdown: %w", err))
+			}
 		}
 		if slackBot != nil {
 			if err := slackBot.Shutdown(ctx); err != nil {
