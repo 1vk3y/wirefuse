@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wirefuse/wirefuse/internal/ca"
-	"github.com/wirefuse/wirefuse/internal/policy"
+	"github.com/1vk3y/wirefuse/internal/ca"
+	"github.com/1vk3y/wirefuse/internal/policy"
 )
 
 type failingDeadlineRW struct {

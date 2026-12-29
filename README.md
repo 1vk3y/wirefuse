@@ -160,13 +160,19 @@ flowchart LR
 
 ### 1. Build the Single Static Binary
 
-Requires Go 1.27+ (see [`go.mod`](go.mod)):
+Requires Go 1.24+ (tested on Go 1.27.5; see [`go.mod`](go.mod)):
 
 ```bash
-git clone https://github.com/wirefuse/wirefuse.git
+git clone https://github.com/1vk3y/wirefuse.git
 cd wirefuse
 make build
 ./bin/wirefuse version
+```
+
+Or install directly via Go:
+
+```bash
+CGO_ENABLED=0 go install github.com/1vk3y/wirefuse/cmd/wirefuse@latest
 ```
 
 ### 2. Validate Your Policy

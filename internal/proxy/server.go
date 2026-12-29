@@ -15,11 +15,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wirefuse/wirefuse/internal/audit"
-	"github.com/wirefuse/wirefuse/internal/ca"
-	"github.com/wirefuse/wirefuse/internal/hitl"
-	"github.com/wirefuse/wirefuse/internal/policy"
-	"github.com/wirefuse/wirefuse/internal/secrets"
+	"github.com/1vk3y/wirefuse/internal/audit"
+	"github.com/1vk3y/wirefuse/internal/ca"
+	"github.com/1vk3y/wirefuse/internal/hitl"
+	"github.com/1vk3y/wirefuse/internal/policy"
+	"github.com/1vk3y/wirefuse/internal/secrets"
 )
 
 const (

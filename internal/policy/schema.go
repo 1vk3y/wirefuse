@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wirefuse/wirefuse/internal/secrets"
+	"github.com/1vk3y/wirefuse/internal/secrets"
 	"gopkg.in/yaml.v3"
 )
 

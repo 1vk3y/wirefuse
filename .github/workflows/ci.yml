@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-smoke:
+    name: Lint, Static Checks & Live Demo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l cmd internal)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify minimal external dependency invariant
+        run: |
+          deps=$(go list -deps -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}{{end}}{{end}}' ./cmd/wirefuse | sort -u)
+          echo "Production binary external dependencies:"
+          echo "$deps"
+          if [ "$deps" != "gopkg.in/yaml.v3" ]; then
+            echo "ERROR: WireFuse must keep strictly 1 external production dependency (gopkg.in/yaml.v3)"
+            exit 1
+          fi
+
+      - name: Cross-OS go vet (CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: Build static binary & run 7-case live adversarial demo
+        run: make demo
+
+      - name: Validate example policies and scripts
+        run: |
+          ./bin/wirefuse policy check -c examples/policy.bank-and-stripe.yaml
+          ./bin/wirefuse policy check -c examples/openai-agent/policy.openai-agent.yaml
+          bash -n examples/curl/run.sh
+          python3 -B -m py_compile examples/python-requests/agent.py examples/openai-agent/agent.py
+
+  test:
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go: "1.27.x"
+            race: true
+          - os: ubuntu-latest
+            go: "1.26.x"
+            race: true
+          - os: macos-latest
+            go: "1.27.x"
+            race: true
+          - os: windows-latest
+            go: "1.27.x"
+            race: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Run pure-Go static tests (CGO_ENABLED=0)
+        shell: bash
+        run: CGO_ENABLED=0 go test -timeout=180s -shuffle=on -count=1 ./...
+
+      - name: Run Go race detector tests
+        if: ${{ matrix.race }}
+        shell: bash
+        run: go test -race -timeout=240s -shuffle=on -count=1 ./...
+
+  cross-build:
+    name: 6-Platform Static Build & GoReleaser Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - name: Verify all 6 static GoReleaser targets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              ext=""
+              [ "$os" = "windows" ] && ext=".exe"
+              out="dist/wirefuse-${os}-${arch}${ext}"
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w" -o "$out" ./cmd/wirefuse
+              ls -lh "$out"
+              go version -m "$out" | grep -q 'CGO_ENABLED=0'
+            done
+          done
+
+      - name: Validate .goreleaser.yaml
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: check
