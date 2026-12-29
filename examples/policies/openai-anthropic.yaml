@@ -1,0 +1,96 @@
+# WireFuse Policy Template: OpenAI & Anthropic LLM API Governance
+#
+# Keeps real LLM API keys outside the agent container, enforces strict model
+# allowlists (blocking unauthorized/expensive frontier models), caps per-request
+# and rolling 24h output-token budgets, and rate-limits runaway agent loops.
+#
+# Validate:
+#   wirefuse policy check -c examples/policies/openai-anthropic.yaml
+#
+# Run:
+#   export WIREFUSE_OPENAI_API_KEY="sk-..."
+#   export WIREFUSE_ANTHROPIC_API_KEY="sk-ant-..."
+#   wirefuse serve -c examples/policies/openai-anthropic.yaml
+
+version: 1
+
+defaults:
+  unmatched_host: deny
+  approval_ttl: 5m
+  approval_mode: hold
+  max_body_bytes: 10485760
+
+secrets:
+  OPENAI_API_KEY:
+    from_env: WIREFUSE_OPENAI_API_KEY
+  ANTHROPIC_API_KEY:
+    from_env: WIREFUSE_ANTHROPIC_API_KEY
+
+services:
+  # OpenAI Chat Completions: enforce model allowlist + velocity limit.
+  - name: openai-chat-completions
+    host: "api.openai.com"
+    port: 443
+    path_prefix: "/v1/chat/completions"
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:OPENAI_API_KEY}}"
+    extract:
+      format: json
+      payee: "model"             # Inspect `model` field against allowlist/denylist
+    rules:
+      payee_allowlist:
+        - "gpt-4o-mini*"
+        - "gpt-4.1-mini*"
+        - "gpt-4.1-nano*"
+      unlisted_payee_action: deny
+      max_requests_per_minute: 60
+
+  # OpenAI Responses API: same model allowlist + velocity limit.
+  - name: openai-responses
+    host: "api.openai.com"
+    port: 443
+    path_prefix: "/v1/responses"
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:OPENAI_API_KEY}}"
+    extract:
+      format: json
+      payee: "model"
+    rules:
+      payee_allowlist:
+        - "gpt-4o-mini*"
+        - "gpt-4.1-mini*"
+        - "gpt-4.1-nano*"
+      unlisted_payee_action: deny
+      max_requests_per_minute: 60
+
+  # Anthropic Messages API: enforce model allowlist + per-request and rolling 24h
+  # `max_tokens` ceiling (Anthropic requires `max_tokens` on every /v1/messages call).
+  - name: anthropic-messages
+    host: "api.anthropic.com"
+    port: 443
+    path_prefix: "/v1/messages"
+    methods: ["POST"]
+    inject:
+      headers:
+        x-api-key: "{{VAULT:ANTHROPIC_API_KEY}}"
+    extract:
+      format: json
+      payee: "model"
+      amount: "max_tokens"
+      amount_scale: 1
+      minor_unit_digits: 0
+      currency_default: "TOKENS"
+    rules:
+      payee_allowlist:
+        - "claude-sonnet-*"
+        - "claude-haiku-*"
+      unlisted_payee_action: deny
+      auto_allow_max: 8192       # <= 8,192 output tokens/call auto-allowed
+      escalate_above: 8192       # > 8,192 requires human approval
+      hard_deny_above: 16384     # > 16,384 hard blocked
+      daily_limit: 500000        # Rolling 24h max_tokens budget across all calls
+      max_requests_per_minute: 60

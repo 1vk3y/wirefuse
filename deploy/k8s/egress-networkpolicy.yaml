@@ -1,0 +1,66 @@
+# Strict Anti-Bypass Kubernetes NetworkPolicies for WireFuse
+#
+# 1. `ai-agent-egress-via-wirefuse-only`:
+#    Default-denies ALL egress from pods labeled `role: ai-agent` EXCEPT:
+#      - TCP :8080 to `app: wirefuse-gateway`
+#      - UDP/TCP :53 to kube-dns / CoreDNS for internal service discovery
+#    Result: Even if a prompt-injected agent runs `unset HTTPS_PROXY` or opens
+#    raw sockets, direct internet egress and cloud metadata (169.254.169.254)
+#    are dropped at L3/L4.
+#
+# 2. `wirefuse-gateway-ingress-restricted`:
+#    Allows ingress to `app: wirefuse-gateway` ONLY on TCP :8080 from `role: ai-agent`.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-agent-egress-via-wirefuse-only
+  namespace: wirefuse-system
+spec:
+  podSelector:
+    matchLabels:
+      role: ai-agent
+  policyTypes:
+    - Egress
+  egress:
+    # Permit agent egress ONLY to WireFuse proxy port 8080.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: wirefuse-gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Permit DNS lookups inside the cluster so `wirefuse-gateway` resolves.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: wirefuse-gateway-ingress-restricted
+  namespace: wirefuse-system
+spec:
+  podSelector:
+    matchLabels:
+      app: wirefuse-gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              role: ai-agent
+      ports:
+        - protocol: TCP
+          port: 8080

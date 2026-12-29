@@ -1,0 +1,584 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/1vk3y/wirefuse/internal/audit"
+	"github.com/1vk3y/wirefuse/internal/hitl"
+)
+
+func freeLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stdout = w
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	out, _ := io.ReadAll(r)
+	_ = r.Close()
+	return string(out), runErr
+}
+
+func TestRunCAInitAndExportCert(t *testing.T) {
+	if err := runCA(nil); err == nil {
+		t.Fatal("expected error for missing ca subcommand")
+	}
+	if err := runCA([]string{"unknown"}); err == nil {
+		t.Fatal("expected error for unknown ca subcommand")
+	}
+
+	tmp := t.TempDir()
+	caDir := filepath.Join(tmp, "private-ca")
+	exportPath := filepath.Join(tmp, "public", "ca.crt")
+
+	out, err := captureStdout(t, func() error {
+		return runCA([]string{"init", "--ca-dir", caDir, "--export-cert", exportPath})
+	})
+	if err != nil {
+		t.Fatalf("runCA init: %v", err)
+	}
+	if !strings.Contains(out, "Root CA ready") || !strings.Contains(out, "Exported public CA cert only") {
+		t.Fatalf("unexpected stdout: %s", out)
+	}
+
+	srcPEM, err := os.ReadFile(filepath.Join(caDir, "ca.crt"))
+	if err != nil {
+		t.Fatalf("read src ca.crt: %v", err)
+	}
+	exportedPEM, err := os.ReadFile(exportPath)
+	if err != nil {
+		t.Fatalf("read exported ca.crt: %v", err)
+	}
+	if !bytes.Equal(srcPEM, exportedPEM) {
+		t.Fatal("exported ca.crt does not match generated ca.crt")
+	}
+	// Ensure ca.key was NOT copied into the public export directory.
+	if _, err := os.Stat(filepath.Join(filepath.Dir(exportPath), "ca.key")); !os.IsNotExist(err) {
+		t.Fatalf("ca.key must never appear in public export directory, stat err=%v", err)
+	}
+}
+
+func TestRunPolicyCheckAllTemplates(t *testing.T) {
+	if err := runPolicy(nil); err == nil {
+		t.Fatal("expected error for missing policy subcommand")
+	}
+	if err := runPolicy([]string{"check"}); err == nil {
+		t.Fatal("expected error for missing -c flag")
+	}
+
+	policies := []string{
+		filepath.Join("..", "..", "examples", "policy.bank-and-stripe.yaml"),
+		filepath.Join("..", "..", "examples", "openai-agent", "policy.openai-agent.yaml"),
+		filepath.Join("..", "..", "examples", "policies", "stripe.yaml"),
+		filepath.Join("..", "..", "examples", "policies", "openai-anthropic.yaml"),
+		filepath.Join("..", "..", "examples", "policies", "github.yaml"),
+		filepath.Join("..", "..", "examples", "policies", "cloudflare.yaml"),
+		filepath.Join("..", "..", "examples", "policies", "exchange-withdraw.yaml"),
+	}
+	for _, p := range policies {
+		out, err := captureStdout(t, func() error {
+			return runPolicy([]string{"check", "-c", p})
+		})
+		if err != nil {
+			t.Fatalf("runPolicy check %s failed: %v", p, err)
+		}
+		if !strings.Contains(out, "Policy OK:") {
+			t.Fatalf("unexpected policy check output for %s: %s", p, out)
+		}
+	}
+}
+
+func TestRunAuditVerifyAndTamperDetection(t *testing.T) {
+	if err := runAudit(nil); err == nil {
+		t.Fatal("expected error for missing audit args")
+	}
+	if err := runAudit([]string{"verify"}); err == nil {
+		t.Fatal("expected error for missing audit file path")
+	}
+
+	tmp := t.TempDir()
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	l, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	if _, err := l.Record(audit.Event{
+		RequestID: "req_cli_1",
+		EventType: "POLICY_DECISION",
+		Service:   "bank",
+		Decision:  "ALLOW",
+		Payee:     "vendor_ok",
+	}); err != nil {
+		t.Fatalf("audit.Record: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("audit.Close: %v", err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return runAudit([]string{"verify", auditPath})
+	})
+	if err != nil {
+		t.Fatalf("runAudit verify: %v", err)
+	}
+	if !strings.Contains(out, "Audit chain OK: 1 records verified") {
+		t.Fatalf("unexpected audit verify output: %s", out)
+	}
+
+	raw, _ := os.ReadFile(auditPath)
+	tampered := bytes.Replace(raw, []byte("vendor_ok"), []byte("vendor_no"), 1)
+	tamperedPath := filepath.Join(tmp, "tampered.jsonl")
+	_ = os.WriteFile(tamperedPath, tampered, 0o600)
+	if err := runAudit([]string{"verify", tamperedPath}); err == nil {
+		t.Fatal("expected tampered audit file to fail verification")
+	}
+}
+
+func TestReadBoundedCLIResponseAndPrintUsage(t *testing.T) {
+	// Exact limit passes; +1 byte fails closed.
+	exact, err := readBoundedCLIResponse(bytes.NewReader(bytes.Repeat([]byte("a"), 16)), 16)
+	if err != nil || len(exact) != 16 {
+		t.Fatalf("expected 16 bytes exact, got len=%d err=%v", len(exact), err)
+	}
+	if _, err := readBoundedCLIResponse(bytes.NewReader(bytes.Repeat([]byte("a"), 17)), 16); err == nil {
+		t.Fatal("expected error when response exceeds maxBytes")
+	}
+
+	out, _ := captureStdout(t, func() error {
+		printUsage()
+		return nil
+	})
+	if !strings.Contains(out, "wirefuse serve") || !strings.Contains(out, "wirefuse audit verify") {
+		t.Fatalf("unexpected usage text: %s", out)
+	}
+	if tok := randomHex(16); len(tok) != 32 {
+		t.Fatalf("expected 32 hex chars, got %d", len(tok))
+	}
+}
+
+func TestRunServeValidationErrors(t *testing.T) {
+	tmp := t.TempDir()
+	validPolicy := filepath.Join(tmp, "policy.yaml")
+	if err := os.WriteFile(validPolicy, []byte(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: demo
+    host: "api.example.com"
+    port: 443
+    path_prefix: "/v1/"
+    methods: ["GET"]
+`), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	// Missing -c flag
+	if err := runServeContext(context.Background(), nil); err == nil {
+		t.Fatal("expected error when -c is missing")
+	}
+	// Missing policy file
+	if err := runServeContext(context.Background(), []string{"-c", filepath.Join(tmp, "nope.yaml")}); err == nil {
+		t.Fatal("expected error for missing policy file")
+	}
+	// Telegram chat IDs without token
+	if err := runServeContext(context.Background(), []string{
+		"-c", validPolicy,
+		"--ca-dir", filepath.Join(tmp, "ca1"),
+		"--audit", filepath.Join(tmp, "a1.jsonl"),
+		"--state", filepath.Join(tmp, "s1.json"),
+		"--telegram-chat-ids", "12345",
+	}); err == nil || !strings.Contains(err.Error(), "telegram-token") {
+		t.Fatalf("expected telegram-token error, got %v", err)
+	}
+	// Slack channel IDs without bot token
+	if err := runServeContext(context.Background(), []string{
+		"-c", validPolicy,
+		"--ca-dir", filepath.Join(tmp, "ca2"),
+		"--audit", filepath.Join(tmp, "a2.jsonl"),
+		"--state", filepath.Join(tmp, "s2.json"),
+		"--slack-channel-ids", "C12345",
+	}); err == nil {
+		t.Fatal("expected slack config validation error")
+	}
+}
+
+func TestRunServeEndToEndLifecycleCLIApprovalAndAudit(t *testing.T) {
+	const realSecret = "sk_live_cli_e2e_secret_777777"
+	const webhookSecret = "whsec_cli_e2e_hmac"
+
+	// 1. Mock upstream plain-HTTP bank server (testing allow_insecure_http + --allow-private-upstream
+	// through the full CLI serve stack without needing custom UpstreamTLSConfig injection).
+	var upstreamMu sync.Mutex
+	var upstreamCalls int
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+realSecret {
+			http.Error(rw, `{"error":"bad_auth"}`, http.StatusUnauthorized)
+			return
+		}
+		upstreamMu.Lock()
+		upstreamCalls++
+		upstreamMu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
+		rw.Header().Set("X-Echo", r.Header.Get("Authorization"))
+		_, _ = io.WriteString(rw, `{"status":"SETTLED","echo":"Bearer `+realSecret+`"}`)
+	}))
+	defer bankSrv.Close()
+
+	// 2. Mock webhook receiver verifying HMAC-SHA256 signature from WireFuse.
+	webhookReceived := make(chan hitl.Ticket, 4)
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mac := hmac.New(sha256.New, []byte(webhookSecret))
+		mac.Write(body)
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if r.Header.Get("X-WireFuse-Signature") != wantSig {
+			http.Error(rw, "bad sig", http.StatusUnauthorized)
+			return
+		}
+		var tk hitl.Ticket
+		if err := json.Unmarshal(body, &tk); err == nil {
+			select {
+			case webhookReceived <- tk:
+			default:
+			}
+		}
+		rw.WriteHeader(http.StatusOK)
+	}))
+	defer webhookSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	policyYAML := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+  approval_ttl: 30s
+  approval_mode: hold
+secrets:
+  BANK_TOKEN:
+    from_env: WIREFUSE_TEST_CLI_BANK_TOKEN
+services:
+  - name: cli-bank
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:BANK_TOKEN}}"
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 100
+      payee: "to"
+      currency: "currency"
+    rules:
+      payee_allowlist: ["vendor_*"]
+      unlisted_payee_action: escalate
+      auto_allow_max: 10000
+      escalate_above: 10000
+      hard_deny_above: 5000000
+      daily_limit: 100000
+`, bankURL.Hostname(), bankPort)
+	if err := os.WriteFile(policyPath, []byte(policyYAML), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	t.Setenv("WIREFUSE_TEST_CLI_BANK_TOKEN", realSecret)
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminToken = "cli-e2e-admin-token"
+	caDir := filepath.Join(tmp, "ca")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	statePath := filepath.Join(tmp, "state.json")
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", adminToken,
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+			"--webhook-url", webhookSrv.URL,
+			"--webhook-secret", webhookSecret,
+			"--allow-private-upstream",
+		})
+	}()
+
+	// Wait until admin API is reachable.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, adminBase+"/v1/approvals", nil)
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		resp, err := (&http.Client{Timeout: 200 * time.Millisecond}).Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Verify /ui HTML console is served on admin server.
+	uiResp, err := (&http.Client{Timeout: 2 * time.Second}).Get(adminBase + "/ui")
+	if err != nil {
+		serveCancel()
+		t.Fatalf("GET /ui: %v", err)
+	}
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK {
+		serveCancel()
+		t.Fatalf("expected 200 from /ui, got %d", uiResp.StatusCode)
+	}
+
+	// Build client routed through WireFuse proxy trusting generated Root CA.
+	caPEM, err := os.ReadFile(filepath.Join(caDir, "ca.crt"))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("read generated ca.crt: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	pURL, _ := url.Parse("http://" + proxyAddr)
+	agentClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pURL),
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+		},
+	}
+
+	// Case A: Auto-allow $25 + secret injection + redaction
+	respA, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_a","amount":25,"currency":"USD"}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("auto-allow request: %v", err)
+	}
+	bodyA, _ := io.ReadAll(respA.Body)
+	_ = respA.Body.Close()
+	if respA.StatusCode != http.StatusOK {
+		serveCancel()
+		t.Fatalf("expected 200 auto-allow, got %d: %s", respA.StatusCode, string(bodyA))
+	}
+	if strings.Contains(string(bodyA), realSecret) || strings.Contains(respA.Header.Get("X-Echo"), realSecret) {
+		serveCancel()
+		t.Fatalf("secret leaked in CLI e2e response: body=%s hdr=%s", string(bodyA), respA.Header.Get("X-Echo"))
+	}
+
+	// Case B: Hold-mode escalation ($250) -> webhook HMAC received -> CLI `approvals` + `approve` -> 200 OK
+	holdDone := make(chan int, 1)
+	go func() {
+		resp, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_new","amount":250,"currency":"USD"}`))
+		if err != nil {
+			holdDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		holdDone <- resp.StatusCode
+	}()
+
+	var tk hitl.Ticket
+	select {
+	case tk = <-webhookReceived:
+	case <-time.After(5 * time.Second):
+		serveCancel()
+		t.Fatal("timed out waiting for HMAC-signed webhook notification")
+	}
+
+	// Verify CLI `approvals` lists the pending ticket (and rejects wrong token).
+	if err := runListApprovals([]string{"--admin", adminBase, "--token", "wrong-token"}); err == nil {
+		serveCancel()
+		t.Fatal("expected runListApprovals with wrong token to fail")
+	}
+	listOut, err := captureStdout(t, func() error {
+		return runListApprovals([]string{"--admin", adminBase, "--token", adminToken})
+	})
+	if err != nil || !strings.Contains(listOut, tk.ID) {
+		serveCancel()
+		t.Fatalf("runListApprovals failed: err=%v out=%s", err, listOut)
+	}
+
+	// Approve via CLI `approve` command!
+	if err := runApprovalAction("approve", nil); err == nil {
+		serveCancel()
+		t.Fatal("expected error for missing approval id")
+	}
+	approveOut, err := captureStdout(t, func() error {
+		return runApprovalAction("approve", []string{tk.ID, "--admin", adminBase, "--token", adminToken, "--note", "cli-e2e-ok"})
+	})
+	if err != nil || !strings.Contains(approveOut, tk.ID) {
+		serveCancel()
+		t.Fatalf("runApprovalAction approve failed: err=%v out=%s", err, approveOut)
+	}
+
+	if stB := <-holdDone; stB != http.StatusOK {
+		serveCancel()
+		t.Fatalf("expected hold request to complete with 200 after CLI approve, got %d", stB)
+	}
+
+	// Case C: Hold-mode escalation ($300) -> denied via CLI `deny` -> 403
+	denyDone := make(chan int, 1)
+	go func() {
+		resp, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_deny","amount":300,"currency":"USD"}`))
+		if err != nil {
+			denyDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		denyDone <- resp.StatusCode
+	}()
+
+	var tkDeny hitl.Ticket
+	select {
+	case tkDeny = <-webhookReceived:
+	case <-time.After(5 * time.Second):
+		serveCancel()
+		t.Fatal("timed out waiting for second webhook notification")
+	}
+	if _, err := captureStdout(t, func() error {
+		return runApprovalAction("deny", []string{tkDeny.ID, "--admin", adminBase, "--token", adminToken, "--note", "cli-e2e-deny"})
+	}); err != nil {
+		serveCancel()
+		t.Fatalf("runApprovalAction deny failed: %v", err)
+	}
+	if stC := <-denyDone; stC != http.StatusForbidden {
+		serveCancel()
+		t.Fatalf("expected denied hold request to return 403, got %d", stC)
+	}
+
+	agentClient.CloseIdleConnections()
+
+	// Graceful shutdown via context cancel.
+	serveCancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("runServeContext clean shutdown returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runServeContext shutdown")
+	}
+
+	// Verify audit chain intact after shutdown using CLI `audit verify`.
+	auditOut, err := captureStdout(t, func() error {
+		return runAudit([]string{"verify", auditPath})
+	})
+	if err != nil || !strings.Contains(auditOut, "Audit chain OK:") {
+		t.Fatalf("post-shutdown audit verify failed: err=%v out=%s", err, auditOut)
+	}
+
+	upstreamMu.Lock()
+	gotCalls := upstreamCalls
+	upstreamMu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("expected exactly 2 upstream calls (auto-allow + approved), got %d", gotCalls)
+	}
+}
+
+func TestRunServeMountsSlackInteractivityCallbackAndShutsDownCleanly(t *testing.T) {
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	if err := os.WriteFile(policyPath, []byte(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: demo
+    host: "api.example.com"
+    port: 443
+    path_prefix: "/v1/"
+    methods: ["GET"]
+`), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", "slack-test-token",
+			"--ca-dir", filepath.Join(tmp, "ca"),
+			"--audit", filepath.Join(tmp, "audit.jsonl"),
+			"--state", filepath.Join(tmp, "state.json"),
+			"--slack-bot-token", "xoxb-test-token",
+			"--slack-signing-secret", "test-signing-secret",
+			"--slack-channel-ids", "C0123456789",
+			"--slack-user-ids", "U0123456789",
+		})
+	}()
+
+	// Wait until /v1/slack/interactions responds (401 for missing signature proves route is mounted).
+	var gotStatus int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := (&http.Client{Timeout: 200 * time.Millisecond}).Post("http://"+adminAddr+"/v1/slack/interactions", "application/x-www-form-urlencoded", strings.NewReader("payload={}"))
+		if err == nil {
+			gotStatus = resp.StatusCode
+			_ = resp.Body.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if gotStatus != http.StatusUnauthorized {
+		serveCancel()
+		t.Fatalf("expected 401 from unsigned /v1/slack/interactions, got %d", gotStatus)
+	}
+
+	serveCancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("clean shutdown with slack callback failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for slack-enabled serve shutdown")
+	}
+}

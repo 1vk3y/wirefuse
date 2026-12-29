@@ -1,0 +1,53 @@
+# WireFuse Policy Template: Cloudflare DNS & Zone Guardrail
+#
+# Allows read-only inspection of Cloudflare zones and DNS records, requires
+# single-use per-intent human approval for any DNS/WAF/rule write, and hard-blocks
+# DELETE requests (omitted from methods -> 403 METHOD_DENIED) to prevent wiping
+# production DNS zones or records.
+#
+# Validate:
+#   wirefuse policy check -c examples/policies/cloudflare.yaml
+#
+# Run:
+#   export WIREFUSE_CLOUDFLARE_TOKEN="..."
+#   wirefuse serve -c examples/policies/cloudflare.yaml
+
+version: 1
+
+defaults:
+  unmatched_host: deny
+  approval_ttl: 5m
+  approval_mode: hold
+  max_body_bytes: 10485760
+
+secrets:
+  CLOUDFLARE_API_TOKEN:
+    from_env: WIREFUSE_CLOUDFLARE_TOKEN
+
+services:
+  # Read-only zone, DNS, and firewall inspection.
+  - name: cloudflare-zones-read
+    host: "api.cloudflare.com"
+    port: 443
+    path_prefix: "/client/v4/zones"
+    methods: ["GET"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:CLOUDFLARE_API_TOKEN}}"
+    rules:
+      max_requests_per_minute: 60
+
+  # Any zone, DNS record, or firewall rule mutation requires single-use HITL
+  # approval bound to the exact canonical JSON body.
+  # Notice: DELETE is intentionally omitted -> 403 METHOD_DENIED.
+  - name: cloudflare-zones-write
+    host: "api.cloudflare.com"
+    port: 443
+    path_prefix: "/client/v4/zones"
+    methods: ["POST", "PUT", "PATCH"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:CLOUDFLARE_API_TOKEN}}"
+    rules:
+      always_escalate: true
+      max_requests_per_minute: 10

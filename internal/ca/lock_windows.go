@@ -48,6 +48,10 @@ func lockInitDir(lockPath string) (func(), error) {
 	}
 }
 
+func isReadOnlyLockErr(err error) bool {
+	return errors.Is(err, os.ErrPermission)
+}
+
 func checkPrivateKeyPermissions(keyPath string, info os.FileInfo) error {
 	// Windows maps non-readonly files to 0666; verify it is a regular file and
 	// rely on Windows NTFS ACLs for user-scoped key protection.

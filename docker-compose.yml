@@ -1,0 +1,116 @@
+# Anti-Bypass Docker Compose Deployment for WireFuse
+#
+# Security topology:
+#   - `wirefuse-init` generates the Root CA once into `wirefuse-private` (0700)
+#     and exports ONLY the public `ca.crt` into `wirefuse-ca-public`.
+#   - `wirefuse` sits on BOTH `agent-internal` (internal: true) and `internet`.
+#     Real upstream secrets exist ONLY inside `wirefuse`.
+#   - `agent` sits ONLY on `agent-internal` (NO direct internet route) and mounts
+#     ONLY `wirefuse-ca-public` read-only (never sees `ca.key`, `state.json`, or `audit.jsonl`).
+#     Even if the agent runs `unset HTTPS_PROXY`, direct internet egress fails at L3/L4.
+#
+# Usage:
+#   export WIREFUSE_BANK_TOKEN="sk_live_..."
+#   export WIREFUSE_STRIPE_KEY="sk_test_..."
+#   export WIREFUSE_ADMIN_TOKEN="$(openssl rand -hex 16)"
+#   docker compose up -d --build
+#
+# Verify bypass is impossible from the agent container:
+#   docker compose exec agent sh -c 'unset HTTPS_PROXY HTTP_PROXY; curl -m 3 https://example.com'
+#   # -> fails (no route to internet)
+#
+# Approve pending requests from host (admin bound strictly to container loopback):
+#   docker compose exec wirefuse /usr/local/bin/wirefuse approvals --token "$WIREFUSE_ADMIN_TOKEN"
+#   docker compose exec wirefuse /usr/local/bin/wirefuse approve <ticket-id> --token "$WIREFUSE_ADMIN_TOKEN"
+
+services:
+  wirefuse-init:
+    build: .
+    command:
+      - ca
+      - init
+      - --ca-dir=/var/lib/wirefuse/ca
+      - --export-cert=/ca-public/ca.crt
+    volumes:
+      - wirefuse-private:/var/lib/wirefuse
+      - wirefuse-ca-public:/ca-public
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  wirefuse:
+    build: .
+    depends_on:
+      wirefuse-init:
+        condition: service_completed_successfully
+    command:
+      - serve
+      - -c
+      - /etc/wirefuse/policy.yaml
+      - --listen=0.0.0.0:8080
+      - --admin=127.0.0.1:8081
+      - --ca-dir=/var/lib/wirefuse/ca
+      - --audit=/var/lib/wirefuse/audit.jsonl
+      - --state=/var/lib/wirefuse/state.json
+    environment:
+      WIREFUSE_BANK_TOKEN: "${WIREFUSE_BANK_TOKEN:?set WIREFUSE_BANK_TOKEN}"
+      WIREFUSE_STRIPE_KEY: "${WIREFUSE_STRIPE_KEY:?set WIREFUSE_STRIPE_KEY}"
+      WIREFUSE_ADMIN_TOKEN: "${WIREFUSE_ADMIN_TOKEN:?set WIREFUSE_ADMIN_TOKEN}"
+      # Optional: Outbound-only Slack Socket Mode (no inbound ports needed)
+      WIREFUSE_SLACK_BOT_TOKEN: "${WIREFUSE_SLACK_BOT_TOKEN:-}"
+      WIREFUSE_SLACK_APP_TOKEN: "${WIREFUSE_SLACK_APP_TOKEN:-}"
+      WIREFUSE_SLACK_CHANNEL_IDS: "${WIREFUSE_SLACK_CHANNEL_IDS:-}"
+      WIREFUSE_SLACK_USER_IDS: "${WIREFUSE_SLACK_USER_IDS:-}"
+      # Optional: Outbound-only Telegram long-polling
+      WIREFUSE_TELEGRAM_BOT_TOKEN: "${WIREFUSE_TELEGRAM_BOT_TOKEN:-}"
+      WIREFUSE_TELEGRAM_CHAT_IDS: "${WIREFUSE_TELEGRAM_CHAT_IDS:-}"
+      WIREFUSE_TELEGRAM_USER_IDS: "${WIREFUSE_TELEGRAM_USER_IDS:-}"
+    volumes:
+      - ./examples/policy.bank-and-stripe.yaml:/etc/wirefuse/policy.yaml:ro
+      - wirefuse-private:/var/lib/wirefuse
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - agent-internal
+      - internet
+    restart: unless-stopped
+
+  # Replace this example container with your AI agent runtime (Python, Node, OpenClaw, LangChain, n8n).
+  # Notice: NO real API keys are passed here, and NO `internet` network is attached.
+  agent:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      - wirefuse
+    entrypoint: ["sleep", "infinity"]
+    environment:
+      HTTP_PROXY: "http://wirefuse:8080"
+      HTTPS_PROXY: "http://wirefuse:8080"
+      NO_PROXY: "localhost,127.0.0.1"
+      SSL_CERT_FILE: "/ca/ca.crt"
+      REQUESTS_CA_BUNDLE: "/ca/ca.crt"
+      NODE_EXTRA_CA_CERTS: "/ca/ca.crt"
+      CURL_CA_BUNDLE: "/ca/ca.crt"
+    volumes:
+      - wirefuse-ca-public:/ca:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - agent-internal
+
+networks:
+  # `internal: true` blocks ALL direct outbound internet traffic from `agent`.
+  agent-internal:
+    internal: true
+  internet:
+
+volumes:
+  wirefuse-private:
+  wirefuse-ca-public:

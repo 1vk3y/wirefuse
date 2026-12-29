@@ -654,3 +654,41 @@ func TestAllSixLedgerPathsLockBrokenStateOnPersistenceFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeIntentHashCanonicalizeBodyAndWildcardHost(t *testing.T) {
+	h1, err := ComputeIntentHash("post", "API.Bank.Test", "/v1/transfer", "b=2&a=1", "json", []byte(`{"b": 2, "a": 1}`))
+	if err != nil {
+		t.Fatalf("ComputeIntentHash json 1: %v", err)
+	}
+	h2, err := ComputeIntentHash("POST", "api.bank.test", "/v1/transfer", "a=1&b=2", "json", []byte(`{"a":1,"b":2}`))
+	if err != nil {
+		t.Fatalf("ComputeIntentHash json 2: %v", err)
+	}
+	if h1 != h2 {
+		t.Fatalf("expected canonical JSON intent hashes to match: %s vs %s", h1, h2)
+	}
+	if _, err := ComputeIntentHash("POST", "api.bank.test", "/v1/transfer", "", "json", []byte(`{"a":1,"a":2}`)); err == nil {
+		t.Fatal("expected duplicate JSON key to fail ComputeIntentHash")
+	}
+
+	formCanon, err := CanonicalizeBody("form", []byte("z=9&a=1&a=2"))
+	if err != nil || string(formCanon) != "a=1&a=2&z=9" {
+		t.Fatalf("CanonicalizeBody form = %q err=%v", string(formCanon), err)
+	}
+	rawCanon, err := CanonicalizeBody("raw", []byte("opaque"))
+	if err != nil || string(rawCanon) != "opaque" {
+		t.Fatalf("CanonicalizeBody raw = %q err=%v", string(rawCanon), err)
+	}
+	emptyCanon, err := CanonicalizeBody("json", []byte("   "))
+	if err != nil || emptyCanon != nil {
+		t.Fatalf("CanonicalizeBody empty = %v err=%v", emptyCanon, err)
+	}
+
+	// Wildcard host matching vs exact host precedence.
+	if exact, ok := matchHost("sub.bank.example.com", "*.bank.example.com"); exact || !ok {
+		t.Fatalf("expected wildcard match for sub.bank.example.com, got exact=%v ok=%v", exact, ok)
+	}
+	if _, ok := matchHost("bank.example.com", "*.bank.example.com"); ok {
+		t.Fatal("wildcard *.bank.example.com must not match bare apex bank.example.com")
+	}
+}

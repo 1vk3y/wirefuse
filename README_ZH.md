@@ -1,0 +1,155 @@
+# WireFuse
+
+[![CI](https://github.com/1vk3y/wirefuse/actions/workflows/ci.yml/badge.svg)](https://github.com/1vk3y/wirefuse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/1vk3y/wirefuse?include_prereleases)](https://github.com/1vk3y/wirefuse/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+[English](README.md) | **简体中文** | [路线图 (Roadmap)](ROADMAP.md) | [威胁模型 (Threat Model)](docs/threat-model.md) | [安全策略](SECURITY.md)
+
+**纯静态单二进制（`~8.4 MB`，仅 1 个外部依赖）的透明 `HTTPS_PROXY` AI Agent 支付与高危 API 出站防火墙。**
+
+WireFuse 部署在不可信（或可能遭受提示词注入）的 AI Agent 与真实生产金融/高危接口之间——银企直联转账、Stripe 退款、财库出金、代码仓库或云控制台。**Agent 进程内零真实密钥、业务代码零改造（标准 `HTTPS_PROXY` + 本地 Root CA）**，即使 Agent 完全失陷，也无法绕过资金限额与单次精确意图审批。
+
+- **`CGO_ENABLED=0` 纯静态 Go 二进制**：Linux / macOS / Windows（`amd64`/`arm64`）全平台 `8.1–9.1 MB`
+- **极简攻击面**：全工程仅 **1 个外部生产依赖**（`gopkg.in/yaml.v3`）——动态 MITM Root CA、Slack Socket Mode（纯标准库 RFC 6455 WebSocket）、Telegram 长轮询、内置 Web 审批台（`/ui`）、SHA-256 哈希链审计全部由 Go 标准库实现
+- **零 SaaS 绑定、免公网入站端口**：全套 B2B 自托管审批通道（Slack Socket Mode、Web `/ui`、Telegram、HMAC Webhook、CLI），内网部署即可远程审批
+- **Apache-2.0 开源协议**
+
+---
+
+## 为什么需要 WireFuse？（受控主体失陷问题）
+
+大多数 Agent 安全网关只防“Agent 连向恶意域名”。但真实资金盗刷事件往往不是这样——失陷的 Agent 用的是**你自己的合法凭据**、打的是**你自己的合法支付接口**，发出的也是语法完全合法的请求，只是把金额改成了 `$9,999,999` 或把收款方换成了攻击者账户。
+
+WireFuse 在一个极小的静态二进制里，同时把以下 5 道防线串成严格 **Fail-Closed** 管道：
+
+1. **透明 L7 `HTTPS_PROXY` 拦截**：锁死目标 `host:port` + 强制 `TLS SNI == CONNECT Host`，零 SDK 改造接入任意语言/框架。
+2. **零密钥注入 + 5 层响应脱敏**：真实密钥只留在 WireFuse 进程内；禁用上游自动压缩并按严格 `gzip`/`zlib` 解码后，对响应头与响应体执行预编译 5 层脱敏（防上游回显密钥泄露）。
+3. **严格防解析差异 + 纯整数定点风控**：单遍严格 JSON/Form 解析器拒绝重名键、大小写冲突键（`amount`/`Amount`）、HTTP 参数污染（HPP）与查询参数冲突，并**转发 WireFuse 实际校验过的规范化请求体**；全链路使用 `int64` 定点整数运算与崩溃安全单写者账本（`RESERVED -> DISPATCHING -> COMMITTED | UNKNOWN`）。
+4. **单次精确 `intent_hash` 人工审批（HITL）**：每次人工放行密码学绑定 `sha256(method \0 host \0 path \0 canonical_query \0 canonical_body)`，改 1 分钱立即触发 `403 INTENT_MISMATCH`，原子单次消费杜绝重放与会话级审批绕过。
+5. **不可篡改 SHA-256 哈希链审计 + SSRF 拦截**：全生命周期事件以 `request_id` 串联写入追加式 SHA-256 JSONL 链，启动自检损坏即拒服；出站拨号默认拦截私网、回环、云元数据（`169.254.169.254`）并直连已校验 IP 防 DNS 重绑定。
+
+---
+
+## 10 秒对抗演示
+
+![WireFuse 7 场景实测演示](docs/demo.gif)
+
+本地一键运行自包含的 7 大对抗边界实测（内置本地临时 CA + 模拟 HTTPS 银行 JSON 接口 + 模拟 HTTPS Stripe Form 接口）：
+
+```bash
+make demo
+```
+
+演示完整覆盖：
+- **Case 1**：合法 `$50` 转账自动放行 + 零密钥注入 + 上游故意在响应头/体回显的真实密钥被彻底脱敏为 `[REDACTED_BY_WIREFUSE]`
+- **Case 2**：同通道 `$9,999,999` 攻击——黑名单收款人返回 `403 PAYEE_DENIED`，即便白名单收款人超硬顶也直接 `403 HARD_AMOUNT_LIMIT_EXCEEDED`（审批无法绕过）
+- **Case 3**：`$250 -> vendor_new` 触发单次意图审批 → 篡改 `+$0.01` 返回 `403 INTENT_MISMATCH` → 精确原包成功放行 → 二次重放返回 `403 GRANT_ALREADY_CONSUMED`
+- **Case 4**：防拆单滚动 24 小时限额（`$600`）——3 笔 `$95` 放行，第 4 笔 `$95` 触发 `403 DAILY_LIMIT_EXCEEDED`
+- **Case 5**：Stripe `application/x-www-form-urlencoded` 退款（`$30` 自动放行，`$800` 触发审批）
+- **Case 6**：未声明外泄域名 `evil-exfil.example.com` 直接 `403 EGRESS_DENIED`（绝不外连）
+- **Case 7**：SHA-256 哈希链离线校验，篡改日志任意 1 字节立即检出
+
+---
+
+## 架构与交易管道
+
+```mermaid
+flowchart LR
+    Agent["不可信 AI Agent / 脚本\n（进程内零真实密钥；\nHTTPS_PROXY + SSL_CERT_FILE）"]
+
+    subgraph WF["WireFuse 单静态二进制 (~8.4 MB, 1 依赖)"]
+        TLS["1. 锁定 CONNECT MITM\nSNI == Host + 路径防穿越"]
+        Parse["2. 严格解析 & 策略引擎\n拒重名/大小写冲突键\nHPP 防御 + int64 定点运算"]
+        Ledger["3. 崩溃安全消费账本\nRESERVED -> DISPATCHING\n-> COMMITTED / UNKNOWN"]
+        HITL["4. 单次精确意图审批\nsha256(规范化请求)\n严格单调用方原子消费"]
+        Inject["5. 作用域零密钥注入\n+ SSRF 防重绑定拨号器"]
+        Redact["6. 严格解码 + 5 层脱敏\n+ SHA-256 JSONL 审计链"]
+        TLS --> Parse --> Ledger --> HITL --> Inject --> Redact
+    end
+
+    Approvers["人工审批通道（纯出站，免公网 IP）\nSlack Socket Mode | Web /ui\nTelegram | HMAC Webhook | CLI"]
+    Upstream["生产金融 / 高危 API\n（银企直联、Stripe、OpenAI、GitHub）"]
+
+    Agent -->|"仅持有占位符 {{VAULT:KEY}}"| TLS
+    HITL <-->|"单次 Approve / Deny"| Approvers
+    Inject -->|"注入真实密钥 +\n规范化请求体"| Upstream
+    Upstream -->|"上游响应"| Redact
+    Redact -->|"脱敏后响应\n（零密钥回显）"| Agent
+```
+
+---
+
+## 快速上手
+
+### 1. 编译静态二进制（Go 1.24+）
+
+```bash
+git clone https://github.com/1vk3y/wirefuse.git
+cd wirefuse
+make build
+./bin/wirefuse version
+```
+
+### 2. 校验策略文件
+
+```bash
+./bin/wirefuse policy check -c examples/policy.bank-and-stripe.yaml
+```
+
+### 3. 启动 WireFuse（仅在防火墙进程注入真实密钥）
+
+```bash
+export WIREFUSE_BANK_TOKEN="sk_live_your_bank_token"
+export WIREFUSE_STRIPE_KEY="sk_live_your_stripe_key"
+
+# 可选（推荐 B2B）：开启纯出站 Slack Socket Mode（无需公网 IP/入站端口）
+# export WIREFUSE_SLACK_BOT_TOKEN="xoxb-..."
+# export WIREFUSE_SLACK_APP_TOKEN="xapp-..."
+# export WIREFUSE_SLACK_CHANNEL_IDS="C0123456789"
+# export WIREFUSE_SLACK_USER_IDS="U0123456789"
+
+# 可选：开启纯出站 Telegram 长轮询审批
+# export WIREFUSE_TELEGRAM_BOT_TOKEN="123456:ABC..."
+# export WIREFUSE_TELEGRAM_CHAT_IDS="123456789"
+# export WIREFUSE_TELEGRAM_USER_IDS="123456789"
+
+./bin/wirefuse serve -c examples/policy.bank-and-stripe.yaml
+```
+
+启动后即可打开内置零依赖 Web 审批台 `http://127.0.0.1:8081/ui`（或在 Slack / Telegram / CLI 审批）。
+
+### 4. 在独立的 Agent 环境中接入（零代码改造）
+
+在**不含任何真实上游密钥**的 Agent 终端或容器中设置：
+
+```bash
+export HTTPS_PROXY="http://127.0.0.1:8080"
+export HTTP_PROXY="http://127.0.0.1:8080"
+export SSL_CERT_FILE="$(pwd)/.wirefuse/ca/ca.crt"
+export REQUESTS_CA_BUNDLE="$(pwd)/.wirefuse/ca/ca.crt"
+export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
+```
+
+---
+
+## 开箱策略模板、真实接入指南与生产防绕过部署
+
+- **策略模板库 [`examples/policies/`](examples/policies/)**：开箱即用的 [`stripe.yaml`](examples/policies/stripe.yaml)、[`openai-anthropic.yaml`](examples/policies/openai-anthropic.yaml)、[`github.yaml`](examples/policies/github.yaml)、[`cloudflare.yaml`](examples/policies/cloudflare.yaml)、[`exchange-withdraw.yaml`](examples/policies/exchange-withdraw.yaml)（全部纳入 CI 静态校验）。
+- **真实框架接入指南 [`examples/integrations/`](examples/integrations/)**：[Stripe Test Mode 5 分钟实操](examples/integrations/stripe-test-mode.md)、[Claude Code / Anthropic SDK](examples/integrations/claude-code.md)、[LangChain (Python)](examples/integrations/langchain.md)、[n8n 工作流](examples/integrations/n8n.md)。
+- **生产防绕过部署（封死 `unset HTTPS_PROXY` 直连）**：
+  - Docker Compose 内部隔离网络模板：[`Dockerfile`](Dockerfile) + [`docker-compose.yml`](docker-compose.yml)（使用 `wirefuse ca init --export-cert` 仅向 Agent 暴露公钥 `ca.crt`，零暴露私钥）
+  - Kubernetes 专用网关 + 严格出站 `NetworkPolicy` 模板：[`deploy/k8s/`](deploy/k8s/README.md)
+- **安全与演进文档**：[威胁模型 `docs/threat-model.md`](docs/threat-model.md) · [安全策略 `SECURITY.md`](SECURITY.md) · [版本路线图 `ROADMAP.md`](ROADMAP.md)
+
+---
+
+## 开源与商业化边界（Open-Core）
+
+完整的透明代理、零密钥注入与 5 层脱敏、定点风控与本地账本、单次 `intent_hash` 审批、自托管 Slack / Telegram / Web `/ui` / Webhook / CLI 通道、Shadow 影子模式、策略热重载、Prometheus 指标、多 Agent 身份隔离以及通用 HMAC / SigV4 / 上游 mTLS 将**永久保持 Apache-2.0 开源**（详见 [`ROADMAP.md`](ROADMAP.md)）。
+
+面向大型企业的独立商业扩展模块将聚焦组织级治理：飞书 / 企微 / 钉钉 M-of-N 多人会签审批卡片、SSO/OIDC RBAC、国密 SM2 与银企专有协议/HSM 托管签名、Redis/PostgreSQL 多副本高可用集群账本、以及 SIEM / S3 Object Lock WORM 合规归档。
+
+## 开源协议
+
+Apache License 2.0，详见 [LICENSE](LICENSE)。

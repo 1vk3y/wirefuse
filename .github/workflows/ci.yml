@@ -58,6 +58,9 @@ jobs:
         run: |
           ./bin/wirefuse policy check -c examples/policy.bank-and-stripe.yaml
           ./bin/wirefuse policy check -c examples/openai-agent/policy.openai-agent.yaml
+          for f in examples/policies/*.yaml; do
+            ./bin/wirefuse policy check -c "$f"
+          done
           bash -n examples/curl/run.sh
           python3 -B -m py_compile examples/python-requests/agent.py examples/openai-agent/agent.py
 

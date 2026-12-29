@@ -4,6 +4,8 @@
 [![Release](https://img.shields.io/github/v/release/1vk3y/wirefuse?include_prereleases)](https://github.com/1vk3y/wirefuse/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+**English** | [简体中文](README_ZH.md) | [Roadmap](ROADMAP.md) | [Threat Model](docs/threat-model.md) | [Security Policy](SECURITY.md)
+
 **Single-binary (`~8.4 MB`, 1 dependency) transparent `HTTPS_PROXY` payment & high-stakes API firewall for AI agents.**
 
 WireFuse sits **on the wire** between an untrusted (or prompt-injected) AI agent and production financial/payment APIs—bank host-to-host transfers, Stripe refunds, treasury endpoints, or trading venues. Your agent **never holds real API keys**, needs **zero SDK rewrites** (`HTTPS_PROXY` + local Root CA), and cannot drain funds even if completely compromised.
@@ -29,6 +31,8 @@ WireFuse combines **transparent L7 proxy interception**, **zero-secret injection
 ---
 
 ## 10-Second Live Adversarial Demo
+
+![WireFuse Live 7-Case Adversarial Demo](docs/demo.gif)
 
 Run the built-in self-contained demo (local ephemeral CA + Mock HTTPS Bank JSON API + Mock HTTPS Stripe Form API):
 
@@ -220,10 +224,11 @@ export REQUESTS_CA_BUNDLE="$(pwd)/.wirefuse/ca/ca.crt"
 export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
 ```
 
-Ready-to-run zero-code-change examples live in [`examples/`](examples/README.md):
-- [`examples/curl/run.sh`](examples/curl/run.sh) — plain `curl` against Bank JSON & Stripe Form endpoints
-- [`examples/python-requests/agent.py`](examples/python-requests/agent.py) — unmodified Python `requests` handling auto-allow, hard denies, `hold` pauses, and `428` exact-intent retries
-- [`examples/openai-agent/agent.py`](examples/openai-agent/agent.py) — OpenAI SDK tool-calling agent operating with **zero real secrets in process** (even `OPENAI_API_KEY` is injected on the wire)
+Ready-to-run zero-code-change examples, ready-made policy templates, and production anti-bypass deployment manifests:
+- **Policy Templates ([`examples/policies/`](examples/policies/))**: [`stripe.yaml`](examples/policies/stripe.yaml), [`openai-anthropic.yaml`](examples/policies/openai-anthropic.yaml), [`github.yaml`](examples/policies/github.yaml), [`cloudflare.yaml`](examples/policies/cloudflare.yaml), [`exchange-withdraw.yaml`](examples/policies/exchange-withdraw.yaml)
+- **Real-World Integration Guides ([`examples/integrations/`](examples/integrations/))**: [Stripe Test Mode](examples/integrations/stripe-test-mode.md), [Claude Code / Anthropic](examples/integrations/claude-code.md), [LangChain](examples/integrations/langchain.md), [n8n](examples/integrations/n8n.md)
+- **Runnable Code Examples ([`examples/`](examples/README.md))**: [`examples/curl/run.sh`](examples/curl/run.sh), [`examples/python-requests/agent.py`](examples/python-requests/agent.py), [`examples/openai-agent/agent.py`](examples/openai-agent/agent.py)
+- **Production Anti-Bypass Deployment**: [`Dockerfile`](Dockerfile) (~10 MB distroless non-root image), [`docker-compose.yml`](docker-compose.yml) (internal-only agent network), and [`deploy/k8s/`](deploy/k8s/README.md) (dedicated Gateway Deployment + strict Egress `NetworkPolicy`)
 
 ### 5. Approve Requests & Verify the Audit Chain
 
@@ -319,7 +324,8 @@ We prefer being upfront about what this release is and isn't:
 - **Single-node durable ledger**: `state.json` enforces an exclusive single-writer file lock and crash recovery (`RESERVED` discarded, in-flight `DISPATCHING` conservatively promoted to `UNKNOWN`), suitable for single-instance sidecars/gateways. High-availability multi-replica clusters sharing a unified rolling 24h cap (Redis/PostgreSQL backend) are not yet implemented.
 - **Platform maturity**: Linux, macOS, and Windows are tested in GitHub Actions CI (`CGO_ENABLED=0` across all three OSes; `go test -race -shuffle=on` on Linux and macOS). Windows uses native zero-share `CreateFile` file-handle locks for the single-writer ledger and Root CA initialization (Windows ACL hardening beyond single-user environments is still evolving).
 - **HTTP/1.1 inside MITM tunnels**: WireFuse negotiates `http/1.1` ALPN inside intercepted `CONNECT` tunnels and disables upstream auto-compression to guarantee deterministic body inspection and redaction.
-- **Open-Core model**: The entire transparent proxy, zero-secret vault/redactor, financial policy engine, single-use HITL gate, self-hosted Slack/Telegram/Web/Webhook/CLI approval channels, and SHA-256 audit chain are permanently **Apache-2.0 open source**. Future commercial enterprise extensions will focus on organization-level governance: M-of-N multi-approver quorum workflows, SSO/OIDC RBAC, Feishu/WeCom/DingTalk enterprise multi-sign cards, bank mTLS / SM2 & exchange HMAC dynamic request re-signing, shared HA cluster ledgers, and SIEM/WORM compliance export.
+- **Open-Core model**: The entire transparent proxy, zero-secret vault/redactor, financial policy engine, single-use HITL gate, self-hosted Slack/Telegram/Web/Webhook/CLI approval channels, SHA-256 audit chain, plus planned OSS Shadow mode, hot reload, Prometheus `/metrics`, multi-agent isolation, generic HMAC/SigV4, and upstream mTLS stay permanently **Apache-2.0 open source** (see [`ROADMAP.md`](ROADMAP.md)). Future commercial enterprise extensions focus on organization-level governance: M-of-N multi-approver quorum workflows, SSO/OIDC RBAC, Feishu/WeCom/DingTalk enterprise multi-sign cards, China bank SM2 / proprietary banking signing & HSM/KMS custody, shared HA cluster ledgers (Redis/PostgreSQL), and SIEM/WORM compliance export.
+- **Security & Threat Model**: See [`docs/threat-model.md`](docs/threat-model.md) for trust boundaries, threat mitigations, and explicit non-goals, and [`SECURITY.md`](SECURITY.md) for private vulnerability reporting.
 
 ---
 

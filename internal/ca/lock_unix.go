@@ -3,10 +3,15 @@
 package ca
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
 )
+
+func isReadOnlyLockErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
 
 func lockInitDir(lockPath string) (func(), error) {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)

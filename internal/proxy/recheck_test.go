@@ -1197,3 +1197,341 @@ func TestProxyExplicitApprovalIDAndSecondaryCannotConsumeCancelledHoldGrant(t *t
 		t.Fatalf("S-P1-01 REGRESSION: expected 0 upstream calls across %d multi-waiter proxy rounds, got %d", rounds, got)
 	}
 }
+
+// TestProxyRealTLSPostPublishHoldCancelAndHijackDefense formalizes the cross-component
+// real HTTPS CONNECT/TLS post-publish regression test:
+//  1. When StatusApproved is already published (not yet consumed) and the primary
+//     hold client cancels over real CONNECT/TLS, an explicit X-WireFuse-Approval-ID
+//     caller is rejected, the ticket is atomically revoked to StatusCancelled with
+//     strictly one APPROVAL_CANCELLED record verified in the file-backed SHA-256
+//     audit chain, and zero upstream calls occur.
+//  2. While the primary hold client stays alive after StatusApproved is published,
+//     an unregistered external caller carrying X-WireFuse-Approval-ID cannot hijack
+//     the hold grant; once released, the legitimate primary consumes it cleanly.
+func TestProxyRealTLSPostPublishHoldCancelAndHijackDefense(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	port443 := 443
+	cfg := &policy.Config{
+		Version: 1,
+		Defaults: policy.DefaultsConfig{
+			UnmatchedHost: "deny",
+			ApprovalTTL:   "1m",
+			ApprovalMode:  "hold",
+		},
+		Services: []policy.ServiceRule{
+			{
+				Name:       "bank",
+				Host:       "api.bank.test",
+				Port:       &port443,
+				PathPrefix: "/v1/transfer",
+				Methods:    []string{"POST"},
+				Extract: &policy.ExtractConfig{
+					Format:      "json",
+					Amount:      "amount",
+					AmountScale: 100,
+					Payee:       "to",
+				},
+				Rules: policy.GuardrailRules{
+					AutoAllowMax:  i64(10000),
+					EscalateAbove: i64(10000),
+					HardDenyAbove: i64(5000000),
+				},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("cfg: %v", err)
+	}
+
+	const rounds = 10
+
+	t.Run("PostPublishPrimaryCancelRevokesAndBlocksExplicitID", func(t *testing.T) {
+		for i := 0; i < rounds; i++ {
+			tmpDir := t.TempDir()
+			auditPath := tmpDir + "/audit.jsonl"
+			st, err := policy.OpenState(tmpDir + "/state.json")
+			if err != nil {
+				t.Fatalf("round %d OpenState: %v", i, err)
+			}
+			auditLog, err := audit.Open(auditPath)
+			if err != nil {
+				_ = st.Close()
+				t.Fatalf("round %d audit.Open: %v", i, err)
+			}
+			epCA, err := ca.NewEphemeral()
+			if err != nil {
+				_ = auditLog.Close()
+				_ = st.Close()
+				t.Fatalf("round %d NewEphemeral: %v", i, err)
+			}
+
+			notifyEntered := make(chan struct{})
+			releaseNotify := make(chan struct{})
+			serverCanceled := make(chan struct{})
+			var notifyOnce, cancelOnce sync.Once
+			var cancelAuditCount, cancelListenerCount atomic.Int32
+			var upstreamCalls atomic.Int32
+
+			gate := hitl.NewGate(time.Minute, "hold", hitl.NotifierFunc(func(ctx context.Context, _ hitl.Ticket) error {
+				context.AfterFunc(ctx, func() {
+					cancelOnce.Do(func() { close(serverCanceled) })
+				})
+				notifyOnce.Do(func() { close(notifyEntered) })
+				<-releaseNotify
+				return nil
+			}))
+			gate.SetAuditSink(func(ev string, tk hitl.Ticket) error {
+				if ev == "APPROVAL_CANCELLED" {
+					cancelAuditCount.Add(1)
+				}
+				_, aerr := auditLog.Record(audit.Event{
+					RequestID:  tk.RequestID,
+					EventType:  ev,
+					Service:    tk.Service,
+					Method:     tk.Method,
+					Host:       tk.Host,
+					Path:       tk.Path,
+					IntentHash: tk.IntentHash,
+					ApprovalID: tk.ID,
+					Decision:   string(tk.Status),
+				})
+				return aerr
+			})
+			gate.AddDecisionListener(func(tk hitl.Ticket) {
+				if tk.Status == hitl.StatusCancelled {
+					cancelListenerCount.Add(1)
+				}
+			})
+
+			rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+				}, nil
+			})
+
+			srv := proxy.New("127.0.0.1:0", proxy.Options{
+				CA:                   epCA,
+				Engine:               policy.NewEngine(cfg, st),
+				Gate:                 gate,
+				Audit:                auditLog,
+				AllowPrivateUpstream: true,
+				UpstreamRoundTripper: rt,
+			})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("round %d listen: %v", i, err)
+			}
+			go func() { _ = srv.Serve(ln) }()
+
+			pURL, _ := url.Parse("http://" + ln.Addr().String())
+			client := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: &http.Transport{
+					Proxy:           http.ProxyURL(pURL),
+					TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+				},
+			}
+
+			payload := `{"to":"vendor_new","amount":` + strconv.Itoa(500+i) + `}`
+			req1Ctx, req1Cancel := context.WithCancel(context.Background())
+			req1, _ := http.NewRequestWithContext(req1Ctx, http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+			req1.Header.Set("Content-Type", "application/json")
+			done1 := make(chan struct{})
+			go func() {
+				defer close(done1)
+				if resp, err := client.Do(req1); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+
+			<-notifyEntered
+			pending := gate.ListPending()
+			if len(pending) != 1 {
+				req1Cancel()
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d: expected 1 pending ticket, got %d", i, len(pending))
+			}
+			tkID := pending[0].ID
+
+			// Publish StatusApproved while primary is alive and parked before consumption.
+			if _, err := gate.Approve(tkID, "ops-post-publish"); err != nil {
+				req1Cancel()
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d Approve: %v", i, err)
+			}
+
+			// Cancel primary AFTER StatusApproved is published and BEFORE consumption.
+			req1Cancel()
+			<-serverCanceled
+
+			snap, ok := gate.Peek(tkID)
+			if !ok || snap.Status != hitl.StatusApproved || snap.ConsumedAt != nil {
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d: expected post-publish unconsumed Approved ticket before explicit caller, got ok=%v status=%s consumed=%v", i, ok, snap.Status, snap.ConsumedAt)
+			}
+
+			// Explicit ApprovalID caller arriving over real CONNECT/TLS must trigger revocation and NOT get 200.
+			req2, _ := http.NewRequest(http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+			req2.Header.Set("Content-Type", "application/json")
+			req2.Header.Set(hitl.ApprovalHeader, tkID)
+			resp2, err := client.Do(req2)
+			if err != nil {
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d req2: %v", i, err)
+			}
+			_ = resp2.Body.Close()
+			if resp2.StatusCode == http.StatusOK {
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d: explicit ApprovalID caller got HTTP 200 after post-publish primary cancel!", i)
+			}
+
+			close(releaseNotify)
+			<-done1
+
+			finalSnap, ok := gate.Peek(tkID)
+			if !ok || finalSnap.Status != hitl.StatusCancelled || finalSnap.ConsumedByRequestID != "" || finalSnap.ConsumedAt != nil {
+				t.Fatalf("round %d: expected clean Cancelled ticket, got ok=%v status=%s consumedBy=%q consumedAt=%v", i, ok, finalSnap.Status, finalSnap.ConsumedByRequestID, finalSnap.ConsumedAt)
+			}
+			if got := upstreamCalls.Load(); got != 0 {
+				t.Fatalf("round %d: expected 0 upstream calls, got %d", i, got)
+			}
+			if got := cancelAuditCount.Load(); got != 1 {
+				t.Fatalf("round %d: expected strictly 1 APPROVAL_CANCELLED audit event, got %d", i, got)
+			}
+			if got := cancelListenerCount.Load(); got != 1 {
+				t.Fatalf("round %d: expected strictly 1 StatusCancelled listener event, got %d", i, got)
+			}
+
+			client.CloseIdleConnections()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			_ = st.Close()
+			_ = auditLog.Close()
+
+			if rep, err := audit.VerifyFile(auditPath); err != nil {
+				t.Fatalf("round %d audit.VerifyFile failed: %v", i, err)
+			} else if rep.Count < 3 {
+				t.Fatalf("round %d expected >= 3 audit chain records (created/approved/cancelled), got %d", i, rep.Count)
+			}
+		}
+	})
+
+	t.Run("LivePrimaryNotHijackedByExternalExplicitID", func(t *testing.T) {
+		for i := 0; i < rounds; i++ {
+			st, _ := policy.OpenState("")
+			auditLog, _ := audit.Open("")
+			epCA, _ := ca.NewEphemeral()
+
+			notifyEntered := make(chan struct{})
+			releaseNotify := make(chan struct{})
+			var notifyOnce sync.Once
+			var upstreamCalls atomic.Int32
+
+			gate := hitl.NewGate(time.Minute, "hold", hitl.NotifierFunc(func(_ context.Context, _ hitl.Ticket) error {
+				notifyOnce.Do(func() { close(notifyEntered) })
+				<-releaseNotify
+				return nil
+			}))
+
+			rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+				}, nil
+			})
+
+			srv := proxy.New("127.0.0.1:0", proxy.Options{
+				CA:                   epCA,
+				Engine:               policy.NewEngine(cfg, st),
+				Gate:                 gate,
+				Audit:                auditLog,
+				AllowPrivateUpstream: true,
+				UpstreamRoundTripper: rt,
+			})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("round %d listen: %v", i, err)
+			}
+			go func() { _ = srv.Serve(ln) }()
+
+			pURL, _ := url.Parse("http://" + ln.Addr().String())
+			client := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: &http.Transport{
+					Proxy:           http.ProxyURL(pURL),
+					TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+				},
+			}
+
+			payload := `{"to":"vendor_new","amount":` + strconv.Itoa(700+i) + `}`
+			req1, _ := http.NewRequest(http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+			req1.Header.Set("Content-Type", "application/json")
+			status1Ch := make(chan int, 1)
+			go func() {
+				resp, err := client.Do(req1)
+				if err != nil {
+					status1Ch <- -1
+					return
+				}
+				_ = resp.Body.Close()
+				status1Ch <- resp.StatusCode
+			}()
+
+			<-notifyEntered
+			tkID := gate.ListPending()[0].ID
+			if _, err := gate.Approve(tkID, "ops-live"); err != nil {
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d Approve: %v", i, err)
+			}
+
+			// External late caller with explicit ApprovalID cannot hijack the live primary's hold grant.
+			reqHijack, _ := http.NewRequest(http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+			reqHijack.Header.Set("Content-Type", "application/json")
+			reqHijack.Header.Set(hitl.ApprovalHeader, tkID)
+			respHijack, err := client.Do(reqHijack)
+			if err != nil {
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d hijack req: %v", i, err)
+			}
+			_ = respHijack.Body.Close()
+			if respHijack.StatusCode == http.StatusOK {
+				close(releaseNotify)
+				_ = srv.Shutdown(context.Background())
+				gate.Close()
+				t.Fatalf("round %d: external explicit ApprovalID hijacked live hold grant!", i)
+			}
+
+			// Release primary -> primary consumes its own grant cleanly and receives HTTP 200.
+			close(releaseNotify)
+			if st1 := <-status1Ch; st1 != http.StatusOK {
+				t.Fatalf("round %d: expected live primary to get HTTP 200, got %d", i, st1)
+			}
+			if got := upstreamCalls.Load(); got != 1 {
+				t.Fatalf("round %d: expected exactly 1 upstream call, got %d", i, got)
+			}
+
+			client.CloseIdleConnections()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+		}
+	})
+}

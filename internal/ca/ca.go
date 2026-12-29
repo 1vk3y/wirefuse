@@ -66,18 +66,36 @@ func NewEphemeral() (*CA, error) {
 // permissions, CA constraints, validity window, and cert/key pair match), or
 // generates and atomically persists a new Root CA under an exclusive directory
 // lock so concurrent initializers always converge on the exact same Root CA.
+//
+// If dir is mounted read-only (for example, a pre-provisioned Kubernetes Secret
+// volume) and both ca.crt and ca.key already exist with valid permissions and
+// matching key material, LoadOrCreate loads them in read-only mode without
+// requiring a lock file inside dir.
 func LoadOrCreate(dir string) (*CA, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("ca: create dir: %w", err)
 	}
-	unlock, err := lockInitDir(filepath.Join(dir, ".ca.lock"))
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-
 	certPath := filepath.Join(dir, "ca.crt")
 	keyPath := filepath.Join(dir, "ca.key")
+
+	unlock, lockErr := lockInitDir(filepath.Join(dir, ".ca.lock"))
+	if lockErr != nil {
+		// Support read-only pre-provisioned CA mounts (e.g., Kubernetes Secret volumes)
+		// strictly when lock failure is permission/read-only AND both files already
+		// exist and pass full validation.
+		if isReadOnlyLockErr(lockErr) {
+			_, certErr := os.Stat(certPath)
+			keyInfo, keyErr := os.Stat(keyPath)
+			if certErr == nil && keyErr == nil {
+				if err := checkPrivateKeyPermissions(keyPath, keyInfo); err != nil {
+					return nil, err
+				}
+				return loadFromFiles(certPath, keyPath)
+			}
+		}
+		return nil, lockErr
+	}
+	defer unlock()
 
 	_, certErr := os.Stat(certPath)
 	keyInfo, keyErr := os.Stat(keyPath)

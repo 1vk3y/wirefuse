@@ -260,3 +260,48 @@ func TestConcurrentLoadOrCreateConvergesOnSingleRootCA(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadOrCreateReadOnlyPreProvisionedDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX read-only directory mode semantics do not apply on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX read-only directory permissions")
+	}
+
+	dir := filepath.Join(t.TempDir(), "ro-ca")
+	orig, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("initial LoadOrCreate: %v", err)
+	}
+	// Remove lock file and lock down key to 0400 + dir to 0500 (mirrors K8s Secret mount).
+	_ = os.Remove(filepath.Join(dir, ".ca.lock"))
+	if err := os.Chmod(filepath.Join(dir, "ca.key"), 0o400); err != nil {
+		t.Fatalf("chmod ca.key: %v", err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod dir: %v", err)
+	}
+	defer func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(filepath.Join(dir, "ca.key"), 0o600)
+	}()
+
+	reloaded, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreate on read-only pre-provisioned dir failed: %v", err)
+	}
+	if !bytes.Equal(orig.RootPEM(), reloaded.RootPEM()) {
+		t.Fatal("reloaded CA PEM mismatch")
+	}
+
+	// Empty read-only dir must still fail closed.
+	emptyRO := filepath.Join(t.TempDir(), "empty-ro")
+	if err := os.MkdirAll(emptyRO, 0o500); err != nil {
+		t.Fatalf("mkdir emptyRO: %v", err)
+	}
+	defer func() { _ = os.Chmod(emptyRO, 0o700) }()
+	if _, err := LoadOrCreate(emptyRO); err == nil {
+		t.Fatal("expected empty read-only CA dir to fail closed")
+	}
+}

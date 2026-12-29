@@ -1,0 +1,16 @@
+.git
+.github
+.wirefuse
+bin
+dist
+docs
+examples
+*.out
+*.key
+*.crt
+*.pem
+*.jsonl
+*.state.json
+__pycache__
+*.pyc
+.DS_Store

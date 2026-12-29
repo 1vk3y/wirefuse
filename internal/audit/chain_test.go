@@ -134,3 +134,24 @@ func TestAuditBrokenStateStaysFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrBroken on subsequent Record, got %v", err)
 	}
 }
+
+func TestAuditHeadTracking(t *testing.T) {
+	l, err := Open("")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	seq, hash := l.Head()
+	if seq != 0 || hash != GenesisHash {
+		t.Fatalf("initial Head() = (%d, %q), want (0, %q)", seq, hash, GenesisHash)
+	}
+	rec, err := l.Record(Event{EventType: "POLICY_DECISION", Decision: "ALLOW"})
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	seq2, hash2 := l.Head()
+	if seq2 != 1 || hash2 != rec.Hash {
+		t.Fatalf("after 1 record Head() = (%d, %q), want (1, %q)", seq2, hash2, rec.Hash)
+	}
+}

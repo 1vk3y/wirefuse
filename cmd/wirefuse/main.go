@@ -100,6 +100,12 @@ Usage:
 }
 
 func runServe(args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return runServeContext(ctx, args)
+}
+
+func runServeContext(runCtx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "path to policy.yaml (required)")
 	listenAddr := fs.String("listen", "127.0.0.1:8080", "proxy listen address")
@@ -399,35 +405,76 @@ func runServe(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", *listenAddr, *listenAddr, absCA, absCA)
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
 	select {
 	case err := <-errCh:
 		if serr := shutdownAll(); serr != nil {
 			logger.Warn("shutdown completed with errors", "err", serr)
 		}
 		return err
-	case sig := <-sigCh:
-		logger.Info("shutting down", "signal", sig.String())
+	case <-runCtx.Done():
+		logger.Info("shutting down", "reason", runCtx.Err().Error())
 		return shutdownAll()
 	}
 }
 
 func runCA(args []string) error {
 	if len(args) == 0 || args[0] != "init" {
-		return errors.New("usage: wirefuse ca init [--ca-dir .wirefuse/ca]")
+		return errors.New("usage: wirefuse ca init [--ca-dir .wirefuse/ca] [--export-cert /path/to/ca.crt]")
 	}
 	fs := flag.NewFlagSet("ca init", flag.ContinueOnError)
 	caDir := fs.String("ca-dir", ".wirefuse/ca", "directory for Root CA cert and key")
+	exportCert := fs.String("export-cert", "", "optional path to export ONLY the public Root CA certificate (never ca.key)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if _, err := ca.LoadOrCreate(*caDir); err != nil {
 		return err
 	}
-	absCert, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
+	srcCert := filepath.Join(*caDir, "ca.crt")
+	if dest := strings.TrimSpace(*exportCert); dest != "" {
+		certPEM, err := os.ReadFile(srcCert)
+		if err != nil {
+			return fmt.Errorf("read generated ca cert: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return fmt.Errorf("create export-cert dir: %w", err)
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(dest), ".ca-export-*")
+		if err != nil {
+			return fmt.Errorf("create temp export-cert: %w", err)
+		}
+		tmpName := tmp.Name()
+		if _, err := tmp.Write(certPEM); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("write export-cert: %w", err)
+		}
+		if err := tmp.Chmod(0o644); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("chmod export-cert: %w", err)
+		}
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("sync export-cert: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("close export-cert: %w", err)
+		}
+		if err := os.Rename(tmpName, dest); err != nil {
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("rename export-cert: %w", err)
+		}
+	}
+	absCert, _ := filepath.Abs(srcCert)
 	fmt.Printf("Root CA ready at %s\n", absCert)
+	if dest := strings.TrimSpace(*exportCert); dest != "" {
+		absExport, _ := filepath.Abs(dest)
+		fmt.Printf("Exported public CA cert only to %s\n", absExport)
+		absCert = absExport
+	}
 	fmt.Printf("Export in agent environment:\n  export SSL_CERT_FILE=%s\n  export REQUESTS_CA_BUNDLE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", absCert, absCert, absCert)
 	return nil
 }
