@@ -25,23 +25,23 @@ Every open-source release preserves four core guarantees:
 - Append-only SHA-256 JSONL audit chain + SSRF/DNS-rebinding netguard.
 - Native CI verified on Linux, macOS, and Windows; 6-platform static release archives.
 
-### `v0.1.0` — General Availability & Production Adoption Baseline (In Progress)
+### `v0.1.0` — General Availability & Production Adoption Baseline (Shipped)
 
-*Focus: zero-risk onboarding, SecOps documentation, anti-bypass deployment templates, and closing remaining RC1 test coverage gaps without destabilizing the audited core.*
+*Focus: zero-risk onboarding, SecOps documentation, anti-bypass deployment templates, and closing remaining RC1 test coverage gaps.*
 
-- **Security & Trust Documentation**: `SECURITY.md`, comprehensive `docs/threat-model.md`, Chinese `README_ZH.md`, and live terminal recording (`docs/demo.tape` + `demo.gif`).
+- **Security & Trust Documentation**: `SECURITY.md`, comprehensive `docs/threat-model.md`, Chinese `README_ZH.md`, and live terminal recording (`docs/demo.tape` + `docs/demo.gif`).
 - **Ready-to-Use Policy Templates (`examples/policies/`)**: Pre-validated templates for Stripe, OpenAI/Anthropic, GitHub, Cloudflare, and exchange withdrawal guardrails.
 - **Real-World Integration Guides (`examples/integrations/`)**: Zero-code onboarding guides for Stripe Test Mode, Claude Code / Anthropic, LangChain, and n8n.
-- **Production Anti-Bypass Deployment Templates**: Multi-stage `Dockerfile` (`~10 MB` non-root static image), isolated `docker-compose.yml`, and Kubernetes Sidecar + strict Egress `NetworkPolicy` manifests (`deploy/k8s/`).
-- **Test Debt Closure**: Cross-component real `CONNECT/TLS` post-publish hold-cancellation proxy regression test + `cmd/wirefuse` (`runServe`/CLI) and `internal/demo` integration tests pushing unified cross-package coverage above 80%.
+- **Production Anti-Bypass Deployment Templates**: Multi-stage `Dockerfile` (`~10 MB` distroless non-root image), isolated `docker-compose.yml`, `wirefuse ca init --export-cert`, read-only CA mount support, and Kubernetes Gateway + strict Egress `NetworkPolicy` manifests (`deploy/k8s/`).
+- **Test Debt Closure**: Cross-component real `CONNECT/TLS` post-publish hold-cancellation proxy regression test + `cmd/wirefuse` (`runServe`/CLI) and `internal/demo` integration tests pushing unified cross-package coverage past 80%.
 
-### `v0.2.0` — Zero-Risk Production Operations
+### `v0.2.0` — Zero-Risk Production Operations (Shipped)
 
 *Focus: giving engineering and security teams safe rollout, zero-downtime policy changes, and native observability.*
 
-- **Shadow Mode (Dry-Run)**: Per-service `enforcement: enforce | shadow` (default `enforce`) that runs full extraction, policy evaluation, and audit logging (`shadow_would_action`) without blocking production traffic or polluting enforced daily caps.
-- **Zero-Downtime Policy Hot Reload**: `SIGHUP` signal handler + `POST /v1/policy/reload` admin endpoint performing full static & secret validation before atomically swapping active policy (keeping the previous policy on any validation error).
-- **Zero-Dependency Observability**: Pure-stdlib Prometheus `/metrics` (decision counters, rolling 24h spend utilization, approval latency, notification drops, `wirefuse_ledger_broken`, `wirefuse_audit_broken`) plus Kubernetes `/healthz` and `/readyz` probes on the admin server.
+- **Shadow Mode (Dry-Run)**: Per-service or default `enforcement: enforce | shadow` (default `enforce`) that evaluates all business guardrails (including isolated in-memory velocity & 24h anti-smurfing simulation), logs `shadow_would_decision` / `shadow_would_reason` to the SHA-256 audit chain, emits `X-WireFuse-Shadow-Would-*` response headers, and never mutates the enforced spend ledger or weakens unmatched-host / HTTPS / broken-ledger fail-closed locks.
+- **Zero-Downtime Policy Hot Reload**: Lock-free `atomic.Pointer` runtime swap via `SIGHUP` (Unix), `POST /v1/policy/reload` (Bearer-authenticated Admin API), and `wirefuse policy reload` CLI. Full YAML, secret, and audit validation runs before swap; any failure keeps the previous policy untouched.
+- **Zero-Dependency Observability**: Pure-stdlib Prometheus `GET /metrics` (`wirefuse_requests_total`, `wirefuse_shadow_would_total`, `wirefuse_secrets_redacted_total`, `wirefuse_approval_wait_seconds`, `wirefuse_daily_spend_minor`, `wirefuse_daily_limit_minor`, `wirefuse_ledger_broken`, `wirefuse_audit_broken`, `wirefuse_policy_reloads_total`) plus Kubernetes `GET /healthz` and fail-closed `GET /readyz` probes.
 
 ### `v0.3.0` — Multi-Agent Gateway & Signed Financial APIs
 

@@ -18,6 +18,7 @@ import (
 	"github.com/1vk3y/wirefuse/internal/audit"
 	"github.com/1vk3y/wirefuse/internal/ca"
 	"github.com/1vk3y/wirefuse/internal/hitl"
+	"github.com/1vk3y/wirefuse/internal/metrics"
 	"github.com/1vk3y/wirefuse/internal/policy"
 	"github.com/1vk3y/wirefuse/internal/secrets"
 )
@@ -34,11 +35,17 @@ type Options struct {
 	Secrets              *secrets.Store
 	Gate                 *hitl.Gate
 	Audit                *audit.ChainLogger
+	Metrics              *metrics.Registry
 	Logger               *slog.Logger
 	AllowPrivateUpstream bool
 	UpstreamTLSConfig    *tls.Config       // optional override (e.g. trusting mock TLS certs in demo/tests)
 	UpstreamRoundTripper http.RoundTripper // optional override for fault-injection tests
 	UpstreamTimeout      time.Duration     // end-to-end upstream send + response body budget (default 90s)
+}
+
+type runtimeState struct {
+	engine  *policy.Engine
+	secrets *secrets.Store
 }
 
 type activeTunnel struct {
@@ -60,10 +67,10 @@ func (at *activeTunnel) markShutdownDone() {
 // outbound payment/action firewall.
 type Server struct {
 	ca              *ca.CA
-	engine          *policy.Engine
-	secrets         *secrets.Store
+	runtime         atomic.Pointer[runtimeState]
 	gate            *hitl.Gate
 	audit           *audit.ChainLogger
+	metrics         *metrics.Registry
 	logger          *slog.Logger
 	upstream        http.RoundTripper
 	closeIdleFn     func()
@@ -113,16 +120,19 @@ func New(addr string, opts Options) *Server {
 
 	s := &Server{
 		ca:              opts.CA,
-		engine:          opts.Engine,
-		secrets:         opts.Secrets,
 		gate:            opts.Gate,
 		audit:           opts.Audit,
+		metrics:         opts.Metrics,
 		logger:          logger,
 		upstream:        rt,
 		closeIdleFn:     closeIdle,
 		upstreamTimeout: upTimeout,
 		tunnels:         make(map[*activeTunnel]struct{}),
 	}
+	s.runtime.Store(&runtimeState{
+		engine:  opts.Engine,
+		secrets: opts.Secrets,
+	})
 	s.httpServer = &http.Server{
 		Addr:              addr,
 		Handler:           http.HandlerFunc(s.dispatch),
@@ -152,6 +162,41 @@ func (s *Server) ActiveTunnels() int {
 	s.tunnelsMu.Lock()
 	defer s.tunnelsMu.Unlock()
 	return len(s.tunnels)
+}
+
+// IsClosing reports whether Shutdown has been initiated.
+func (s *Server) IsClosing() bool {
+	return s.closing.Load()
+}
+
+// Engine returns the currently active policy engine snapshot.
+func (s *Server) Engine() *policy.Engine {
+	rt := s.runtime.Load()
+	if rt == nil {
+		return nil
+	}
+	return rt.engine
+}
+
+// Reload atomically swaps the active policy engine and secret store for all
+// subsequent requests. In-flight requests retain their initial snapshot so
+// zero torn reads occur across concurrent reloads.
+func (s *Server) Reload(engine *policy.Engine, store *secrets.Store) {
+	if engine == nil {
+		return
+	}
+	s.runtime.Store(&runtimeState{
+		engine:  engine,
+		secrets: store,
+	})
+}
+
+func (s *Server) loadRuntime() *runtimeState {
+	rt := s.runtime.Load()
+	if rt == nil {
+		return &runtimeState{}
+	}
+	return rt
 }
 
 // Shutdown gracefully stops the proxy listener, waits for all in-flight

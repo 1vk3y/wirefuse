@@ -395,6 +395,39 @@ func (g *Gate) DroppedNotifications() uint64 {
 	return g.droppedNotif.Load()
 }
 
+// UpdateDefaults atomically updates default approval TTL and mode for newly
+// created tickets (used during zero-downtime policy hot-reload). Already
+// created in-flight tickets retain their original TTL and mode.
+func (g *Gate) UpdateDefaults(ttl time.Duration, mode string) {
+	if g == nil {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if mode != "async" {
+		mode = "hold"
+	}
+	g.mu.Lock()
+	g.ttl = ttl
+	g.mode = mode
+	g.mu.Unlock()
+}
+
+// Stats returns a pure in-memory snapshot of pending tickets, active tickets
+// (pending + unconsumed approved), and dropped notifications for /metrics
+// without triggering pruning I/O.
+func (g *Gate) Stats() (pending int, active int, dropped uint64) {
+	if g == nil {
+		return 0, 0, 0
+	}
+	g.mu.Lock()
+	pending = g.pendingCountLocked()
+	active = g.activeCountLocked()
+	g.mu.Unlock()
+	return pending, active, g.droppedNotif.Load()
+}
+
 // SetNotifyDropHandler installs a callback invoked if a notification queue
 // overflow occurs after waiting the bounded grace period.
 func (g *Gate) SetNotifyDropHandler(fn func(ticket Ticket, err error)) {

@@ -594,3 +594,248 @@ services:
 		t.Fatal("timed out waiting for slack-enabled serve shutdown")
 	}
 }
+
+func TestRunServeV020HealthMetricsShadowAndHotReload(t *testing.T) {
+	const (
+		secretV1 = "sk_live_v020_secret_v1_111111"
+		secretV2 = "sk_live_v020_secret_v2_222222"
+	)
+
+	var mu sync.Mutex
+	var seenAuths []string
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK","echo":"`+r.Header.Get("Authorization")+`"}`)
+	}))
+	defer bankSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	writePolicy := func(enforcement, envName string) {
+		yamlDoc := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+  approval_ttl: 30s
+  approval_mode: hold
+secrets:
+  BANK_TOKEN:
+    from_env: %s
+services:
+  - name: bank-ops
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    enforcement: %s
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    inject:
+      headers:
+        Authorization: "Bearer {{VAULT:BANK_TOKEN}}"
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 100
+      payee: "to"
+    rules:
+      payee_denylist: ["attacker_*"]
+      auto_allow_max: 10000
+      hard_deny_above: 100000
+      daily_limit: 50000
+`, envName, bankURL.Hostname(), bankPort, enforcement)
+		if err := os.WriteFile(policyPath, []byte(yamlDoc), 0o600); err != nil {
+			t.Fatalf("write policy: %v", err)
+		}
+	}
+
+	t.Setenv("WIREFUSE_V020_SECRET_V1", secretV1)
+	t.Setenv("WIREFUSE_V020_SECRET_V2", secretV2)
+	writePolicy("shadow", "WIREFUSE_V020_SECRET_V1")
+
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminToken = "v020-admin-token"
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", adminToken,
+			"--ca-dir", filepath.Join(tmp, "ca"),
+			"--audit", auditPath,
+			"--state", filepath.Join(tmp, "state.json"),
+			"--allow-private-upstream",
+		})
+	}()
+
+	// Wait until /healthz and /readyz return 200.
+	httpClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := httpClient.Get(adminBase + "/healthz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	readyResp, err := httpClient.Get(adminBase + "/readyz")
+	if err != nil {
+		serveCancel()
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	readyBody, _ := io.ReadAll(readyResp.Body)
+	_ = readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusOK || !strings.Contains(string(readyBody), `"status":"ready"`) {
+		serveCancel()
+		t.Fatalf("unexpected /readyz: status=%d body=%s", readyResp.StatusCode, string(readyBody))
+	}
+
+	pURL, _ := url.Parse("http://" + proxyAddr)
+	agentClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(pURL),
+		},
+	}
+
+	// 1. In shadow mode, $9,999,999 to attacker_1 passes with SHADOW_ALLOW + would=PAYEE_DENIED.
+	r1, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"to":"attacker_1","amount":9999999}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("shadow post: %v", err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || r1.Header.Get("X-WireFuse-Decision") != "SHADOW_ALLOW" || r1.Header.Get("X-WireFuse-Shadow-Would-Reason") != "PAYEE_DENIED" {
+		serveCancel()
+		t.Fatalf("unexpected shadow response: status=%d dec=%q would=%q body=%s", r1.StatusCode, r1.Header.Get("X-WireFuse-Decision"), r1.Header.Get("X-WireFuse-Shadow-Would-Reason"), string(b1))
+	}
+
+	// 2. Unauthorized reload fails with 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/policy/reload", nil)
+	unauthResp, err := httpClient.Do(unauthReq)
+	if err != nil {
+		serveCancel()
+		t.Fatalf("unauth reload: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		serveCancel()
+		t.Fatalf("expected 401 for unauthenticated /v1/policy/reload, got %d", unauthResp.StatusCode)
+	}
+
+	// 3. Invalid YAML on disk -> reload fails (400) and keeps previous shadow policy active!
+	if err := os.WriteFile(policyPath, []byte("version: 999\ninvalid_field: true\n"), 0o600); err != nil {
+		serveCancel()
+		t.Fatalf("write invalid policy: %v", err)
+	}
+	if err := runPolicy([]string{"reload", "--admin", adminBase, "--token", adminToken}); err == nil {
+		serveCancel()
+		t.Fatal("expected CLI policy reload to fail on invalid YAML")
+	}
+
+	// 4. Write valid enforce policy with rotated secret -> hot-reload via CLI `wirefuse policy reload`!
+	writePolicy("enforce", "WIREFUSE_V020_SECRET_V2")
+	reloadOut, err := captureStdout(t, func() error {
+		return runPolicy([]string{"reload", "--admin", adminBase, "--token", adminToken})
+	})
+	if err != nil || !strings.Contains(reloadOut, `"status":"reloaded"`) {
+		serveCancel()
+		t.Fatalf("CLI policy reload failed: err=%v out=%s", err, reloadOut)
+	}
+
+	// 5. Same attacker request is NOW strictly blocked with 403 PAYEE_DENIED!
+	r2, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"to":"attacker_1","amount":9999999}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("enforced deny post: %v", err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusForbidden {
+		serveCancel()
+		t.Fatalf("expected 403 after switching shadow->enforce via hot reload, got %d", r2.StatusCode)
+	}
+
+	// 6. Legit $50 succeeds using the rotated secretV2!
+	r3, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_ok","amount":50}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("enforced allow post: %v", err)
+	}
+	b3, _ := io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusOK || strings.Contains(string(b3), secretV2) {
+		serveCancel()
+		t.Fatalf("unexpected enforced allow response: status=%d body=%s", r3.StatusCode, string(b3))
+	}
+
+	// 7. Scrape Prometheus /metrics and verify key gauges & counters!
+	mResp, err := httpClient.Get(adminBase + "/metrics")
+	if err != nil {
+		serveCancel()
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if mResp.StatusCode != http.StatusOK || !strings.Contains(mResp.Header.Get("Content-Type"), "text/plain") {
+		serveCancel()
+		t.Fatalf("unexpected /metrics status=%d ct=%q", mResp.StatusCode, mResp.Header.Get("Content-Type"))
+	}
+	mStr := string(mBody)
+	for _, want := range []string{
+		`wirefuse_ledger_broken 0`,
+		`wirefuse_audit_broken 0`,
+		`wirefuse_shadow_would_total{service="bank-ops",would_decision="deny",would_reason="PAYEE_DENIED"} 1`,
+		`wirefuse_requests_total{service="bank-ops",decision="deny",reason="PAYEE_DENIED"} 1`,
+		`wirefuse_requests_total{service="bank-ops",decision="allow",reason="POLICY_AUTO_ALLOW"} 1`,
+		`wirefuse_policy_reloads_total{result="success"} 1`,
+		`wirefuse_policy_reloads_total{result="error"} 1`,
+		`wirefuse_daily_spend_minor{service="bank-ops"} 5000`,
+		`wirefuse_daily_limit_minor{service="bank-ops"} 50000`,
+		`wirefuse_secrets_redacted_total{service="bank-ops"} 2`,
+	} {
+		if !strings.Contains(mStr, want) {
+			serveCancel()
+			t.Fatalf("/metrics missing %q\nfull metrics:\n%s", want, mStr)
+		}
+	}
+
+	agentClient.CloseIdleConnections()
+	httpClient.CloseIdleConnections()
+	serveCancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("shutdown error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for serve shutdown")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenAuths) != 2 || seenAuths[0] != "Bearer "+secretV1 || seenAuths[1] != "Bearer "+secretV2 {
+		t.Fatalf("expected rotated upstream secrets [v1, v2], got %v", seenAuths)
+	}
+	if _, err := audit.VerifyFile(auditPath); err != nil {
+		t.Fatalf("audit.VerifyFile after shadow + hot-reload failed: %v", err)
+	}
+}

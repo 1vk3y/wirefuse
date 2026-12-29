@@ -29,9 +29,10 @@ type Config struct {
 
 // DefaultsConfig defines global fail-closed defaults.
 type DefaultsConfig struct {
-	UnmatchedHost string `yaml:"unmatched_host"` // "deny" (default) or "passthrough"
-	ApprovalTTL   string `yaml:"approval_ttl"`   // e.g. "5m"
-	ApprovalMode  string `yaml:"approval_mode"`  // "hold" (default) or "async"
+	UnmatchedHost string `yaml:"unmatched_host"`        // "deny" (default) or "passthrough"
+	Enforcement   string `yaml:"enforcement,omitempty"` // "enforce" (default) or "shadow"
+	ApprovalTTL   string `yaml:"approval_ttl"`          // e.g. "5m"
+	ApprovalMode  string `yaml:"approval_mode"`         // "hold" (default) or "async"
 	MaxBodyBytes  int64  `yaml:"max_body_bytes"`
 }
 
@@ -42,11 +43,17 @@ type ServiceRule struct {
 	Host              string         `yaml:"host"`
 	Port              *int           `yaml:"port,omitempty"`
 	AllowInsecureHTTP bool           `yaml:"allow_insecure_http,omitempty"`
+	Enforcement       string         `yaml:"enforcement,omitempty"` // "enforce" (default) or "shadow" (dry-run)
 	PathPrefix        string         `yaml:"path_prefix,omitempty"`
 	Methods           []string       `yaml:"methods"`
 	Inject            InjectConfig   `yaml:"inject,omitempty"`
 	Extract           *ExtractConfig `yaml:"extract,omitempty"`
 	Rules             GuardrailRules `yaml:"rules,omitempty"`
+}
+
+// IsShadow reports whether this service runs in dry-run shadow mode.
+func (s *ServiceRule) IsShadow() bool {
+	return s != nil && s.Enforcement == "shadow"
 }
 
 // HasInject reports whether this service injects any credentials.
@@ -175,6 +182,14 @@ func (c *Config) NormalizeAndValidate() error {
 		return fmt.Errorf("policy: defaults.unmatched_host must be 'deny' or 'passthrough', got %q", c.Defaults.UnmatchedHost)
 	}
 
+	c.Defaults.Enforcement = strings.ToLower(strings.TrimSpace(c.Defaults.Enforcement))
+	if c.Defaults.Enforcement == "" {
+		c.Defaults.Enforcement = "enforce"
+	}
+	if c.Defaults.Enforcement != "enforce" && c.Defaults.Enforcement != "shadow" {
+		return fmt.Errorf("policy: defaults.enforcement must be 'enforce' or 'shadow', got %q", c.Defaults.Enforcement)
+	}
+
 	if c.Defaults.ApprovalMode == "" {
 		c.Defaults.ApprovalMode = "hold"
 	}
@@ -223,6 +238,13 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 		if svc.Port != nil && (*svc.Port < 1 || *svc.Port > 65535) {
 			return fmt.Errorf("policy: service %q port %d out of range", svc.Name, *svc.Port)
+		}
+		svc.Enforcement = strings.ToLower(strings.TrimSpace(svc.Enforcement))
+		if svc.Enforcement == "" {
+			svc.Enforcement = c.Defaults.Enforcement
+		}
+		if svc.Enforcement != "enforce" && svc.Enforcement != "shadow" {
+			return fmt.Errorf("policy: service %q enforcement must be 'enforce' or 'shadow', got %q", svc.Name, svc.Enforcement)
 		}
 		if svc.PathPrefix == "" {
 			svc.PathPrefix = "/"

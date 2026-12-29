@@ -1,0 +1,374 @@
+package metrics
+
+import (
+	"fmt"
+	"io"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// approvalWaitBuckets defines Prometheus histogram upper bounds in seconds for
+// HITL approval wait durations (covering instant async to full 5m hold waits).
+var approvalWaitBuckets = []float64{0.1, 0.5, 1, 5, 15, 30, 60, 120, 300}
+
+type reqKey struct {
+	service  string
+	decision string
+	reason   string
+}
+
+type shadowKey struct {
+	service       string
+	wouldDecision string
+	wouldReason   string
+}
+
+// ServiceSpendSnapshot reports live rolling 24h spend and configured daily cap
+// for a single policy service in minor currency units.
+type ServiceSpendSnapshot struct {
+	Service    string
+	SpendMinor int64
+	LimitMinor *int64
+}
+
+// RuntimeSnapshot supplies live point-in-time gauges pulled during a /metrics
+// scrape without introducing background polling goroutines.
+type RuntimeSnapshot struct {
+	ActiveTunnels     int
+	ApprovalsPending  int
+	ApprovalsActive   int
+	NotificationsDrop uint64
+	LedgerBroken      bool
+	AuditBroken       bool
+	AuditRecordsTotal uint64
+	ServiceSpends     []ServiceSpendSnapshot
+}
+
+// Registry collects zero-dependency Prometheus metrics for WireFuse.
+type Registry struct {
+	version   string
+	startedAt time.Time
+
+	mu                sync.Mutex
+	requests          map[reqKey]uint64
+	shadowWould       map[shadowKey]uint64
+	secretsRedacted   map[string]uint64
+	approvalDecisions map[string]uint64
+	policyReloads     map[string]uint64
+	lastReloadUnix    float64
+
+	waitBucketCounts []uint64
+	waitCount        uint64
+	waitSumSeconds   float64
+}
+
+// NewRegistry creates an initialized Prometheus metric registry.
+func NewRegistry(version string) *Registry {
+	now := time.Now().UTC()
+	return &Registry{
+		version:           version,
+		startedAt:         now,
+		requests:          make(map[reqKey]uint64),
+		shadowWould:       make(map[shadowKey]uint64),
+		secretsRedacted:   make(map[string]uint64),
+		approvalDecisions: make(map[string]uint64),
+		policyReloads:     make(map[string]uint64),
+		lastReloadUnix:    float64(now.Unix()),
+		waitBucketCounts:  make([]uint64, len(approvalWaitBuckets)),
+	}
+}
+
+// IncRequest increments wirefuse_requests_total.
+func (r *Registry) IncRequest(service, decision, reason string) {
+	if r == nil {
+		return
+	}
+	k := reqKey{
+		service:  normalizeLabel(service, "_unmatched"),
+		decision: strings.ToLower(normalizeLabel(decision, "unknown")),
+		reason:   normalizeLabel(reason, "UNKNOWN"),
+	}
+	r.mu.Lock()
+	r.requests[k]++
+	r.mu.Unlock()
+}
+
+// IncShadowWould increments wirefuse_shadow_would_total for shadow-mode dry-run observations.
+func (r *Registry) IncShadowWould(service, wouldDecision, wouldReason string) {
+	if r == nil {
+		return
+	}
+	k := shadowKey{
+		service:       normalizeLabel(service, "_unmatched"),
+		wouldDecision: strings.ToLower(normalizeLabel(wouldDecision, "unknown")),
+		wouldReason:   normalizeLabel(wouldReason, "UNKNOWN"),
+	}
+	r.mu.Lock()
+	r.shadowWould[k]++
+	r.mu.Unlock()
+}
+
+// IncSecretRedacted increments wirefuse_secrets_redacted_total.
+func (r *Registry) IncSecretRedacted(service string) {
+	if r == nil {
+		return
+	}
+	svc := normalizeLabel(service, "_unmatched")
+	r.mu.Lock()
+	r.secretsRedacted[svc]++
+	r.mu.Unlock()
+}
+
+// IncApprovalDecision increments wirefuse_approvals_decisions_total.
+func (r *Registry) IncApprovalDecision(status string) {
+	if r == nil {
+		return
+	}
+	st := strings.ToLower(normalizeLabel(status, "unknown"))
+	r.mu.Lock()
+	r.approvalDecisions[st]++
+	r.mu.Unlock()
+}
+
+// ObserveApprovalWait records one HITL authorization latency sample.
+func (r *Registry) ObserveApprovalWait(d time.Duration) {
+	if r == nil {
+		return
+	}
+	secs := d.Seconds()
+	if secs < 0 || math.IsNaN(secs) || math.IsInf(secs, 0) {
+		secs = 0
+	}
+	r.mu.Lock()
+	r.waitCount++
+	r.waitSumSeconds += secs
+	for i, bound := range approvalWaitBuckets {
+		if secs <= bound {
+			r.waitBucketCounts[i]++
+		}
+	}
+	r.mu.Unlock()
+}
+
+// IncPolicyReload increments wirefuse_policy_reloads_total and updates the
+// reload timestamp gauge on success.
+func (r *Registry) IncPolicyReload(success bool) {
+	if r == nil {
+		return
+	}
+	res := "error"
+	if success {
+		res = "success"
+	}
+	r.mu.Lock()
+	r.policyReloads[res]++
+	if success {
+		r.lastReloadUnix = float64(time.Now().UTC().Unix())
+	}
+	r.mu.Unlock()
+}
+
+// WritePrometheus writes all metrics in Prometheus Text Exposition Format 0.0.4.
+func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	reqs := make(map[reqKey]uint64, len(r.requests))
+	for k, v := range r.requests {
+		reqs[k] = v
+	}
+	shadows := make(map[shadowKey]uint64, len(r.shadowWould))
+	for k, v := range r.shadowWould {
+		shadows[k] = v
+	}
+	redacted := make(map[string]uint64, len(r.secretsRedacted))
+	for k, v := range r.secretsRedacted {
+		redacted[k] = v
+	}
+	decisions := make(map[string]uint64, len(r.approvalDecisions))
+	for k, v := range r.approvalDecisions {
+		decisions[k] = v
+	}
+	reloads := make(map[string]uint64, len(r.policyReloads))
+	for k, v := range r.policyReloads {
+		reloads[k] = v
+	}
+	lastReload := r.lastReloadUnix
+	waitBuckets := append([]uint64(nil), r.waitBucketCounts...)
+	waitCount := r.waitCount
+	waitSum := r.waitSumSeconds
+	r.mu.Unlock()
+
+	var b strings.Builder
+
+	// Build info & uptime
+	b.WriteString("# HELP wirefuse_info Static WireFuse build metadata.\n")
+	b.WriteString("# TYPE wirefuse_info gauge\n")
+	fmt.Fprintf(&b, "wirefuse_info{version=\"%s\"} 1\n", escapeLabel(r.version))
+
+	b.WriteString("# HELP wirefuse_uptime_seconds Process uptime in seconds.\n")
+	b.WriteString("# TYPE wirefuse_uptime_seconds gauge\n")
+	fmt.Fprintf(&b, "wirefuse_uptime_seconds %.3f\n", time.Since(r.startedAt).Seconds())
+
+	// Fail-closed health gauges (primary P1 alerting signals)
+	b.WriteString("# HELP wirefuse_ledger_broken 1 if the durable spend ledger entered fail-closed broken state, 0 otherwise.\n")
+	b.WriteString("# TYPE wirefuse_ledger_broken gauge\n")
+	fmt.Fprintf(&b, "wirefuse_ledger_broken %d\n", boolToInt(snap.LedgerBroken))
+
+	b.WriteString("# HELP wirefuse_audit_broken 1 if the SHA-256 audit chain entered fail-closed broken/closed state, 0 otherwise.\n")
+	b.WriteString("# TYPE wirefuse_audit_broken gauge\n")
+	fmt.Fprintf(&b, "wirefuse_audit_broken %d\n", boolToInt(snap.AuditBroken))
+
+	b.WriteString("# HELP wirefuse_audit_records_total Current sequence count of the SHA-256 audit chain.\n")
+	b.WriteString("# TYPE wirefuse_audit_records_total gauge\n")
+	fmt.Fprintf(&b, "wirefuse_audit_records_total %d\n", snap.AuditRecordsTotal)
+
+	b.WriteString("# HELP wirefuse_active_tunnels Number of active intercepted HTTPS CONNECT tunnels.\n")
+	b.WriteString("# TYPE wirefuse_active_tunnels gauge\n")
+	fmt.Fprintf(&b, "wirefuse_active_tunnels %d\n", snap.ActiveTunnels)
+
+	// Requests counter
+	b.WriteString("# HELP wirefuse_requests_total Total proxied HTTP requests by service, decision, and reason.\n")
+	b.WriteString("# TYPE wirefuse_requests_total counter\n")
+	reqKeys := make([]reqKey, 0, len(reqs))
+	for k := range reqs {
+		reqKeys = append(reqKeys, k)
+	}
+	sort.Slice(reqKeys, func(i, j int) bool {
+		if reqKeys[i].service != reqKeys[j].service {
+			return reqKeys[i].service < reqKeys[j].service
+		}
+		if reqKeys[i].decision != reqKeys[j].decision {
+			return reqKeys[i].decision < reqKeys[j].decision
+		}
+		return reqKeys[i].reason < reqKeys[j].reason
+	})
+	for _, k := range reqKeys {
+		fmt.Fprintf(&b, "wirefuse_requests_total{service=\"%s\",decision=\"%s\",reason=\"%s\"} %d\n",
+			escapeLabel(k.service), escapeLabel(k.decision), escapeLabel(k.reason), reqs[k])
+	}
+
+	// Shadow mode dry-run counter
+	b.WriteString("# HELP wirefuse_shadow_would_total Total shadow-mode requests categorized by what enforce mode would have decided.\n")
+	b.WriteString("# TYPE wirefuse_shadow_would_total counter\n")
+	shKeys := make([]shadowKey, 0, len(shadows))
+	for k := range shadows {
+		shKeys = append(shKeys, k)
+	}
+	sort.Slice(shKeys, func(i, j int) bool {
+		if shKeys[i].service != shKeys[j].service {
+			return shKeys[i].service < shKeys[j].service
+		}
+		if shKeys[i].wouldDecision != shKeys[j].wouldDecision {
+			return shKeys[i].wouldDecision < shKeys[j].wouldDecision
+		}
+		return shKeys[i].wouldReason < shKeys[j].wouldReason
+	})
+	for _, k := range shKeys {
+		fmt.Fprintf(&b, "wirefuse_shadow_would_total{service=\"%s\",would_decision=\"%s\",would_reason=\"%s\"} %d\n",
+			escapeLabel(k.service), escapeLabel(k.wouldDecision), escapeLabel(k.wouldReason), shadows[k])
+	}
+
+	// Secret redaction catches
+	b.WriteString("# HELP wirefuse_secrets_redacted_total Total upstream responses where echoed secret material was redacted.\n")
+	b.WriteString("# TYPE wirefuse_secrets_redacted_total counter\n")
+	redSvcs := make([]string, 0, len(redacted))
+	for k := range redacted {
+		redSvcs = append(redSvcs, k)
+	}
+	sort.Strings(redSvcs)
+	for _, svc := range redSvcs {
+		fmt.Fprintf(&b, "wirefuse_secrets_redacted_total{service=\"%s\"} %d\n", escapeLabel(svc), redacted[svc])
+	}
+
+	// HITL gauges & counters
+	b.WriteString("# HELP wirefuse_approvals_pending Current number of pending per-intent HITL approval tickets.\n")
+	b.WriteString("# TYPE wirefuse_approvals_pending gauge\n")
+	fmt.Fprintf(&b, "wirefuse_approvals_pending %d\n", snap.ApprovalsPending)
+
+	b.WriteString("# HELP wirefuse_approvals_active Current number of active (pending + unconsumed approved) HITL tickets.\n")
+	b.WriteString("# TYPE wirefuse_approvals_active gauge\n")
+	fmt.Fprintf(&b, "wirefuse_approvals_active %d\n", snap.ApprovalsActive)
+
+	b.WriteString("# HELP wirefuse_approval_notifications_dropped_total Total approval notifications dropped due to queue saturation.\n")
+	b.WriteString("# TYPE wirefuse_approval_notifications_dropped_total counter\n")
+	fmt.Fprintf(&b, "wirefuse_approval_notifications_dropped_total %d\n", snap.NotificationsDrop)
+
+	b.WriteString("# HELP wirefuse_approvals_decisions_total Total HITL ticket transitions by terminal/decision status.\n")
+	b.WriteString("# TYPE wirefuse_approvals_decisions_total counter\n")
+	decStatuses := make([]string, 0, len(decisions))
+	for k := range decisions {
+		decStatuses = append(decStatuses, k)
+	}
+	sort.Strings(decStatuses)
+	for _, st := range decStatuses {
+		fmt.Fprintf(&b, "wirefuse_approvals_decisions_total{status=\"%s\"} %d\n", escapeLabel(st), decisions[st])
+	}
+
+	// HITL wait duration histogram
+	b.WriteString("# HELP wirefuse_approval_wait_seconds Duration spent waiting in HITL authorization in seconds.\n")
+	b.WriteString("# TYPE wirefuse_approval_wait_seconds histogram\n")
+	for i, bound := range approvalWaitBuckets {
+		fmt.Fprintf(&b, "wirefuse_approval_wait_seconds_bucket{le=\"%g\"} %d\n", bound, waitBuckets[i])
+	}
+	fmt.Fprintf(&b, "wirefuse_approval_wait_seconds_bucket{le=\"+Inf\"} %d\n", waitCount)
+	fmt.Fprintf(&b, "wirefuse_approval_wait_seconds_sum %.6f\n", waitSum)
+	fmt.Fprintf(&b, "wirefuse_approval_wait_seconds_count %d\n", waitCount)
+
+	// Rolling 24h spend & daily limit per configured service
+	spends := append([]ServiceSpendSnapshot(nil), snap.ServiceSpends...)
+	sort.Slice(spends, func(i, j int) bool { return spends[i].Service < spends[j].Service })
+
+	b.WriteString("# HELP wirefuse_daily_spend_minor Current rolling 24h spend per service in minor currency units.\n")
+	b.WriteString("# TYPE wirefuse_daily_spend_minor gauge\n")
+	for _, s := range spends {
+		fmt.Fprintf(&b, "wirefuse_daily_spend_minor{service=\"%s\"} %d\n", escapeLabel(s.Service), s.SpendMinor)
+	}
+
+	b.WriteString("# HELP wirefuse_daily_limit_minor Configured rolling 24h spend limit per service in minor currency units.\n")
+	b.WriteString("# TYPE wirefuse_daily_limit_minor gauge\n")
+	for _, s := range spends {
+		if s.LimitMinor != nil {
+			fmt.Fprintf(&b, "wirefuse_daily_limit_minor{service=\"%s\"} %d\n", escapeLabel(s.Service), *s.LimitMinor)
+		}
+	}
+
+	// Policy reload counters & timestamp
+	b.WriteString("# HELP wirefuse_policy_reloads_total Total policy hot-reload attempts by result.\n")
+	b.WriteString("# TYPE wirefuse_policy_reloads_total counter\n")
+	for _, res := range []string{"success", "error"} {
+		fmt.Fprintf(&b, "wirefuse_policy_reloads_total{result=\"%s\"} %d\n", res, reloads[res])
+	}
+
+	b.WriteString("# HELP wirefuse_policy_reload_timestamp_seconds Unix timestamp of the last successful policy load or hot-reload.\n")
+	b.WriteString("# TYPE wirefuse_policy_reload_timestamp_seconds gauge\n")
+	fmt.Fprintf(&b, "wirefuse_policy_reload_timestamp_seconds %.0f\n", lastReload)
+
+	_, _ = io.WriteString(w, b.String())
+}
+
+func normalizeLabel(v, fallback string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+func escapeLabel(v string) string {
+	v = strings.ReplaceAll(v, "\\", "\\\\")
+	v = strings.ReplaceAll(v, "\n", "\\n")
+	v = strings.ReplaceAll(v, "\"", "\\\"")
+	return v
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

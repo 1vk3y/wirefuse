@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"github.com/1vk3y/wirefuse/internal/ca"
 	"github.com/1vk3y/wirefuse/internal/demo"
 	"github.com/1vk3y/wirefuse/internal/hitl"
+	"github.com/1vk3y/wirefuse/internal/metrics"
 	"github.com/1vk3y/wirefuse/internal/policy"
 	"github.com/1vk3y/wirefuse/internal/proxy"
 	"github.com/1vk3y/wirefuse/internal/secrets"
@@ -89,8 +91,9 @@ func printUsage() {
 Usage:
   wirefuse serve -c <policy.yaml> [flags]    Start transparent MITM proxy + approval admin server
   wirefuse demo                              Run live 7-case adversarial Bank + Stripe demo
-  wirefuse ca init [--ca-dir .wirefuse/ca]   Generate local Root CA & print client env exports
+  wirefuse ca init [--ca-dir .wirefuse/ca] [--export-cert ca.crt]  Generate local Root CA
   wirefuse policy check -c <policy.yaml>     Strictly validate YAML policy rules
+  wirefuse policy reload [flags]             Zero-downtime hot-reload via Admin API (or send SIGHUP on Unix)
   wirefuse approvals [flags]                 List pending per-intent approval tickets
   wirefuse approve <id> [flags]              Approve one exact intent (single-use grant)
   wirefuse deny <id> [flags]                 Deny a pending approval ticket
@@ -276,6 +279,11 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}
 	gate.SetNotifier(&hitl.MultiNotifier{Notifiers: notifiers})
 
+	metricsReg := metrics.NewRegistry(version)
+	gate.AddDecisionListener(func(t hitl.Ticket) {
+		metricsReg.IncApprovalDecision(string(t.Status))
+	})
+
 	engine := policy.NewEngine(cfg, stateStore)
 	proxySrv := proxy.New(*listenAddr, proxy.Options{
 		CA:                   rootCA,
@@ -283,11 +291,199 @@ func runServeContext(runCtx context.Context, args []string) error {
 		Secrets:              secStore,
 		Gate:                 gate,
 		Audit:                auditLog,
+		Metrics:              metricsReg,
 		Logger:               logger,
 		AllowPrivateUpstream: *allowPrivate,
 	})
 
+	var reloadMu sync.Mutex
+	type reloadReport struct {
+		Status         string `json:"status"`
+		Trigger        string `json:"trigger"`
+		Services       int    `json:"services"`
+		ShadowServices int    `json:"shadow_services"`
+		Secrets        int    `json:"secrets"`
+		ApprovalMode   string `json:"approval_mode"`
+		ApprovalTTL    string `json:"approval_ttl"`
+	}
+	reloadPolicy := func(trigger string) (reloadReport, int, error) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+
+		newCfg, loadErr := policy.LoadFile(*cfgPath)
+		if loadErr != nil {
+			metricsReg.IncPolicyReload(false)
+			_, _ = auditLog.Record(audit.Event{
+				EventType: "POLICY_RELOAD_FAILED",
+				Decision:  "ERROR",
+				Reason:    "POLICY_INVALID",
+				Note:      fmt.Sprintf("trigger=%s err=%v", trigger, loadErr),
+			})
+			return reloadReport{}, http.StatusBadRequest, loadErr
+		}
+		newSecStore, secErr := secrets.Load(newCfg.Secrets)
+		if secErr != nil {
+			metricsReg.IncPolicyReload(false)
+			_, _ = auditLog.Record(audit.Event{
+				EventType: "POLICY_RELOAD_FAILED",
+				Decision:  "ERROR",
+				Reason:    "SECRET_LOAD_FAILED",
+				Note:      fmt.Sprintf("trigger=%s err=%v", trigger, secErr),
+			})
+			return reloadReport{}, http.StatusBadRequest, secErr
+		}
+
+		shadowCount := 0
+		for i := range newCfg.Services {
+			if newCfg.Services[i].IsShadow() {
+				shadowCount++
+			}
+		}
+
+		// Persist POLICY_RELOADED audit BEFORE swapping active runtime state (fail-closed).
+		if _, aerr := auditLog.Record(audit.Event{
+			EventType: "POLICY_RELOADED",
+			Decision:  "ALLOW",
+			Reason:    "HOT_RELOAD",
+			Note:      fmt.Sprintf("trigger=%s services=%d shadow=%d secrets=%d", trigger, len(newCfg.Services), shadowCount, len(newCfg.Secrets)),
+		}); aerr != nil {
+			metricsReg.IncPolicyReload(false)
+			return reloadReport{}, http.StatusServiceUnavailable, fmt.Errorf("audit policy reload failed (keeping previous policy): %w", aerr)
+		}
+
+		newEngine := policy.NewEngine(newCfg, stateStore)
+		proxySrv.Reload(newEngine, newSecStore)
+		gate.UpdateDefaults(newCfg.ApprovalTTLDuration(), newCfg.Defaults.ApprovalMode)
+		metricsReg.IncPolicyReload(true)
+
+		rep := reloadReport{
+			Status:         "reloaded",
+			Trigger:        trigger,
+			Services:       len(newCfg.Services),
+			ShadowServices: shadowCount,
+			Secrets:        len(newCfg.Secrets),
+			ApprovalMode:   newCfg.Defaults.ApprovalMode,
+			ApprovalTTL:    newCfg.Defaults.ApprovalTTL,
+		}
+		logger.Info("policy reloaded cleanly", "trigger", trigger, "services", rep.Services, "shadow_services", rep.ShadowServices, "secrets", rep.Secrets)
+		return rep, http.StatusOK, nil
+	}
+
 	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":  "ok",
+				"version": version,
+			})
+		}
+	})
+	adminMux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var errs []string
+		ledgerOK := stateStore.BrokenErr() == nil
+		if !ledgerOK {
+			errs = append(errs, "ledger: "+stateStore.BrokenErr().Error())
+		}
+		auditOK := auditLog.BrokenErr() == nil
+		if !auditOK {
+			errs = append(errs, "audit: "+auditLog.BrokenErr().Error())
+		}
+		closing := proxySrv.IsClosing()
+		if closing {
+			errs = append(errs, "proxy: shutting down")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if len(errs) > 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":    "not_ready",
+					"ledger_ok": ledgerOK,
+					"audit_ok":  auditOK,
+					"closing":   closing,
+					"errors":    errs,
+				})
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":    "ready",
+				"ledger_ok": true,
+				"audit_ok":  true,
+			})
+		}
+	})
+	adminMux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		pending, active, dropped := gate.Stats()
+		auditCount, _ := auditLog.Head()
+		var svcSpends []metrics.ServiceSpendSnapshot
+		if curEng := proxySrv.Engine(); curEng != nil && curEng.Config() != nil {
+			for i := range curEng.Config().Services {
+				svc := &curEng.Config().Services[i]
+				if svc.Rules.DailyLimit != nil || svc.Rules.HasAmountRules() {
+					svcSpends = append(svcSpends, metrics.ServiceSpendSnapshot{
+						Service:    svc.Name,
+						SpendMinor: stateStore.DailySpendSnapshot(svc.Name),
+						LimitMinor: svc.Rules.DailyLimit,
+					})
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			metricsReg.WritePrometheus(w, metrics.RuntimeSnapshot{
+				ActiveTunnels:     proxySrv.ActiveTunnels(),
+				ApprovalsPending:  pending,
+				ApprovalsActive:   active,
+				NotificationsDrop: dropped,
+				LedgerBroken:      stateStore.BrokenErr() != nil,
+				AuditBroken:       auditLog.BrokenErr() != nil,
+				AuditRecordsTotal: auditCount,
+				ServiceSpends:     svcSpends,
+			})
+		}
+	})
+	adminMux.HandleFunc("/v1/policy/reload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		expected := "Bearer " + token
+		got := r.Header.Get("Authorization")
+		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		rep, status, rerr := reloadPolicy("admin_api")
+		if rerr != nil {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   "POLICY_RELOAD_FAILED",
+				"message": rerr.Error(),
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(rep)
+	})
 	if slackBot != nil && slackBot.HasInteractivityCallback() {
 		adminMux.Handle("/v1/slack/interactions", slackBot.InteractionHandler())
 	}
@@ -388,6 +584,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	absCA, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
 	fmt.Fprintf(os.Stderr, "WireFuse %s listening on http://%s (admin: http://%s)\n", version, *listenAddr, *adminAddr)
 	fmt.Fprintf(os.Stderr, "Approval UI   : http://%s/ui\n", *adminAddr)
+	fmt.Fprintf(os.Stderr, "Observability : http://%s/metrics | /healthz | /readyz\n", *adminAddr)
 	fmt.Fprintf(os.Stderr, "Admin token   : %s\n", token)
 	fmt.Fprintf(os.Stderr, "Audit chain   : %s\n", *auditPath)
 	if slackBot != nil {
@@ -405,15 +602,24 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", *listenAddr, *listenAddr, absCA, absCA)
 
-	select {
-	case err := <-errCh:
-		if serr := shutdownAll(); serr != nil {
-			logger.Warn("shutdown completed with errors", "err", serr)
+	reloadSigCh, stopReloadSig := watchReloadSignal()
+	defer stopReloadSig()
+
+	for {
+		select {
+		case err := <-errCh:
+			if serr := shutdownAll(); serr != nil {
+				logger.Warn("shutdown completed with errors", "err", serr)
+			}
+			return err
+		case <-reloadSigCh:
+			if _, _, rerr := reloadPolicy("sighup"); rerr != nil {
+				logger.Error("SIGHUP policy reload failed (keeping previous policy)", "err", rerr)
+			}
+		case <-runCtx.Done():
+			logger.Info("shutting down", "reason", runCtx.Err().Error())
+			return shutdownAll()
 		}
-		return err
-	case <-runCtx.Done():
-		logger.Info("shutting down", "reason", runCtx.Err().Error())
-		return shutdownAll()
 	}
 }
 
@@ -480,26 +686,71 @@ func runCA(args []string) error {
 }
 
 func runPolicy(args []string) error {
-	if len(args) == 0 || args[0] != "check" {
-		return errors.New("usage: wirefuse policy check -c <policy.yaml>")
+	if len(args) == 0 {
+		return errors.New("usage: wirefuse policy <check|reload> [flags]")
 	}
-	fs := flag.NewFlagSet("policy check", flag.ContinueOnError)
-	cfgPath := fs.String("c", "", "path to policy.yaml")
-	if err := fs.Parse(args[1:]); err != nil {
+	switch args[0] {
+	case "check":
+		fs := flag.NewFlagSet("policy check", flag.ContinueOnError)
+		cfgPath := fs.String("c", "", "path to policy.yaml")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *cfgPath == "" {
+			return errors.New("policy check requires -c <policy.yaml>")
+		}
+		cfg, err := policy.LoadFile(*cfgPath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Policy OK: %s (version=%d, unmatched_host=%s, enforcement=%s, approval_mode=%s, services=%d, secrets=%d)\n",
+			*cfgPath, cfg.Version, cfg.Defaults.UnmatchedHost, cfg.Defaults.Enforcement, cfg.Defaults.ApprovalMode, len(cfg.Services), len(cfg.Secrets))
+		for _, s := range cfg.Services {
+			modeTag := ""
+			if s.IsShadow() {
+				modeTag = " [shadow]"
+			}
+			fmt.Printf("  - %s: %s%s methods=%v%s\n", s.Name, s.Host, s.PathPrefix, s.Methods, modeTag)
+		}
+		return nil
+	case "reload":
+		return runPolicyReload(args[1:])
+	default:
+		return errors.New("usage: wirefuse policy <check|reload> [flags]")
+	}
+}
+
+func runPolicyReload(args []string) error {
+	fs := flag.NewFlagSet("policy reload", flag.ContinueOnError)
+	adminURL := fs.String("admin", "http://127.0.0.1:8081", "admin API base URL")
+	token := fs.String("token", os.Getenv("WIREFUSE_ADMIN_TOKEN"), "admin bearer token")
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *cfgPath == "" {
-		return errors.New("policy check requires -c <policy.yaml>")
-	}
-	cfg, err := policy.LoadFile(*cfgPath)
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(*adminURL, "/")+"/v1/policy/reload", nil)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Policy OK: %s (version=%d, unmatched_host=%s, approval_mode=%s, services=%d, secrets=%d)\n",
-		*cfgPath, cfg.Version, cfg.Defaults.UnmatchedHost, cfg.Defaults.ApprovalMode, len(cfg.Services), len(cfg.Secrets))
-	for _, s := range cfg.Services {
-		fmt.Printf("  - %s: %s%s methods=%v\n", s.Name, s.Host, s.PathPrefix, s.Methods)
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
 	}
+	cliClient := newCLIHTTPClient()
+	resp, err := cliClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+		cliClient.CloseIdleConnections()
+	}()
+	body, err := readBoundedCLIResponse(resp.Body, 4<<20)
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Println(strings.TrimSpace(string(body)))
 	return nil
 }
 

@@ -248,6 +248,22 @@ Verify the SHA-256 audit log offline at any time:
 ./bin/wirefuse audit verify .wirefuse/audit.jsonl
 ```
 
+### 6. Zero-Risk Production Operations (`v0.2.0`)
+
+- **Shadow Mode (Dry-Run)**: Add `enforcement: shadow` to any service (or `defaults.enforcement: shadow`) to observe real traffic without blocking. WireFuse still injects secrets, runs 5-layer response redaction, enforces `unmatched_host: deny` and HTTPS, records `shadow_would_decision` / `shadow_would_reason` in `audit.jsonl`, emits `X-WireFuse-Shadow-Would-*` headers, and exports `wirefuse_shadow_would_total` metrics—without polluting enforced spend caps.
+- **Zero-Downtime Policy Hot Reload**: Edit `policy.yaml` and reload atomically with zero dropped connections (validation, secret loading, or audit failure automatically preserves the previous policy):
+  ```bash
+  # Via CLI / Admin API (Linux, macOS, Windows):
+  ./bin/wirefuse policy reload --token <admin-token>
+
+  # Or via SIGHUP (Linux / macOS):
+  kill -HUP $(pidof wirefuse)
+  ```
+- **Zero-Dependency Observability (Admin Listener)**:
+  - `GET /healthz` — process liveness probe (`200 OK`)
+  - `GET /readyz` — fail-closed readiness probe (`503` if spend ledger or audit chain enters broken state)
+  - `GET /metrics` — Prometheus Text Exposition Format (`wirefuse_requests_total`, `wirefuse_shadow_would_total`, `wirefuse_daily_spend_minor`, `wirefuse_daily_limit_minor`, `wirefuse_approval_wait_seconds`, `wirefuse_ledger_broken`, `wirefuse_audit_broken`, `wirefuse_policy_reloads_total`)
+
 ---
 
 ## Policy Configuration Example

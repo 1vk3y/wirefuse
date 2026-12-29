@@ -31,26 +31,29 @@ var (
 // Event is one immutable link in WireFuse's tamper-evident JSONL audit log.
 // Raw secret material must NEVER be placed in any field.
 type Event struct {
-	Seq            uint64 `json:"seq"`
-	Timestamp      string `json:"ts"`
-	RequestID      string `json:"request_id,omitempty"`
-	EventType      string `json:"event"`
-	Service        string `json:"service,omitempty"`
-	Method         string `json:"method,omitempty"`
-	Host           string `json:"host,omitempty"`
-	Path           string `json:"path,omitempty"`
-	IntentHash     string `json:"intent_hash,omitempty"`
-	AmountMinor    *int64 `json:"amount_minor,omitempty"`
-	Payee          string `json:"payee,omitempty"`
-	Currency       string `json:"currency,omitempty"`
-	Decision       string `json:"decision"`
-	Reason         string `json:"reason,omitempty"`
-	HTTPStatus     int    `json:"http_status,omitempty"`
-	ApprovalID     string `json:"approval_id,omitempty"`
-	Note           string `json:"note,omitempty"`
-	SecretRedacted bool   `json:"secret_redacted,omitempty"`
-	PrevHash       string `json:"prev_hash"`
-	Hash           string `json:"hash"`
+	Seq                 uint64 `json:"seq"`
+	Timestamp           string `json:"ts"`
+	RequestID           string `json:"request_id,omitempty"`
+	EventType           string `json:"event"`
+	Service             string `json:"service,omitempty"`
+	Method              string `json:"method,omitempty"`
+	Host                string `json:"host,omitempty"`
+	Path                string `json:"path,omitempty"`
+	IntentHash          string `json:"intent_hash,omitempty"`
+	AmountMinor         *int64 `json:"amount_minor,omitempty"`
+	Payee               string `json:"payee,omitempty"`
+	Currency            string `json:"currency,omitempty"`
+	Decision            string `json:"decision"`
+	Reason              string `json:"reason,omitempty"`
+	HTTPStatus          int    `json:"http_status,omitempty"`
+	ApprovalID          string `json:"approval_id,omitempty"`
+	Note                string `json:"note,omitempty"`
+	SecretRedacted      bool   `json:"secret_redacted,omitempty"`
+	Shadow              bool   `json:"shadow,omitempty"`
+	ShadowWouldDecision string `json:"shadow_would_decision,omitempty"`
+	ShadowWouldReason   string `json:"shadow_would_reason,omitempty"`
+	PrevHash            string `json:"prev_hash"`
+	Hash                string `json:"hash"`
 }
 
 // ComputeHash deterministically hashes an Event with its Hash field zeroed.
@@ -234,6 +237,23 @@ func (l *ChainLogger) Head() (uint64, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.lastSeq, l.lastHash
+}
+
+// BrokenErr returns a non-nil error if the audit chain has entered a
+// fail-closed broken or closed state (used by /readyz and /metrics).
+func (l *ChainLogger) BrokenErr() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.brokenErr != nil {
+		return l.brokenErr
+	}
+	if l.closed {
+		return ErrClosed
+	}
+	return nil
 }
 
 // Events returns a snapshot of in-memory events (for memory-only test loggers).
