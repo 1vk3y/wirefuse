@@ -529,11 +529,15 @@ func runListApprovals(args []string) error {
 	if *token != "" {
 		req.Header.Set("Authorization", "Bearer "+*token)
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	cliClient := newCLIHTTPClient()
+	resp, err := cliClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_ = resp.Body.Close()
+		cliClient.CloseIdleConnections()
+	}()
 	body, err := readBoundedCLIResponse(resp.Body, 4<<20)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
@@ -571,11 +575,15 @@ func runApprovalAction(action string, args []string) error {
 	if *token != "" {
 		req.Header.Set("Authorization", "Bearer "+*token)
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	cliClient := newCLIHTTPClient()
+	resp, err := cliClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_ = resp.Body.Close()
+		cliClient.CloseIdleConnections()
+	}()
 	body, err := readBoundedCLIResponse(resp.Body, 4<<20)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
@@ -596,6 +604,13 @@ func readBoundedCLIResponse(r io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("admin API response exceeded %d bytes", maxBytes)
 	}
 	return data, nil
+}
+
+func newCLIHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 }
 
 func randomHex(nBytes int) string {

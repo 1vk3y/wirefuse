@@ -348,13 +348,19 @@ services:
 		})
 	}()
 
-	// Wait until admin API is reachable.
+	// Wait until admin API is reachable (dedicated non-keepalive client avoids
+	// speculative idle StateNew connections delaying http.Server.Shutdown).
+	adminClient := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, adminBase+"/v1/approvals", nil)
 		req.Header.Set("Authorization", "Bearer "+adminToken)
-		resp, err := (&http.Client{Timeout: 200 * time.Millisecond}).Do(req)
+		resp, err := adminClient.Do(req)
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				break
@@ -364,11 +370,12 @@ services:
 	}
 
 	// Verify /ui HTML console is served on admin server.
-	uiResp, err := (&http.Client{Timeout: 2 * time.Second}).Get(adminBase + "/ui")
+	uiResp, err := adminClient.Get(adminBase + "/ui")
 	if err != nil {
 		serveCancel()
 		t.Fatalf("GET /ui: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, uiResp.Body)
 	_ = uiResp.Body.Close()
 	if uiResp.StatusCode != http.StatusOK {
 		serveCancel()
@@ -556,12 +563,17 @@ services:
 	}()
 
 	// Wait until /v1/slack/interactions responds (401 for missing signature proves route is mounted).
+	slackProbe := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	var gotStatus int
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := (&http.Client{Timeout: 200 * time.Millisecond}).Post("http://"+adminAddr+"/v1/slack/interactions", "application/x-www-form-urlencoded", strings.NewReader("payload={}"))
+		resp, err := slackProbe.Post("http://"+adminAddr+"/v1/slack/interactions", "application/x-www-form-urlencoded", strings.NewReader("payload={}"))
 		if err == nil {
 			gotStatus = resp.StatusCode
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			break
 		}
