@@ -2632,3 +2632,242 @@ func TestSlackSocketModeClosingRejectionCountsFailureAndWithholdsACK(t *testing.
 			bot.FailedDecisions(), bot.ClosedRejectedDecisions())
 	}
 }
+
+// TestPostPublishPrimaryCancelRevokesHoldForSecondaryExplicitIDAndAsyncNotify
+// reproduces Codex's remaining S-P1-01 multi-waiter post-publish consumption race:
+// once a hold ticket has transitioned to StatusApproved (published) and the primary
+// requester's context is cancelled BEFORE consumption:
+//  1. A live registered secondary waiter MUST NOT consume the grant (both GOMAXPROCS=1 & 4, with EnableAsyncNotify).
+//  2. An external caller supplying explicit ApprovalID MUST NOT consume the grant.
+//  3. Exactly ONE APPROVAL_CANCELLED audit event is emitted.
+//  4. async-mode normal single-use retries continue to work cleanly.
+func TestPostPublishPrimaryCancelRevokesHoldForSecondaryExplicitIDAndAsyncNotify(t *testing.T) {
+	runPostPublishSecondary := func(t *testing.T, rounds int, procs int) {
+		t.Helper()
+		prev := runtime.GOMAXPROCS(procs)
+		defer runtime.GOMAXPROCS(prev)
+
+		for i := 0; i < rounds; i++ {
+			g := NewGate(time.Minute, "hold", nil)
+			g.EnableAsyncNotify(4, 256)
+
+			var cancelAudits atomic.Int32
+			g.SetAuditSink(func(ev string, _ Ticket) error {
+				if ev == "APPROVAL_CANCELLED" {
+					cancelAudits.Add(1)
+				}
+				return nil
+			})
+
+			intent := fmt.Sprintf("sha256:pp%d_%058d", procs, i)
+			priCtx, priCancel := context.WithCancel(context.Background())
+
+			// Mint hold ticket via Authorize with primary waiter.
+			priDone := make(chan Outcome, 1)
+			go func() {
+				priDone <- g.Authorize(priCtx, Request{RequestID: fmt.Sprintf("pri_%d", i), Service: "bank", IntentHash: intent})
+			}()
+
+			var tkID string
+			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+				if p := g.ListPending(); len(p) == 1 {
+					tkID = p[0].ID
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if tkID == "" {
+				priCancel()
+				g.Close()
+				t.Fatalf("round %d: pending ticket not created", i)
+			}
+
+			// Register live secondary waiter on the same pending hold ticket.
+			secDone := make(chan Outcome, 1)
+			go func() {
+				secDone <- g.Authorize(context.Background(), Request{
+					RequestID:  fmt.Sprintf("sec_%d", i),
+					Service:    "bank",
+					IntentHash: intent,
+					ApprovalID: tkID,
+				})
+			}()
+			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+				g.mu.Lock()
+				n := 0
+				if tk := g.byID[tkID]; tk != nil {
+					n = len(tk.holdWaiters)
+				}
+				g.mu.Unlock()
+				if n == 2 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			// Publish StatusApproved under g.mu AND cancel primaryCtx BEFORE releasing g.mu
+			// so StatusApproved is guaranteed published and unconsumed at the instant primaryCtx cancels,
+			// then let the live secondary waiter race to consume!
+			g.mu.Lock()
+			tk := g.byID[tkID]
+			if !g.transitionPendingLocked(tk, StatusApproved, "ops", g.now().UTC()) {
+				g.mu.Unlock()
+				priCancel()
+				g.Close()
+				t.Fatalf("round %d: failed to publish StatusApproved", i)
+			}
+			priCancel()
+			g.mu.Unlock()
+
+			outSec := <-secDone
+			outPri := <-priDone
+			g.Close()
+
+			if outSec.Approved {
+				t.Fatalf("S-P1-01 REGRESSION (procs=%d round=%d): secondary waiter consumed grant after primary cancelled! %+v", procs, i, outSec)
+			}
+			if outPri.Approved {
+				t.Fatalf("S-P1-01 REGRESSION (procs=%d round=%d): cancelled primary consumed grant! %+v", procs, i, outPri)
+			}
+			if got := cancelAudits.Load(); got != 1 {
+				t.Fatalf("S-P1-01 REGRESSION (procs=%d round=%d): expected strictly 1 APPROVAL_CANCELLED audit, got %d", procs, i, got)
+			}
+		}
+	}
+
+	t.Run("RegisteredSecondary_GOMAXPROCS1_AsyncNotify", func(t *testing.T) {
+		runPostPublishSecondary(t, 50, 1)
+	})
+	t.Run("RegisteredSecondary_GOMAXPROCS4_AsyncNotify", func(t *testing.T) {
+		runPostPublishSecondary(t, 50, 4)
+	})
+
+	t.Run("ExplicitApprovalIDCallerBlockedAfterPublishAndCancel", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			g := NewGate(time.Minute, "hold", nil)
+			var cancelAudits atomic.Int32
+			g.SetAuditSink(func(ev string, _ Ticket) error {
+				if ev == "APPROVAL_CANCELLED" {
+					cancelAudits.Add(1)
+				}
+				return nil
+			})
+
+			intent := fmt.Sprintf("sha256:expid%059d", i)
+			priCtx, priCancel := context.WithCancel(context.Background())
+			priDone := make(chan Outcome, 1)
+			go func() {
+				priDone <- g.Authorize(priCtx, Request{RequestID: fmt.Sprintf("pri_e_%d", i), Service: "bank", IntentHash: intent})
+			}()
+
+			var tkID string
+			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+				if p := g.ListPending(); len(p) == 1 {
+					tkID = p[0].ID
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			// Publish StatusApproved, cancel primaryCtx while holding g.mu, then have an external
+			// caller carrying explicit ApprovalID race to consume!
+			g.mu.Lock()
+			tk := g.byID[tkID]
+			if !g.transitionPendingLocked(tk, StatusApproved, "ops", g.now().UTC()) {
+				g.mu.Unlock()
+				priCancel()
+				g.Close()
+				t.Fatalf("round %d: transition failed", i)
+			}
+			priCancel()
+			g.mu.Unlock()
+
+			extOut := g.Authorize(context.Background(), Request{
+				RequestID:  fmt.Sprintf("ext_%d", i),
+				Service:    "bank",
+				IntentHash: intent,
+				ApprovalID: tkID,
+			})
+			priOut := <-priDone
+			g.Close()
+
+			if extOut.Approved {
+				t.Fatalf("S-P1-01 REGRESSION (round %d): external explicit-ApprovalID caller consumed cancelled hold grant!", i)
+			}
+			if priOut.Approved {
+				t.Fatalf("S-P1-01 REGRESSION (round %d): cancelled primary consumed grant!", i)
+			}
+			if got := cancelAudits.Load(); got != 1 {
+				t.Fatalf("S-P1-01 REGRESSION (round %d): expected strictly 1 APPROVAL_CANCELLED audit, got %d", i, got)
+			}
+		}
+	})
+
+	t.Run("UnregisteredExplicitApprovalIDCannotHijackLiveHoldGrant", func(t *testing.T) {
+		g := NewGate(time.Minute, "hold", nil)
+		defer g.Close()
+		intent := "sha256:nohijack" + strings.Repeat("7", 56)
+
+		// Pause primary waiter under g.mu right after StatusApproved so external caller tests consumeApprovedLocked first.
+		priDone := make(chan Outcome, 1)
+		go func() {
+			priDone <- g.Authorize(context.Background(), Request{RequestID: "pri_live", Service: "bank", IntentHash: intent})
+		}()
+		var tkID string
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			if p := g.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		g.mu.Lock()
+		tk := g.byID[tkID]
+		tk.Status = StatusApproved
+		// Direct check: unregistered waiterID=0 MUST NOT consume a live hold grant!
+		err, _, _ := g.consumeApprovedLocked(tk, "ext_hijacker", 0, g.now().UTC())
+		if !errors.Is(err, ErrGrantExpired) {
+			g.mu.Unlock()
+			t.Fatalf("expected ErrGrantExpired for unregistered external hold consumer, got %v", err)
+		}
+		if tk.Status != StatusApproved {
+			g.mu.Unlock()
+			t.Fatalf("live hold ticket must remain StatusApproved for its primary waiter, got %s", tk.Status)
+		}
+		close(tk.done)
+		g.mu.Unlock()
+
+		priOut := <-priDone
+		if !priOut.Approved || priOut.Ticket.ConsumedByRequestID != "pri_live" {
+			t.Fatalf("expected live primary waiter to consume its own hold grant, got %+v", priOut)
+		}
+	})
+
+	t.Run("AsyncModeSingleUseRetryRemainsIntact", func(t *testing.T) {
+		for i := 0; i < 20; i++ {
+			g := NewGate(time.Minute, "async", nil)
+			intent := fmt.Sprintf("sha256:asyncok%057d", i)
+			o1 := g.Authorize(context.Background(), Request{RequestID: "a1", Service: "bank", IntentHash: intent})
+			if !o1.Pending {
+				t.Fatalf("round %d: expected pending", i)
+			}
+			if _, err := g.Approve(o1.Ticket.ID, "ops"); err != nil {
+				t.Fatalf("round %d: Approve: %v", i, err)
+			}
+			req2 := Request{RequestID: "a2", Service: "bank", IntentHash: intent}
+			if i%2 == 0 {
+				req2.ApprovalID = o1.Ticket.ID
+			}
+			o2 := g.Authorize(context.Background(), req2)
+			if !o2.Approved {
+				t.Fatalf("round %d: expected async retry Approved, got %+v", i, o2)
+			}
+			o3 := g.Authorize(context.Background(), Request{RequestID: "a3", Service: "bank", IntentHash: intent, ApprovalID: o1.Ticket.ID})
+			if o3.Approved || !errors.Is(o3.Err, ErrGrantConsumed) {
+				t.Fatalf("round %d: expected ErrGrantConsumed on replay, got %+v", i, o3)
+			}
+			g.Close()
+		}
+	})
+}

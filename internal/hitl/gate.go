@@ -91,7 +91,8 @@ type Ticket struct {
 	ConsumedByRequestID string     `json:"consumed_by_request_id,omitempty"`
 	Version             uint64     `json:"version,omitempty"`
 
-	mode            string // "hold" or "async"
+	mode            string          // "hold" or "async"
+	primaryCtx      context.Context // immutable primary requester context in hold mode (fixes S-P1-01)
 	done            chan struct{}
 	decideDone      chan struct{} // non-nil while deciding == true; closed when decision attempt finishes
 	waiters         int
@@ -110,6 +111,18 @@ func (t *Ticket) addHoldWaiterLocked(ctx context.Context, primary bool) uint64 {
 	return id
 }
 
+func (t *Ticket) hasHoldWaiterLocked(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	for _, w := range t.holdWaiters {
+		if w.id == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *Ticket) removeHoldWaiterLocked(id uint64) {
 	for i, w := range t.holdWaiters {
 		if w.id == id {
@@ -122,13 +135,19 @@ func (t *Ticket) removeHoldWaiterLocked(id uint64) {
 
 // isHoldCancelledLocked directly inspects live hold-mode waiter contexts under g.mu
 // without waiting for a waiter goroutine to be scheduled (fixes S-P1-01).
-// A hold ticket is non-deliverable if cancelRequested was set, the primary requester
-// cancelled, or no live (uncancelled) hold waiters remain.
+// A hold ticket is non-deliverable if cancelRequested was set, the immutable primary
+// requester context is cancelled, or no live (uncancelled) hold waiters remain.
 func (t *Ticket) isHoldCancelledLocked() bool {
 	if t.mode != "hold" {
 		return false
 	}
-	if t.cancelRequested || len(t.holdWaiters) == 0 {
+	if t.cancelRequested {
+		return true
+	}
+	if t.primaryCtx != nil && t.primaryCtx.Err() != nil {
+		return true
+	}
+	if len(t.holdWaiters) == 0 {
 		return true
 	}
 	live := 0
@@ -478,15 +497,32 @@ func FormatAmountWithCurrency(amountDisplay, currency string) string {
 // consumeApprovedLocked is the SINGLE authoritative grant consumption path.
 // Only the caller that successfully transitions StatusApproved -> StatusConsumed
 // receives nil error and execution ownership (fixes F-P0-01).
+// In hold mode, it also enforces primary-requester liveness and registered-waiter
+// ownership atomically inside the consumption critical section, revoking any
+// Approved hold grant whose primary requester has cancelled and emitting exactly
+// one APPROVAL_CANCELLED audit and listener notification (fixes S-P1-01).
 // If an Approved grant expired before consumption, it transitions to StatusExpired
 // and returns the corresponding APPROVAL_EXPIRED audit and listener snapshot so
 // callers emit them outside g.mu (fixes RC-P1-02).
-func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, now time.Time) (error, *auditEmission, *Ticket) {
+func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, waiterID uint64, now time.Time) (error, *auditEmission, *Ticket) {
 	if t == nil || t.creating {
 		return ErrTicketNotFound, nil, nil
 	}
 	switch t.Status {
 	case StatusApproved:
+		if g.closed {
+			if t.mode == "hold" {
+				t.Status = StatusCancelled
+				t.DecisionNote = "gate shutting down before grant consumption"
+				ts := now
+				t.DecidedAt = &ts
+				t.Version++
+				cp := *t
+				ae := auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp}
+				return ErrGateClosed, &ae, &cp
+			}
+			return ErrGateClosed, nil, nil
+		}
 		if !now.Before(t.ExpiresAt) {
 			t.Status = StatusExpired
 			ts := now
@@ -495,6 +531,27 @@ func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, now time.Time) (er
 			cp := *t
 			ae := auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp}
 			return ErrGrantExpired, &ae, &cp
+		}
+		if t.mode == "hold" {
+			if t.isHoldCancelledLocked() {
+				t.Status = StatusCancelled
+				t.DecisionNote = "primary hold request cancelled before grant consumption"
+				ts := now
+				t.DecidedAt = &ts
+				t.Version++
+				cp := *t
+				ae := auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp}
+				if waiterID != 0 {
+					return context.Canceled, &ae, &cp
+				}
+				return ErrGrantExpired, &ae, &cp
+			}
+			// Hold-mode grants belong strictly to their registered waiting hold callers;
+			// an external caller arriving after approval (even with explicit ApprovalID)
+			// cannot hijack an active hold grant.
+			if waiterID == 0 || !t.hasHoldWaiterLocked(waiterID) {
+				return ErrGrantExpired, nil, nil
+			}
 		}
 		t.Status = StatusConsumed
 		ts := now
@@ -567,7 +624,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				notifyListeners(listeners, expiredTickets)
 				return g.waitForDecision(ctx, t.ID, req.RequestID, waiterID, false, ch, exp)
 			}
-			err, expA, expT := g.consumeApprovedLocked(t, req.RequestID, now)
+			err, expA, expT := g.consumeApprovedLocked(t, req.RequestID, 0, now)
 			if expA != nil {
 				expiredAudits = append(expiredAudits, *expA)
 			}
@@ -592,7 +649,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				continue
 			}
 			if t.Status == StatusApproved {
-				err, expA, expT := g.consumeApprovedLocked(t, req.RequestID, now)
+				err, expA, expT := g.consumeApprovedLocked(t, req.RequestID, 0, now)
 				if expA != nil {
 					expiredAudits = append(expiredAudits, *expA)
 				}
@@ -687,6 +744,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		}
 		var primaryWaiterID uint64
 		if g.mode == "hold" {
+			ticket.primaryCtx = ctx
 			primaryWaiterID = ticket.addHoldWaiterLocked(ctx, true)
 		}
 		ic := &inflightTicketCreate{done: make(chan struct{})}
@@ -783,7 +841,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				notifyListeners(listeners, moreExpTickets)
 				return Outcome{Pending: true, Ticket: latest}
 			}
-			consumeErr, expA, expT := g.consumeApprovedLocked(cur, req.RequestID, nowAfter)
+			consumeErr, expA, expT := g.consumeApprovedLocked(cur, req.RequestID, 0, nowAfter)
 			if expA != nil {
 				moreExpired = append(moreExpired, *expA)
 			}
@@ -973,7 +1031,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, waiterID u
 		g.mu.Unlock()
 		return Outcome{Ticket: cp, Err: ErrApprovalTimeout}
 	}
-	err, expA, expT := g.consumeApprovedLocked(t, reqID, now)
+	err, expA, expT := g.consumeApprovedLocked(t, reqID, waiterID, now)
 	cp := *t
 	sink := g.auditSink
 	listeners := append([]DecisionListener(nil), g.listeners...)

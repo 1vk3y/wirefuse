@@ -1018,3 +1018,182 @@ func TestRealConnectTLSHoldCancelZeroDelayNeverLeavesOrphanGrant(t *testing.T) {
 		t.Fatalf("S-P1-01 REGRESSION: expected 0 unauthorized upstream calls across %d real CONNECT/TLS cancel rounds, got %d", rounds, got)
 	}
 }
+
+// TestProxyExplicitApprovalIDAndSecondaryCannotConsumeCancelledHoldGrant verifies
+// S-P1-01 through the real HTTP proxy pipeline: after a hold primary request cancels,
+// neither an explicit X-WireFuse-Approval-ID request nor a concurrent secondary hold
+// waiter may reach the upstream.
+func TestProxyExplicitApprovalIDAndSecondaryCannotConsumeCancelledHoldGrant(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	cfg := &policy.Config{
+		Version: 1,
+		Defaults: policy.DefaultsConfig{
+			UnmatchedHost: "deny",
+			ApprovalMode:  "hold",
+		},
+		Services: []policy.ServiceRule{
+			{
+				Name:       "bank",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/transfer",
+				Methods:    []string{"POST"},
+				Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000), EscalateAbove: i64(10000)},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	const rounds = 20
+	var totalUpstreamCalls atomic.Int32
+	for i := 0; i < rounds; i++ {
+		st, _ := policy.OpenState("")
+		auditLog, _ := audit.Open("")
+		epCA, _ := ca.NewEphemeral()
+
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var enteredOnce sync.Once
+		serverCanceled := make(chan struct{})
+		var cancelOnce sync.Once
+
+		gate := hitl.NewGate(time.Minute, "hold", hitl.NotifierFunc(func(ctx context.Context, _ hitl.Ticket) error {
+			context.AfterFunc(ctx, func() {
+				cancelOnce.Do(func() { close(serverCanceled) })
+			})
+			return nil
+		}))
+		gate.SetAuditSink(func(ev string, _ hitl.Ticket) error {
+			if ev == "APPROVAL_APPROVED" {
+				enteredOnce.Do(func() { close(auditEntered) })
+				<-releaseAudit
+			}
+			return nil
+		})
+
+		rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			totalUpstreamCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+			}, nil
+		})
+
+		srv := proxy.New("127.0.0.1:0", proxy.Options{
+			CA:                   epCA,
+			Engine:               policy.NewEngine(cfg, st),
+			Gate:                 gate,
+			Audit:                auditLog,
+			AllowPrivateUpstream: true,
+			UpstreamRoundTripper: rt,
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("round %d listen: %v", i, err)
+		}
+		go func() { _ = srv.Serve(ln) }()
+
+		pURL, _ := url.Parse("http://" + ln.Addr().String())
+		client := &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyURL(pURL),
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+			},
+		}
+
+		payload := `{"to":"vendor_new","amount":` + strconv.Itoa(400+i) + `}`
+		req1Ctx, req1Cancel := context.WithCancel(context.Background())
+		req1, _ := http.NewRequestWithContext(req1Ctx, http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+		req1.Header.Set("Content-Type", "application/json")
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			if resp, err := client.Do(req1); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+
+		var tkID string
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if p := gate.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if tkID == "" {
+			req1Cancel()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			t.Fatalf("round %d: pending ticket not created", i)
+		}
+
+		// Secondary live caller joins the exact same pending hold ticket via explicit X-WireFuse-Approval-ID.
+		req2, _ := http.NewRequest(http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set(hitl.ApprovalHeader, tkID)
+		secStatus := make(chan int, 1)
+		go func() {
+			resp, err := client.Do(req2)
+			if err != nil {
+				secStatus <- -1
+				return
+			}
+			_ = resp.Body.Close()
+			secStatus <- resp.StatusCode
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		approveDone := make(chan error, 1)
+		go func() {
+			_, err := gate.Approve(tkID, "ops")
+			approveDone <- err
+		}()
+		<-auditEntered
+
+		req1Cancel()
+		<-serverCanceled
+		close(releaseAudit)
+		<-approveDone
+		<-done1
+
+		st2 := <-secStatus
+		if st2 == http.StatusOK {
+			client.CloseIdleConnections()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			t.Fatalf("S-P1-01 REGRESSION (round %d): secondary hold waiter got HTTP 200 after primary cancelled!", i)
+		}
+
+		// Third request carrying explicit X-WireFuse-Approval-ID MUST also be rejected!
+		req3, _ := http.NewRequest(http.MethodPost, "https://api.bank.test/v1/transfer", strings.NewReader(payload))
+		req3.Header.Set("Content-Type", "application/json")
+		req3.Header.Set(hitl.ApprovalHeader, tkID)
+		resp3, err := client.Do(req3)
+		if err != nil {
+			client.CloseIdleConnections()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			t.Fatalf("round %d req3: %v", i, err)
+		}
+		_ = resp3.Body.Close()
+		if resp3.StatusCode == http.StatusOK {
+			client.CloseIdleConnections()
+			_ = srv.Shutdown(context.Background())
+			gate.Close()
+			t.Fatalf("S-P1-01 REGRESSION (round %d): explicit ApprovalID request got HTTP 200 on cancelled hold ticket!", i)
+		}
+
+		client.CloseIdleConnections()
+		_ = srv.Shutdown(context.Background())
+		gate.Close()
+	}
+
+	if got := totalUpstreamCalls.Load(); got != 0 {
+		t.Fatalf("S-P1-01 REGRESSION: expected 0 upstream calls across %d multi-waiter proxy rounds, got %d", rounds, got)
+	}
+}
