@@ -307,7 +307,7 @@ const approvalUIHTML = `<!DOCTYPE html>
       }
       appendLog(action.toUpperCase() + " " + ticketId + " (status=" + (data.status || action) + ")");
       submittingIds.delete(ticketId);
-      await loadPending();
+      await loadPending(true);
     } catch (err) {
       submittingIds.delete(ticketId);
       showError("Action failed for " + ticketId + ": " + err.message);
@@ -422,19 +422,58 @@ const approvalUIHTML = `<!DOCTYPE html>
     }
   }
 
-  async function loadPending() {
+  let lastAppliedSeq = 0;
+  let pollInFlight = false;
+  let pollTimer = null;
+  let activeController = null;
+
+  function scheduleNextPoll() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (!token) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      loadPending(false);
+    }, 2000);
+  }
+
+  async function loadPending(force) {
     if (!token) {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
       dot.className = "status-dot";
       statusText.textContent = "Enter Admin Bearer Token to connect.";
       return;
     }
+    // Keep strictly one automatic poll request in flight so slow responses (>2s)
+    // are never superseded and dropped by overlapping timers (fixes RC-P2-04).
+    if (pollInFlight && !force) {
+      return;
+    }
+    if (force && activeController) {
+      try { activeController.abort(); } catch (_) {}
+      activeController = null;
+    }
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+
     const seq = ++pollSeq;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeController = controller;
+    pollInFlight = true;
     try {
-      const resp = await fetch("/v1/approvals", {
-        headers: { "Authorization": "Bearer " + token }
-      });
-      if (seq !== pollSeq) return; // Discard stale out-of-order poll responses.
+      const fetchOpts = { headers: { "Authorization": "Bearer " + token } };
+      if (controller) fetchOpts.signal = controller.signal;
+      const resp = await fetch("/v1/approvals", fetchOpts);
+      if (seq <= lastAppliedSeq) return; // Never overwrite a newer applied snapshot.
       if (resp.status === 401) {
+        lastAppliedSeq = seq;
         dot.className = "status-dot err";
         statusText.textContent = "Unauthorized — check Admin Bearer Token.";
         showError("HTTP 401 Unauthorized. Paste the token printed by wirefuse serve.");
@@ -444,17 +483,25 @@ const approvalUIHTML = `<!DOCTYPE html>
         throw new Error("HTTP " + resp.status);
       }
       const data = await resp.json();
-      if (seq !== pollSeq) return;
+      if (seq <= lastAppliedSeq) return;
+      lastAppliedSeq = seq;
       const pending = Array.isArray(data.pending) ? data.pending : [];
       dot.className = "status-dot ok";
       statusText.textContent = "Connected — " + pending.length + " pending ticket(s)";
       showError("");
       renderTickets(pending);
     } catch (err) {
-      if (seq !== pollSeq) return;
+      if (err && err.name === "AbortError") return;
+      if (seq <= lastAppliedSeq) return;
       dot.className = "status-dot err";
       statusText.textContent = "Disconnected";
       showError("Failed to fetch approvals: " + err.message);
+    } finally {
+      if (activeController === controller) {
+        activeController = null;
+        pollInFlight = false;
+      }
+      scheduleNextPoll();
     }
   }
 
@@ -465,17 +512,16 @@ const approvalUIHTML = `<!DOCTYPE html>
     } else {
       sessionStorage.removeItem("wirefuse_admin_token");
     }
-    loadPending();
+    loadPending(true);
   });
-  refreshBtn.addEventListener("click", loadPending);
+  refreshBtn.addEventListener("click", () => loadPending(true));
   tokenInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") connectBtn.click();
   });
 
   if (token) {
-    loadPending();
+    loadPending(true);
   }
-  setInterval(loadPending, 2000);
 })();
 </script>
 </body>

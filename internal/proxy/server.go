@@ -221,7 +221,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	if s.closing.Load() {
-		writeJSONError(w, http.StatusServiceUnavailable, "PROXY_SHUTTING_DOWN", "WireFuse proxy is shutting down", "", nil)
+		s.writeJSONError(w, http.StatusServiceUnavailable, "PROXY_SHUTTING_DOWN", "WireFuse proxy is shutting down", "", nil)
 		return
 	}
 	if r.Method == http.MethodConnect {
@@ -232,7 +232,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.handlePlainForward(w, r)
 		return
 	}
-	writeJSONError(w, http.StatusBadRequest, "INVALID_PROXY_REQUEST", "WireFuse is a forward proxy; configure HTTP_PROXY / HTTPS_PROXY", "", nil)
+	s.writeJSONError(w, http.StatusBadRequest, "INVALID_PROXY_REQUEST", "WireFuse is a forward proxy; configure HTTP_PROXY / HTTPS_PROXY", "", nil)
 }
 
 func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +243,7 @@ func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || host == "" || port < 1 || port > 65535 {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_TARGET", "invalid forward-proxy host or port", "", nil)
+		s.writeJSONError(w, http.StatusBadRequest, "INVALID_TARGET", "invalid forward-proxy host or port", "", nil)
 		return
 	}
 	target := net.JoinHostPort(host, portStr)
@@ -254,13 +254,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	target := r.Host
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "CONNECT target must be host:port", "", nil)
+		s.writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "CONNECT target must be host:port", "", nil)
 		return
 	}
 	host = strings.ToLower(strings.TrimSpace(host))
 	port, err := strconv.Atoi(portStr)
 	if err != nil || host == "" || port < 1 || port > 65535 {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "invalid host or port in CONNECT target", "", nil)
+		s.writeJSONError(w, http.StatusBadRequest, "INVALID_CONNECT_TARGET", "invalid host or port in CONNECT target", "", nil)
 		return
 	}
 	canonicalTarget := net.JoinHostPort(host, portStr)

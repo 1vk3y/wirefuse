@@ -475,3 +475,843 @@ func TestOversizedSingleTicketFieldsBoundedInTelegramAndSlack(t *testing.T) {
 		}
 	}
 }
+
+// TestWebSocketTLSCancelAfterHandshakeNoRace reproduces Codex RC-P1-01 under -race:
+// cancelling context right after TLS handshake finishes on BOTH direct wss://
+// AND HTTPS corporate CONNECT proxies MUST NOT trigger any Go data race.
+func TestWebSocketTLSCancelAfterHandshakeNoRace(t *testing.T) {
+	// Subtest 1: Direct wss:// server completes TLS handshake then stalls HTTP Upgrade.
+	t.Run("WSSUpgradeCancelAfterTLSHandshake", func(t *testing.T) {
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+		defer tlsSrv.Close()
+		tlsCfg := &tls.Config{Certificates: tlsSrv.TLS.Certificates}
+
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		handshakeDone := make(chan struct{}, 32)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					tc := conn.(*tls.Conn)
+					if err := tc.Handshake(); err != nil {
+						return
+					}
+					select {
+					case handshakeDone <- struct{}{}:
+					default:
+					}
+					// Read request bytes then stall Upgrade response so caller cancels.
+					buf := make([]byte, 512)
+					_, _ = conn.Read(buf)
+					time.Sleep(2 * time.Second)
+				}(c)
+			}
+		}()
+
+		wssURL := "wss://" + ln.Addr().String() + "/link"
+		for i := 0; i < 15; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				_, err := dialWebSocket(ctx, wssURL, &tls.Config{InsecureSkipVerify: true}, "")
+				done <- err
+			}()
+			select {
+			case <-handshakeDone:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatalf("iter %d: TLS handshake did not complete", i)
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("iter %d: expected cancellation error", i)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("RC-P1-01 REGRESSION (iter %d): wss dial did not cancel promptly", i)
+			}
+		}
+	})
+
+	// Subtest 2: HTTPS corporate CONNECT proxy completes TLS handshake then stalls CONNECT response.
+	t.Run("HTTPSProxyConnectCancelAfterTLSHandshake", func(t *testing.T) {
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+		defer tlsSrv.Close()
+		tlsCfg := &tls.Config{Certificates: tlsSrv.TLS.Certificates}
+
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		handshakeDone := make(chan struct{}, 32)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					tc := conn.(*tls.Conn)
+					if err := tc.Handshake(); err != nil {
+						return
+					}
+					select {
+					case handshakeDone <- struct{}{}:
+					default:
+					}
+					buf := make([]byte, 512)
+					_, _ = conn.Read(buf)
+					time.Sleep(2 * time.Second)
+				}(c)
+			}
+		}()
+
+		proxyURL := "https://" + ln.Addr().String()
+		for i := 0; i < 15; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				_, err := dialWebSocket(ctx, "ws://example.invalid:80/link", &tls.Config{InsecureSkipVerify: true}, proxyURL)
+				done <- err
+			}()
+			select {
+			case <-handshakeDone:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatalf("iter %d: proxy TLS handshake did not complete", i)
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("iter %d: expected cancellation error", i)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("RC-P1-01 REGRESSION (iter %d): HTTPS proxy CONNECT did not cancel promptly", i)
+			}
+		}
+	})
+}
+
+// TestHoldTimeoutDecisionAuditFailureAndCloseNeverHangs reproduces Codex RC-P1-02:
+// 1. TTL + slow failing decision audit + Gate.Close MUST release hold waiter promptly with waiters=0 (no ListPending needed).
+// 2. TTL + slow failing decision audit (gate open) MUST expire and release hold waiter promptly with APPROVAL_EXPIRED audit.
+// 3. Approved grant consumed past TTL MUST emit APPROVAL_EXPIRED audit and decision listener.
+func TestHoldTimeoutDecisionAuditFailureAndCloseNeverHangs(t *testing.T) {
+	t.Run("TTLAndCloseDuringFailingDecisionAudit", func(t *testing.T) {
+		for iter := 0; iter < 5; iter++ {
+			g := NewGate(60*time.Millisecond, "hold", nil)
+			auditEntered := make(chan struct{})
+			releaseAudit := make(chan struct{})
+			g.SetAuditSink(func(ev string, _ Ticket) error {
+				if ev == "APPROVAL_APPROVED" {
+					close(auditEntered)
+					<-releaseAudit
+					return io.ErrShortWrite
+				}
+				return nil
+			})
+
+			authDone := make(chan Outcome, 1)
+			go func() {
+				authDone <- g.Authorize(context.Background(), Request{
+					RequestID:  fmt.Sprintf("req_hang_%d", iter),
+					Service:    "bank",
+					IntentHash: fmt.Sprintf("sha256:hang%060d", iter),
+				})
+			}()
+
+			var tkID string
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				if p := g.ListPending(); len(p) == 1 {
+					tkID = p[0].ID
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			if tkID == "" {
+				t.Fatalf("iter %d: ticket not created", iter)
+			}
+
+			approveDone := make(chan error, 1)
+			go func() {
+				_, err := g.Approve(tkID, "ops")
+				approveDone <- err
+			}()
+			<-auditEntered
+
+			// Let TTL elapse AND close Gate while APPROVAL_APPROVED audit is blocked.
+			time.Sleep(80 * time.Millisecond)
+			g.Close()
+			close(releaseAudit)
+
+			if err := <-approveDone; !errors.Is(err, ErrAuditFailed) {
+				t.Fatalf("iter %d: expected ErrAuditFailed, got %v", iter, err)
+			}
+
+			// Waiter MUST exit immediately WITHOUT calling ListPending()!
+			select {
+			case out := <-authDone:
+				if out.Approved {
+					t.Fatalf("iter %d: waiter must not be approved after failed audit", iter)
+				}
+			case <-time.After(300 * time.Millisecond):
+				t.Fatalf("RC-P1-02 REGRESSION (iter %d): hold waiter permanently blocked after TTL+Close+audit failure", iter)
+			}
+
+			g.mu.Lock()
+			tk := g.byID[tkID]
+			waiters := 0
+			status := Status("")
+			if tk != nil {
+				waiters = tk.waiters
+				status = tk.Status
+			}
+			g.mu.Unlock()
+			if waiters != 0 || status == StatusPending {
+				t.Fatalf("RC-P1-02 REGRESSION (iter %d): expected waiters=0 and non-pending status, got waiters=%d status=%s", iter, waiters, status)
+			}
+		}
+	})
+
+	t.Run("TTLOnlyDuringFailingDecisionAuditExpiresCleanly", func(t *testing.T) {
+		g := NewGate(60*time.Millisecond, "hold", nil)
+		defer g.Close()
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var evMu sync.Mutex
+		var events []string
+		g.SetAuditSink(func(ev string, _ Ticket) error {
+			if ev == "APPROVAL_APPROVED" {
+				close(auditEntered)
+				<-releaseAudit
+				return io.ErrShortWrite
+			}
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+			return nil
+		})
+
+		authDone := make(chan Outcome, 1)
+		go func() {
+			authDone <- g.Authorize(context.Background(), Request{
+				RequestID:  "req_ttl_fail",
+				Service:    "bank",
+				IntentHash: "sha256:ttlf" + strings.Repeat("0", 60),
+			})
+		}()
+
+		var tkID string
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			if p := g.ListPending(); len(p) == 1 {
+				tkID = p[0].ID
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		go func() { _, _ = g.Approve(tkID, "ops") }()
+		<-auditEntered
+		time.Sleep(80 * time.Millisecond)
+		close(releaseAudit)
+
+		select {
+		case out := <-authDone:
+			if !errors.Is(out.Err, ErrApprovalTimeout) {
+				t.Fatalf("expected ErrApprovalTimeout, got %+v", out)
+			}
+		case <-time.After(300 * time.Millisecond):
+			t.Fatal("RC-P1-02 REGRESSION: hold waiter blocked after TTL + failing audit")
+		}
+		evMu.Lock()
+		joined := strings.Join(events, ",")
+		evMu.Unlock()
+		if !strings.Contains(joined, "APPROVAL_EXPIRED") {
+			t.Fatalf("expected APPROVAL_EXPIRED audit, got %v", events)
+		}
+	})
+
+	t.Run("ConsumeExpiredApprovedEmitsAuditAndListener", func(t *testing.T) {
+		now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		g := NewGate(time.Minute, "async", nil)
+		g.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		var evMu sync.Mutex
+		var audits []string
+		var listenerStatuses []Status
+		g.SetAuditSink(func(ev string, _ Ticket) error {
+			evMu.Lock()
+			audits = append(audits, ev)
+			evMu.Unlock()
+			return nil
+		})
+		g.AddDecisionListener(func(tk Ticket) {
+			evMu.Lock()
+			listenerStatuses = append(listenerStatuses, tk.Status)
+			evMu.Unlock()
+		})
+
+		intent := "sha256:expc" + strings.Repeat("0", 60)
+		o1 := g.Authorize(context.Background(), Request{Service: "bank", IntentHash: intent})
+		if _, err := g.Approve(o1.Ticket.ID, "ops"); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		// Advance clock past TTL without calling ListPending first, then consume directly via ApprovalID.
+		nowMu.Lock()
+		now = now.Add(2 * time.Minute)
+		nowMu.Unlock()
+
+		o2 := g.Authorize(context.Background(), Request{Service: "bank", IntentHash: intent, ApprovalID: o1.Ticket.ID})
+		if !errors.Is(o2.Err, ErrGrantExpired) {
+			t.Fatalf("expected ErrGrantExpired, got %+v", o2)
+		}
+		evMu.Lock()
+		auditStr := strings.Join(audits, ",")
+		gotListeners := append([]Status(nil), listenerStatuses...)
+		evMu.Unlock()
+		if !strings.Contains(auditStr, "APPROVAL_EXPIRED") {
+			t.Fatalf("RC-P1-02 REGRESSION: expired approved consumption did not emit APPROVAL_EXPIRED audit: %v", audits)
+		}
+		foundExpiredListener := false
+		for _, st := range gotListeners {
+			if st == StatusExpired {
+				foundExpiredListener = true
+			}
+		}
+		if !foundExpiredListener {
+			t.Fatalf("RC-P1-02 REGRESSION: expired approved consumption did not notify listeners: %v", gotListeners)
+		}
+	})
+}
+
+// TestConcurrentAuthorizeSameIntentDeduplicatesCreation reproduces Codex RC-P2-01:
+// concurrent Authorize calls for the exact same IntentHash while APPROVAL_CREATED
+// audit is still in flight MUST emit strictly 1 APPROVAL_CREATED audit and publish
+// strictly 1 Pending ticket with the same ID.
+func TestConcurrentAuthorizeSameIntentDeduplicatesCreation(t *testing.T) {
+	const workers = 5
+	intent := "sha256:dedup" + strings.Repeat("0", 59)
+
+	var createdCount atomic.Int32
+	createEntered := make(chan struct{})
+	releaseCreate := make(chan struct{})
+
+	g := NewGate(time.Minute, "async", nil)
+	defer g.Close()
+	g.SetAuditSink(func(ev string, _ Ticket) error {
+		if ev == "APPROVAL_CREATED" {
+			if createdCount.Add(1) == 1 {
+				close(createEntered)
+				<-releaseCreate
+			}
+		}
+		return nil
+	})
+
+	outcomes := make([]Outcome, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	go func() {
+		defer wg.Done()
+		outcomes[0] = g.Authorize(context.Background(), Request{RequestID: "req_0", Service: "bank", IntentHash: intent})
+	}()
+	<-createEntered
+	for i := 1; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			outcomes[i] = g.Authorize(context.Background(), Request{RequestID: fmt.Sprintf("req_%d", i), Service: "bank", IntentHash: intent})
+		}()
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(releaseCreate)
+	wg.Wait()
+
+	if got := createdCount.Load(); got != 1 {
+		t.Fatalf("RC-P2-01 REGRESSION: expected strictly 1 APPROVAL_CREATED audit, got %d", got)
+	}
+	pending := g.ListPending()
+	if len(pending) != 1 {
+		t.Fatalf("RC-P2-01 REGRESSION: expected strictly 1 pending ticket, got %d", len(pending))
+	}
+	wantID := pending[0].ID
+	for i, o := range outcomes {
+		if !o.Pending || o.Ticket.ID != wantID {
+			t.Fatalf("RC-P2-01 REGRESSION: caller %d got %+v, want pending ticket %s", i, o, wantID)
+		}
+	}
+}
+
+// TestTelegramDefersNotifyUntilReadyAndFlushesOnlyStillPending reproduces Codex RC-P1-03:
+// before startup DrainOldUpdatesOnStart completes, TelegramBot.Notify MUST NOT send
+// interactive cards (avoiding lost button clicks). Once Ready(), only still-pending
+// tickets are flushed and post-ready button clicks succeed.
+func TestTelegramDefersNotifyUntilReadyAndFlushesOnlyStillPending(t *testing.T) {
+	const botToken = "77777:READY_DEFER_TOKEN"
+	const chatID int64 = 9001
+
+	blockDrain := make(chan struct{})
+	var drainEnteredOnce sync.Once
+	drainEntered := make(chan struct{})
+
+	var mu sync.Mutex
+	var sentTexts []string
+	var pendingUpdates []tgUpdate
+	var drainDone bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			offset := int64(0)
+			if v, ok := body["offset"].(float64); ok {
+				offset = int64(v)
+			}
+			if offset == -1 {
+				drainEnteredOnce.Do(func() { close(drainEntered) })
+				<-blockDrain
+				mu.Lock()
+				drainDone = true
+				mu.Unlock()
+				// Return stale update_id=153 so next poll starts at offset 154.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":     true,
+					"result": []tgUpdate{{UpdateID: 153}},
+				})
+				return
+			}
+			mu.Lock()
+			var matched []tgUpdate
+			for _, u := range pendingUpdates {
+				if u.UpdateID >= offset {
+					matched = append(matched, u)
+				}
+			}
+			pendingUpdates = nil
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": matched})
+
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			mu.Lock()
+			txt, _ := body["text"].(string)
+			sentTexts = append(sentTexts, txt)
+			msgID := int64(len(sentTexts) + 10)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": msgID}})
+
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		}
+	}))
+	defer srv.Close()
+
+	gate := NewGate(time.Minute, "async", nil)
+	defer gate.Close()
+	bot, err := NewTelegramBot(gate, TelegramConfig{
+		Token:                  botToken,
+		AllowedChatIDs:         []int64{chatID},
+		BaseURL:                srv.URL,
+		PollTimeout:            50 * time.Millisecond,
+		DrainOldUpdatesOnStart: true,
+		HTTPClient:             srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramBot: %v", err)
+	}
+	defer bot.Close()
+	gate.SetNotifier(bot)
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- bot.Run(runCtx) }()
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+
+	<-drainEntered
+
+	// Create 2 tickets while Telegram startup drain is STILL blocked.
+	oKeep := gate.Authorize(context.Background(), Request{
+		Service: "bank", Method: "POST", Host: "api.bank.test:443", Path: "/v1/transfer",
+		IntentHash: "sha256:keep" + strings.Repeat("1", 60), AmountDisplay: "250.00", Currency: "USD",
+	})
+	oDrop := gate.Authorize(context.Background(), Request{
+		Service: "bank", Method: "POST", Host: "api.bank.test:443", Path: "/v1/transfer",
+		IntentHash: "sha256:drop" + strings.Repeat("2", 60), AmountDisplay: "350.00", Currency: "USD",
+	})
+
+	// BEFORE Ready(): ZERO Telegram cards may be sent!
+	mu.Lock()
+	preReadyCount := len(sentTexts)
+	mu.Unlock()
+	if preReadyCount != 0 {
+		t.Fatalf("RC-P1-03 REGRESSION: sent %d interactive cards BEFORE Telegram Ready()", preReadyCount)
+	}
+
+	// Operator denies oDrop via CLI/Web UI while Telegram is still starting up -> MUST NOT be sent after Ready()!
+	if _, err := gate.Deny(oDrop.Ticket.ID, "cli-before-ready"); err != nil {
+		t.Fatalf("Deny oDrop: %v", err)
+	}
+
+	// Unblock startup drain and wait for Ready() + deferred flush.
+	close(blockDrain)
+	select {
+	case <-bot.Ready():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Telegram bot did not become Ready after drain unblocked")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(sentTexts)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	mu.Lock()
+	gotSent := append([]string(nil), sentTexts...)
+	wasDrained := drainDone
+	mu.Unlock()
+	if !wasDrained || len(gotSent) != 1 || !strings.Contains(gotSent[0], oKeep.Ticket.ID) || strings.Contains(gotSent[0], oDrop.Ticket.ID) {
+		t.Fatalf("RC-P1-03 REGRESSION: expected only oKeep (%s) sent after Ready, got %d msgs: %v", oKeep.Ticket.ID, len(gotSent), gotSent)
+	}
+
+	// Now operator clicks Approve on oKeep with update_id=154 (> drained 153) -> MUST succeed!
+	mu.Lock()
+	pendingUpdates = append(pendingUpdates, tgUpdate{
+		UpdateID: 154,
+		CallbackQuery: &tgCallbackQuery{
+			ID:      "cb_post_ready",
+			From:    &tgUser{ID: 55, Username: "cfo"},
+			Message: &tgMessage{MessageID: 11, Chat: tgChat{ID: chatID}},
+			Data:    fmt.Sprintf("wf:approve:%s:%s", oKeep.Ticket.ID, intentShortTag(oKeep.Ticket.IntentHash)),
+		},
+	})
+	mu.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tk, ok := gate.Get(oKeep.Ticket.ID); ok && tk.Status == StatusApproved {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tk, _ := gate.Get(oKeep.Ticket.ID)
+	t.Fatalf("RC-P1-03 REGRESSION: post-ready button click did not approve ticket; status=%s", tk.Status)
+}
+
+// TestSlackSlowAuditHTTPACKUnderBudgetAndAuditBeforePublish reproduces Codex RC-P1-04:
+// when APPROVAL_APPROVED audit takes 600ms (> HTTPACKBudget), Slack InteractionHandler
+// MUST return HTTP 200 within budget WITHOUT publishing Approved early, remain idempotent
+// on duplicate clicks, and publish Approved once audit completes.
+func TestSlackSlowAuditHTTPACKUnderBudgetAndAuditBeforePublish(t *testing.T) {
+	const secret = "slack_slow_audit_secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"channel":"C_OPS","ts":"1.1"}`))
+	}))
+	defer srv.Close()
+
+	auditEntered := make(chan struct{})
+	releaseAudit := make(chan struct{})
+	gate := NewGate(time.Minute, "async", nil)
+	defer gate.Close()
+	gate.SetAuditSink(func(ev string, _ Ticket) error {
+		if ev == "APPROVAL_APPROVED" {
+			close(auditEntered)
+			<-releaseAudit
+		}
+		return nil
+	})
+
+	bot, err := NewSlackBot(gate, SlackConfig{
+		BotToken:          "xoxb-SLOW-AUDIT",
+		SigningSecret:     secret,
+		AllowedChannelIDs: []string{"C_OPS"},
+		APIBaseURL:        srv.URL,
+		HTTPACKBudget:     120 * time.Millisecond,
+		HTTPClient:        srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewSlackBot: %v", err)
+	}
+	defer bot.Close()
+
+	out := gate.Authorize(context.Background(), Request{
+		Service:    "bank",
+		IntentHash: "sha256:slck" + strings.Repeat("9", 60),
+	})
+	cbSrv := httptest.NewServer(bot.InteractionHandler())
+	defer cbSrv.Close()
+
+	sendClick := func() (*http.Response, time.Duration, string) {
+		payloadJSON, _ := json.Marshal(map[string]any{
+			"type":    "block_actions",
+			"user":    map[string]any{"id": "U_CFO", "username": "cfo"},
+			"channel": map[string]any{"id": "C_OPS"},
+			"actions": []map[string]any{{
+				"action_id": "wirefuse_approve",
+				"value":     "wf:approve:" + out.Ticket.ID + ":" + intentShortTag(out.Ticket.IntentHash),
+			}},
+		})
+		formBody := url.Values{"payload": {string(payloadJSON)}}.Encode()
+		tsStr := strconv.FormatInt(time.Now().Unix(), 10)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte("v0:" + tsStr + ":" + formBody))
+		sig := "v0=" + hex.EncodeToString(mac.Sum(nil))
+
+		req, _ := http.NewRequest(http.MethodPost, cbSrv.URL, strings.NewReader(formBody))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Slack-Request-Timestamp", tsStr)
+		req.Header.Set("X-Slack-Signature", sig)
+
+		start := time.Now()
+		resp, err := http.DefaultClient.Do(req)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("post click: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, elapsed, string(b)
+	}
+
+	resp1, elapsed1, body1 := sendClick()
+	if resp1.StatusCode != http.StatusOK || elapsed1 > 400*time.Millisecond {
+		t.Fatalf("RC-P1-04 REGRESSION: Slack HTTP ACK blocked on slow audit: status=%d elapsed=%v body=%s", resp1.StatusCode, elapsed1, body1)
+	}
+	<-auditEntered
+
+	// CRITICAL: Audit has NOT completed yet -> ticket MUST STILL be StatusPending!
+	if tk, ok := gate.Get(out.Ticket.ID); !ok || tk.Status != StatusPending {
+		t.Fatalf("RC-P1-04 REGRESSION: ticket published before audit completed! status=%s", tk.Status)
+	}
+
+	// Duplicate click while first decision audit is still in flight -> fast idempotent 200 in_progress!
+	resp2, elapsed2, body2 := sendClick()
+	if resp2.StatusCode != http.StatusOK || elapsed2 > 100*time.Millisecond || !strings.Contains(body2, "in_progress") {
+		t.Fatalf("RC-P1-04 REGRESSION: duplicate click not handled idempotently: status=%d elapsed=%v body=%s", resp2.StatusCode, elapsed2, body2)
+	}
+
+	// Release slow audit -> background worker completes Approve cleanly!
+	close(releaseAudit)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tk, ok := gate.Get(out.Ticket.ID); ok && tk.Status == StatusApproved {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tk, _ := gate.Get(out.Ticket.ID)
+	t.Fatalf("RC-P1-04 REGRESSION: ticket did not become approved after audit finished: status=%s", tk.Status)
+}
+
+// TestCardSyncPersistentFailureDoesNotExceedFourAttempts reproduces Codex RC-P2-03:
+// when chat.update / editMessageText persistently fails after a bot button click,
+// total update attempts MUST NOT exceed 4 (1 initial + 3 retries), never 8.
+func TestCardSyncPersistentFailureDoesNotExceedFourAttempts(t *testing.T) {
+	t.Run("SlackCardRetryBudgetCappedAt4", func(t *testing.T) {
+		var updateCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/chat.postMessage":
+				_, _ = w.Write([]byte(`{"ok":true,"channel":"C_OPS","ts":"1.1"}`))
+			case "/chat.update":
+				updateCalls.Add(1)
+				_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+			}
+		}))
+		defer srv.Close()
+
+		gate := NewGate(time.Minute, "async", nil)
+		defer gate.Close()
+		bot, err := NewSlackBot(gate, SlackConfig{
+			BotToken:          "xoxb-CAP4",
+			SigningSecret:     "sec_cap4",
+			AllowedChannelIDs: []string{"C_OPS"},
+			APIBaseURL:        srv.URL,
+			HTTPClient:        srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewSlackBot: %v", err)
+		}
+		defer bot.Close()
+		gate.SetNotifier(bot)
+
+		out := gate.Authorize(context.Background(), Request{
+			Service:    "bank",
+			IntentHash: "sha256:cap4" + strings.Repeat("a", 60),
+		})
+		payloadJSON, _ := json.Marshal(map[string]any{
+			"type":    "block_actions",
+			"user":    map[string]any{"id": "U1", "username": "ops"},
+			"channel": map[string]any{"id": "C_OPS"},
+			"actions": []map[string]any{{
+				"action_id": "wirefuse_approve",
+				"value":     "wf:approve:" + out.Ticket.ID + ":" + intentShortTag(out.Ticket.IntentHash),
+			}},
+		})
+		bot.dispatchInteractiveAsync(payloadJSON)
+
+		// 150ms + 300ms + 600ms = 1.05s total retry window; wait 1.5s to ensure no extra retries fire.
+		time.Sleep(1500 * time.Millisecond)
+		bot.Close()
+		if got := updateCalls.Load(); got != 4 {
+			t.Fatalf("RC-P2-03 REGRESSION (Slack): expected exactly 4 chat.update attempts (1+3 retries), got %d", got)
+		}
+	})
+
+	t.Run("TelegramCardRetryBudgetCappedAt4", func(t *testing.T) {
+		var editCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
+			case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+				editCalls.Add(1)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests"}`))
+			default:
+				_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+			}
+		}))
+		defer srv.Close()
+
+		gate := NewGate(time.Minute, "async", nil)
+		defer gate.Close()
+		bot, err := NewTelegramBot(gate, TelegramConfig{
+			Token:          "88888:CAP4_TG",
+			AllowedChatIDs: []int64{1001},
+			BaseURL:        srv.URL,
+			HTTPClient:     srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewTelegramBot: %v", err)
+		}
+		defer bot.Close()
+		gate.SetNotifier(bot)
+
+		out := gate.Authorize(context.Background(), Request{
+			Service:    "bank",
+			IntentHash: "sha256:tgc4" + strings.Repeat("b", 60),
+		})
+		bot.handleCallbackQuery(context.Background(), &tgCallbackQuery{
+			ID:      "cb_cap4",
+			From:    &tgUser{ID: 77, Username: "ops"},
+			Message: &tgMessage{MessageID: 42, Chat: tgChat{ID: 1001}},
+			Data:    fmt.Sprintf("wf:approve:%s:%s", out.Ticket.ID, intentShortTag(out.Ticket.IntentHash)),
+		})
+
+		time.Sleep(1500 * time.Millisecond)
+		bot.Close()
+		if got := editCalls.Load(); got != 4 {
+			t.Fatalf("RC-P2-03 REGRESSION (Telegram): expected exactly 4 editMessageText attempts (1+3 retries), got %d", got)
+		}
+	})
+}
+
+// TestOversizedCurrencyMethodAndFallbackPreserveAmountAndBounds reproduces Codex RC-P2-05
+// and verifies RC-P2-04 Web UI single-in-flight sequential polling contract.
+func TestOversizedCurrencyMethodAndFallbackPreserveAmountAndBounds(t *testing.T) {
+	adversarial := Ticket{
+		ID:            "apr_adv_" + strings.Repeat("x", 100),
+		Service:       strings.Repeat("<svc&>", 300),
+		Method:        strings.Repeat("CUSTOM_METHOD_", 40),
+		Host:          strings.Repeat("host&<>.", 200),
+		Path:          "/" + strings.Repeat("p<a>&/", 800),
+		IntentHash:    "sha256:" + strings.Repeat("c", 64),
+		AmountDisplay: "121.45",
+		Currency:      strings.Repeat("MEGA_CURRENCY_", 100),
+		Payee:         strings.Repeat("<payee&>", 300),
+		Reason:        strings.Repeat("<reason&> ", 500),
+		ExpiresAt:     time.Now().Add(5 * time.Minute),
+	}
+
+	// 1. FormatAmountWithCurrency MUST ALWAYS preserve the actual numeric amount!
+	formattedAmt := FormatAmountWithCurrency(adversarial.AmountDisplay, adversarial.Currency)
+	if !strings.Contains(formattedAmt, "121.45") {
+		t.Fatalf("RC-P2-05 REGRESSION: FormatAmountWithCurrency hid actual amount: %q", formattedAmt)
+	}
+
+	// 2. Telegram card and /pending pages MUST preserve "121.45" and stay strictly <= 4096 chars!
+	tgCard := formatTicketCard(adversarial)
+	if !strings.Contains(tgCard, "121.45") {
+		t.Fatalf("RC-P2-05 REGRESSION: Telegram card hid amount 121.45")
+	}
+	if len([]rune(tgCard)) > 4096 || len(tgCard) > 4096 {
+		t.Fatalf("RC-P2-05 REGRESSION: Telegram card exceeded 4096 chars (bytes=%d runes=%d)", len(tgCard), len([]rune(tgCard)))
+	}
+	for i, page := range paginatePendingTelegram([]Ticket{adversarial}) {
+		if !strings.Contains(page, "121.45") {
+			t.Fatalf("RC-P2-05 REGRESSION: Telegram /pending page %d hid amount 121.45", i)
+		}
+		if len([]rune(page)) > 4096 || len(page) > 4096 {
+			t.Fatalf("RC-P2-05 REGRESSION: Telegram /pending page %d exceeded 4096 chars (bytes=%d)", i, len(page))
+		}
+	}
+
+	// 3. Slack fallback text and Block Kit sections MUST preserve "121.45" and obey Slack limits!
+	fallback := buildSlackFallbackText(adversarial)
+	if !strings.Contains(fallback, "121.45") || len([]rune(fallback)) > maxSlackFallbackRunes {
+		t.Fatalf("RC-P2-05 REGRESSION: Slack fallback invalid (len=%d): %q", len([]rune(fallback)), fallback)
+	}
+	foundAmtBlock := false
+	for _, b := range buildSlackTicketBlocks(adversarial, "") {
+		if fields, ok := b["fields"].([]map[string]any); ok {
+			for _, f := range fields {
+				txt, _ := f["text"].(string)
+				if len([]rune(txt)) > maxSlackSectionRunes {
+					t.Fatalf("RC-P2-05 REGRESSION: Slack section field exceeded 2000 runes (%d)", len([]rune(txt)))
+				}
+				if strings.Contains(txt, "121.45") {
+					foundAmtBlock = true
+				}
+			}
+		}
+		if txtObj, ok := b["text"].(map[string]any); ok {
+			txt, _ := txtObj["text"].(string)
+			if len([]rune(txt)) > maxSlackSectionRunes {
+				t.Fatalf("RC-P2-05 REGRESSION: Slack section text exceeded 2000 runes (%d)", len([]rune(txt)))
+			}
+		}
+	}
+	if !foundAmtBlock {
+		t.Fatal("RC-P2-05 REGRESSION: Slack Block Kit card hid actual amount 121.45")
+	}
+
+	// 4. Web UI must use sequential single-in-flight setTimeout polling instead of overlapping setInterval (RC-P2-04).
+	if strings.Contains(approvalUIHTML, "setInterval(loadPending") {
+		t.Fatal("RC-P2-04 REGRESSION: Web UI still uses overlapping setInterval polling")
+	}
+	if !strings.Contains(approvalUIHTML, "lastAppliedSeq") || !strings.Contains(approvalUIHTML, "scheduleNextPoll") {
+		t.Fatal("RC-P2-04 REGRESSION: Web UI missing single-in-flight sequential polling safeguards")
+	}
+}

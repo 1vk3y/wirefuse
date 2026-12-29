@@ -177,20 +177,24 @@ func TestStatePersistenceFailureDoesNotDivergeMemoryAndSurvivesRestart(t *testin
 		t.Fatalf("expected 3rd velocity request to be rate-limited after restart, got ok=%v err=%v", ok, err)
 	}
 
-	// Simulate persistence failure by pointing statePath to a non-existent nested read-only dir.
-	roDir := filepath.Join(dir, "readonly")
-	if err := os.Mkdir(roDir, 0o500); err != nil {
-		t.Fatalf("mkdir ro: %v", err)
+	// Simulate cross-platform persistence failure (works on Unix AND Windows without
+	// relying on POSIX chmod semantics) by placing a regular file where the parent
+	// directory of state.json would be (fixes RC-P2-06).
+	blockerFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("block"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
 	}
-	defer func() { _ = os.Chmod(roDir, 0o700) }()
 
-	st2.path = filepath.Join(roDir, "state.json")
+	st2.path = filepath.Join(blockerFile, "state.json")
 	before := st2.DailySpendSnapshot("bank")
 	if _, _, ok, err := st2.ReserveDailySpend("bank", "req_fail", 500, 5000); err == nil || ok {
-		t.Fatalf("expected persistence error on read-only dir, got ok=%v err=%v", ok, err)
+		t.Fatalf("expected persistence error on file-blocked dir, got ok=%v err=%v", ok, err)
 	}
 	if after := st2.DailySpendSnapshot("bank"); after != before {
 		t.Fatalf("memory diverged from disk on persistence failure: before=%d after=%d", before, after)
+	}
+	if st2.BrokenErr() == nil {
+		t.Fatal("RC-P0-01 REGRESSION: ReserveDailySpend persistence failure did not set BrokenErr()")
 	}
 }
 
@@ -471,7 +475,8 @@ func TestBrokenLedgerHaltsAllSensitiveServicesIncludingWithoutDailyLimit(t *test
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	st, err := OpenState(filepath.Join(stateDir, "state.json"))
+	statePath := filepath.Join(stateDir, "state.json")
+	st, err := OpenState(statePath)
 	if err != nil {
 		t.Fatalf("OpenState: %v", err)
 	}
@@ -485,21 +490,24 @@ func TestBrokenLedgerHaltsAllSensitiveServicesIncludingWithoutDailyLimit(t *test
 		t.Fatalf("MarkDispatched: %v", err)
 	}
 
-	// Simulate real filesystem failure during MarkCommitted!
-	if err := os.Chmod(stateDir, 0o500); err != nil {
-		t.Fatalf("chmod ro: %v", err)
+	// Simulate cross-platform real filesystem failure during MarkCommitted by
+	// replacing state.json with a non-empty directory so os.Rename fails on Unix & Windows (RC-P2-06).
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove state.json: %v", err)
 	}
-	defer func() { _ = os.Chmod(stateDir, 0o700) }()
+	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
 
 	if err := st.MarkCommitted("daily-capped", resID); err == nil {
-		t.Fatal("expected MarkCommitted to fail on read-only state dir")
+		t.Fatal("expected MarkCommitted to fail when state.json target is a non-empty directory")
 	}
 	if st.BrokenErr() == nil {
 		t.Fatal("F-P0-02 REGRESSION: real filesystem MarkCommitted failure did NOT set BrokenErr()")
 	}
 
-	// Restore dir permissions -> store MUST STAY fail-closed broken until explicit recovery/restart!
-	_ = os.Chmod(stateDir, 0o700)
+	// Restore target path -> store MUST STAY fail-closed broken until explicit recovery/restart!
+	_ = os.RemoveAll(statePath)
 	eng := NewEngine(cfg, st)
 	resSingle := eng.EvaluateRequest(EvalInput{
 		Method: "POST", Host: "api.bank.test", Port: 443, UseTLS: true,
@@ -507,5 +515,142 @@ func TestBrokenLedgerHaltsAllSensitiveServicesIncludingWithoutDailyLimit(t *test
 	})
 	if resSingle.Decision != DecisionDeny || resSingle.ReasonCode != "STATE_PERSISTENCE_ERROR" || !resSingle.StateError {
 		t.Fatalf("F-P0-02 REGRESSION: service without daily_limit was allowed while ledger was broken: %+v", resSingle)
+	}
+}
+
+// TestAllSixLedgerPathsLockBrokenStateOnPersistenceFailure verifies Codex RC-P0-01:
+// ANY real persistence failure across all 6 ledger mutation paths (velocity,
+// reserve, dispatch, commit, unknown, release) MUST lock StateStore into
+// ErrStateBroken so subsequent sensitive services WITHOUT daily_limit/velocity
+// are strictly denied.
+func TestAllSixLedgerPathsLockBrokenStateOnPersistenceFailure(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	cfg := &Config{
+		Version: 1,
+		Services: []ServiceRule{
+			{
+				Name:       "single-limit-only",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/single",
+				Methods:    []string{"POST"},
+				Extract:    &ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:      GuardrailRules{AutoAllowMax: i64(10000)},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	breakStatePath := func(t *testing.T, statePath string) {
+		t.Helper()
+		_ = os.Remove(statePath)
+		if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700); err != nil {
+			t.Fatalf("mkdir blocker: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		run  func(t *testing.T, st *StateStore, statePath string) error
+	}{
+		{
+			name: "CheckAndRecordVelocity",
+			run: func(t *testing.T, st *StateStore, statePath string) error {
+				breakStatePath(t, statePath)
+				_, err := st.CheckAndRecordVelocity("svc", 5)
+				return err
+			},
+		},
+		{
+			name: "ReserveDailySpend",
+			run: func(t *testing.T, st *StateStore, statePath string) error {
+				breakStatePath(t, statePath)
+				_, _, _, err := st.ReserveDailySpend("svc", "req_1", 1000, 50000)
+				return err
+			},
+		},
+		{
+			name: "MarkDispatched",
+			run: func(t *testing.T, st *StateStore, statePath string) error {
+				resID, _, ok, err := st.ReserveDailySpend("svc", "req_1", 1000, 50000)
+				if err != nil || !ok {
+					t.Fatalf("setup reserve: ok=%v err=%v", ok, err)
+				}
+				breakStatePath(t, statePath)
+				return st.MarkDispatched("svc", resID)
+			},
+		},
+		{
+			name: "MarkCommitted",
+			run: func(t *testing.T, st *StateStore, statePath string) error {
+				resID, _, ok, err := st.ReserveDailySpend("svc", "req_1", 1000, 50000)
+				if err != nil || !ok {
+					t.Fatalf("setup reserve: ok=%v err=%v", ok, err)
+				}
+				if err := st.MarkDispatched("svc", resID); err != nil {
+					t.Fatalf("setup dispatch: %v", err)
+				}
+				breakStatePath(t, statePath)
+				return st.MarkCommitted("svc", resID)
+			},
+		},
+		{
+			name: "MarkUnknown",
+			run: func(t *testing.T, st *StateStore, statePath string) error {
+				resID, _, ok, err := st.ReserveDailySpend("svc", "req_1", 1000, 50000)
+				if err != nil || !ok {
+					t.Fatalf("setup reserve: ok=%v err=%v", ok, err)
+				}
+				if err := st.MarkDispatched("svc", resID); err != nil {
+					t.Fatalf("setup dispatch: %v", err)
+				}
+				breakStatePath(t, statePath)
+				return st.MarkUnknown("svc", resID)
+			},
+		},
+		{
+			name: "ReleaseSpend",
+			run: func(t *testing.T, st *StateStore, statePath string) error {
+				resID, _, ok, err := st.ReserveDailySpend("svc", "req_1", 1000, 50000)
+				if err != nil || !ok {
+					t.Fatalf("setup reserve: ok=%v err=%v", ok, err)
+				}
+				breakStatePath(t, statePath)
+				return st.ReleaseSpend("svc", resID)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			st, err := OpenState(statePath)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			if err := tc.run(t, st, statePath); err == nil {
+				t.Fatalf("expected persistence error on %s", tc.name)
+			}
+			if st.BrokenErr() == nil {
+				t.Fatalf("RC-P0-01 REGRESSION (%s): BrokenErr() remained nil after persistence failure", tc.name)
+			}
+			if !errors.Is(st.CheckWritable(), ErrStateBroken) {
+				t.Fatalf("RC-P0-01 REGRESSION (%s): CheckWritable() = %v, want ErrStateBroken", tc.name, st.CheckWritable())
+			}
+
+			// Even after removing blocker directory, ledger MUST remain fail-closed!
+			_ = os.RemoveAll(statePath)
+			eng := NewEngine(cfg, st)
+			res := eng.EvaluateRequest(EvalInput{
+				Method: "POST", Host: "api.bank.test", Port: 443, UseTLS: true,
+				Path: "/v1/single", Body: []byte(`{"to":"vendor_ok","amount":10}`),
+			})
+			if res.Decision != DecisionDeny || res.ReasonCode != "STATE_PERSISTENCE_ERROR" || !res.StateError {
+				t.Fatalf("RC-P0-01 REGRESSION (%s): no-daily-limit service allowed after ledger failure: %+v", tc.name, res)
+			}
+		})
 	}
 }

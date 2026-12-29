@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,15 +130,17 @@ func TestTerminalLedgerPersistFailureDoesNotReturn200(t *testing.T) {
 	epCA, _ := ca.NewEphemeral()
 
 	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-		// Make state directory read-only AFTER DISPATCHING was persisted so MarkCommitted fails!
-		_ = os.Chmod(stateDir, 0o500)
+		// Replace state.json with a non-empty directory AFTER DISPATCHING was persisted
+		// so MarkCommitted fails with a real OS rename error on Unix AND Windows (RC-P2-06).
+		_ = os.Remove(statePath)
+		_ = os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"application/json"}},
 			Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
 		}, nil
 	})
-	defer func() { _ = os.Chmod(stateDir, 0o700) }()
+	defer func() { _ = os.RemoveAll(statePath) }()
 
 	srv := proxy.New("127.0.0.1:0", proxy.Options{
 		CA:                   epCA,
@@ -409,5 +412,242 @@ func TestApprovalCreationAuditFailureReturns503Not403(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "AUDIT_UNAVAILABLE") {
 		t.Fatalf("F-P2-08 REGRESSION: expected 503 AUDIT_UNAVAILABLE on APPROVAL_CREATED audit failure, got %d: %s", resp.StatusCode, string(body))
+	}
+}
+
+// TestFirstReserveAndVelocityPersistFailureBlocksSubsequentNoLimitService verifies Codex RC-P0-01
+// end-to-end through the HTTP proxy: after first-write failure on ReserveDailySpend or
+// CheckAndRecordVelocity, subsequent requests to a single-limit-only service MUST receive 503
+// and reach the upstream 0 times.
+func TestFirstReserveAndVelocityPersistFailureBlocksSubsequentNoLimitService(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	for _, tc := range []struct {
+		name     string
+		firstURL string
+	}{
+		{name: "ReserveDailySpend", firstURL: "https://api.bank.test/v1/daily"},
+		{name: "CheckAndRecordVelocity", firstURL: "https://api.bank.test/v1/velocity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			st, err := policy.OpenState(statePath)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			cfg := &policy.Config{
+				Version: 1,
+				Defaults: policy.DefaultsConfig{
+					UnmatchedHost: "deny",
+					ApprovalMode:  "async",
+				},
+				Services: []policy.ServiceRule{
+					{
+						Name:       "daily-svc",
+						Host:       "api.bank.test",
+						PathPrefix: "/v1/daily",
+						Methods:    []string{"POST"},
+						Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+						Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000), DailyLimit: i64(50000)},
+					},
+					{
+						Name:       "velocity-svc",
+						Host:       "api.bank.test",
+						PathPrefix: "/v1/velocity",
+						Methods:    []string{"POST"},
+						Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+						Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000), MaxRequestsPerMinute: 5},
+					},
+					{
+						Name:       "single-limit-only",
+						Host:       "api.bank.test",
+						PathPrefix: "/v1/single",
+						Methods:    []string{"POST"},
+						Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+						Rules:      policy.GuardrailRules{AutoAllowMax: i64(10000)},
+					},
+				},
+			}
+			if err := cfg.NormalizeAndValidate(); err != nil {
+				t.Fatalf("validate: %v", err)
+			}
+
+			var upstreamCalls atomic.Int32
+			rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"status":"SETTLED"}`)),
+				}, nil
+			})
+			auditLog, _ := audit.Open("")
+			epCA, _ := ca.NewEphemeral()
+			srv := proxy.New("127.0.0.1:0", proxy.Options{
+				CA:                   epCA,
+				Engine:               policy.NewEngine(cfg, st),
+				Gate:                 hitl.NewGate(time.Minute, "async", nil),
+				Audit:                auditLog,
+				AllowPrivateUpstream: true,
+				UpstreamRoundTripper: rt,
+			})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			go func() { _ = srv.Serve(ln) }()
+			defer func() { _ = srv.Shutdown(context.Background()) }()
+
+			pURL, _ := url.Parse("http://" + ln.Addr().String())
+			client := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: &http.Transport{
+					Proxy:           http.ProxyURL(pURL),
+					TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+				},
+			}
+
+			// Break state.json target before first write.
+			_ = os.Remove(statePath)
+			if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700); err != nil {
+				t.Fatalf("mkdir blocker: %v", err)
+			}
+			resp1, err := client.Post(tc.firstURL, "application/json", strings.NewReader(`{"to":"vendor_ok","amount":10}`))
+			if err != nil {
+				t.Fatalf("first post: %v", err)
+			}
+			_ = resp1.Body.Close()
+			if resp1.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 on first persistence failure, got %d", resp1.StatusCode)
+			}
+			if st.BrokenErr() == nil {
+				t.Fatalf("RC-P0-01 REGRESSION (%s): BrokenErr() was nil after first failure", tc.name)
+			}
+
+			// Restore filesystem -> subsequent single-limit-only service MUST STILL be blocked with 0 upstream calls!
+			_ = os.RemoveAll(statePath)
+			resp2, err := client.Post("https://api.bank.test/v1/single", "application/json", strings.NewReader(`{"to":"vendor_ok","amount":10}`))
+			if err != nil {
+				t.Fatalf("second post: %v", err)
+			}
+			body2, _ := io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body2), "STATE_PERSISTENCE_ERROR") {
+				t.Fatalf("RC-P0-01 REGRESSION (%s): expected 503 STATE_PERSISTENCE_ERROR for no-daily-limit service, got %d: %s", tc.name, resp2.StatusCode, string(body2))
+			}
+			if got := upstreamCalls.Load(); got != 0 {
+				t.Fatalf("RC-P0-01 REGRESSION (%s): expected 0 upstream calls, got %d", tc.name, got)
+			}
+		})
+	}
+}
+
+// TestManualDenialWithReleaseSpendFailureReturns503AndPreservesReason verifies Codex RC-P2-02:
+// when a hold-mode approval is denied and ReleaseSpend fails to persist, the proxy MUST
+// return HTTP 503 STATE_PERSISTENCE_ERROR (preserving original_error=APPROVAL_DENIED in body and audit).
+func TestManualDenialWithReleaseSpendFailureReturns503AndPreservesReason(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+
+	st, err := policy.OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	auditLog, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	defer func() { _ = auditLog.Close() }()
+
+	cfg := &policy.Config{
+		Version: 1,
+		Defaults: policy.DefaultsConfig{
+			UnmatchedHost: "deny",
+			ApprovalMode:  "hold",
+		},
+		Services: []policy.ServiceRule{
+			{
+				Name:       "bank",
+				Host:       "api.bank.test",
+				PathPrefix: "/v1/transfer",
+				Methods:    []string{"POST"},
+				Extract:    &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules: policy.GuardrailRules{
+					AutoAllowMax:  i64(10000),
+					EscalateAbove: i64(10000),
+					DailyLimit:    i64(100000),
+				},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	var gate *hitl.Gate
+	gate = hitl.NewGate(time.Minute, "hold", hitl.NotifierFunc(func(_ context.Context, tk hitl.Ticket) error {
+		go func() {
+			// Break state.json BEFORE operator denies so ReleaseSpend fails on disk!
+			_ = os.Remove(statePath)
+			_ = os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700)
+			_, _ = gate.Deny(tk.ID, "rejected by cfo")
+		}()
+		return nil
+	}))
+	epCA, _ := ca.NewEphemeral()
+	srv := proxy.New("127.0.0.1:0", proxy.Options{
+		CA:                   epCA,
+		Engine:               policy.NewEngine(cfg, st),
+		Gate:                 gate,
+		Audit:                auditLog,
+		AllowPrivateUpstream: true,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	pURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pURL),
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+		},
+	}
+
+	resp, err := client.Post("https://api.bank.test/v1/transfer", "application/json", strings.NewReader(`{"to":"vendor_new","amount":250}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("RC-P2-02 REGRESSION: expected 503 STATE_PERSISTENCE_ERROR on manual deny + release failure, got %d: %s", resp.StatusCode, string(body))
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	if parsed["error"] != "STATE_PERSISTENCE_ERROR" || parsed["original_error"] != "APPROVAL_DENIED" {
+		t.Fatalf("RC-P2-02 REGRESSION: unexpected error payload: %+v", parsed)
+	}
+	if st.BrokenErr() == nil {
+		t.Fatal("expected BrokenErr to be set after ReleaseSpend failure")
+	}
+
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(auditData), "STATE_PERSISTENCE_ERROR") || !strings.Contains(string(auditData), "original_reason=APPROVAL_DENIED") {
+		t.Fatalf("RC-P2-02 REGRESSION: audit log missing original_reason=APPROVAL_DENIED: %s", string(auditData))
 	}
 }

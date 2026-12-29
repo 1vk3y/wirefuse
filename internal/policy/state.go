@@ -410,9 +410,6 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
 	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
-		// Terminal/dispatch state transition failed to persist: enter fail-closed broken mode
-		// so no further financial traffic executes while ledger durability is uncertain (F-P0-02).
-		s.brokenErr = err
 		return err
 	}
 	s.spends = nextSpends
@@ -453,7 +450,6 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
 	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
-		s.brokenErr = err
 		return err
 	}
 	s.spends = nextSpends
@@ -524,10 +520,21 @@ func (s *StateStore) checkWritableLocked() error {
 	return nil
 }
 
-func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry) error {
+func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry) (err error) {
 	if s.path == "" && s.persistHook == nil {
 		return nil
 	}
+	// Centralize fail-closed ledger lock-out across ALL six persistence paths
+	// (CheckAndRecordVelocity, ReserveDailySpend, MarkDispatched, MarkCommitted,
+	// MarkUnknown, ReleaseSpend) on any real persistence failure (fixes RC-P0-01).
+	// Ignorable platform dir-sync errors (e.g. ENOTSUP/EINVAL) already return nil
+	// from syncDirectory and do not trip brokenErr.
+	defer func() {
+		if err != nil && s.brokenErr == nil {
+			s.brokenErr = err
+		}
+	}()
+
 	data, err := json.MarshalIndent(persistedState{
 		Version:  2,
 		Requests: reqs,
@@ -538,7 +545,6 @@ func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[s
 	}
 	if s.persistHook != nil {
 		if err := s.persistHook(s.path, data); err != nil {
-			s.brokenErr = err
 			return err
 		}
 		if s.path == "" {
@@ -581,9 +587,6 @@ func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[s
 		return fmt.Errorf("policy: rename state file: %w", err)
 	}
 	if err := syncDirectory(dir); err != nil {
-		// Rename succeeded on disk, but dir fsync could not be confirmed: enter
-		// fail-closed broken mode until operator/restart verifies durable state.
-		s.brokenErr = err
 		return err
 	}
 	return nil

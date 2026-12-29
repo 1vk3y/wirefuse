@@ -59,11 +59,11 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 	targetAddr := net.JoinHostPort(host, port)
 
 	dialer := &net.Dialer{Timeout: wsDialTotalLimit, KeepAlive: 30 * time.Second}
-	var rawConn net.Conn
+	var baseConn net.Conn
 	if strings.TrimSpace(proxyURL) != "" {
-		rawConn, err = dialViaHTTPConnect(dialCtx, dialer, proxyURL, targetAddr, tlsCfg)
+		baseConn, err = dialViaHTTPConnect(dialCtx, dialer, proxyURL, targetAddr, tlsCfg)
 	} else {
-		rawConn, err = dialer.DialContext(dialCtx, "tcp", targetAddr)
+		baseConn, err = dialer.DialContext(dialCtx, "tcp", targetAddr)
 	}
 	if err != nil {
 		if dialCtx.Err() != nil {
@@ -72,34 +72,45 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 		return nil, fmt.Errorf("ws: dial %s: %w", targetAddr, err)
 	}
 
-	// Ensure context cancellation immediately interrupts TLS handshake AND HTTP
-	// Upgrade read/write (fixes F-P1-04).
+	// Keep baseConn strictly immutable for the AfterFunc closure and synchronize
+	// ownership handoff so TLS wrapping and cancellation can never race (fixes RC-P1-01).
+	var cancelMu sync.Mutex
+	handedOff := false
 	stopCancel := context.AfterFunc(dialCtx, func() {
-		_ = rawConn.SetDeadline(time.Now())
-		_ = rawConn.Close()
+		cancelMu.Lock()
+		defer cancelMu.Unlock()
+		if handedOff {
+			return
+		}
+		_ = baseConn.SetDeadline(time.Now())
+		_ = baseConn.Close()
 	})
-	handover := false
 	defer func() {
+		cancelMu.Lock()
+		wasHandedOff := handedOff
+		handedOff = true
+		cancelMu.Unlock()
 		stopCancel()
-		if !handover {
-			_ = rawConn.Close()
+		if !wasHandedOff {
+			_ = baseConn.Close()
 		}
 	}()
 
 	if deadline, ok := dialCtx.Deadline(); ok {
-		_ = rawConn.SetDeadline(deadline)
+		_ = baseConn.SetDeadline(deadline)
 	}
 
+	activeConn := baseConn
 	if scheme == "wss" {
 		cfg := cloneTLSConfigForHost(tlsCfg, host)
-		tlsConn := tls.Client(rawConn, cfg)
+		tlsConn := tls.Client(baseConn, cfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			if dialCtx.Err() != nil {
 				return nil, fmt.Errorf("ws: tls handshake: %w", dialCtx.Err())
 			}
 			return nil, fmt.Errorf("ws: tls handshake: %w", err)
 		}
-		rawConn = tlsConn
+		activeConn = tlsConn
 	}
 
 	var keyBytes [16]byte
@@ -121,14 +132,14 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 		reqURI, hostHdr, secKey,
 	)
 
-	if _, err := io.WriteString(rawConn, handshakeReq); err != nil {
+	if _, err := io.WriteString(activeConn, handshakeReq); err != nil {
 		if dialCtx.Err() != nil {
 			return nil, fmt.Errorf("ws: write upgrade request: %w", dialCtx.Err())
 		}
 		return nil, fmt.Errorf("ws: write upgrade request: %w", err)
 	}
 
-	br := bufio.NewReaderSize(rawConn, 16*1024)
+	br := bufio.NewReaderSize(activeConn, 16*1024)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		if dialCtx.Err() != nil {
@@ -151,16 +162,22 @@ func dialWebSocket(ctx context.Context, rawURL string, tlsCfg *tls.Config, proxy
 		return nil, errors.New("ws: invalid Sec-WebSocket-Accept")
 	}
 
-	// Stop the dial-phase cancellation hook and clear dial deadline before handover.
-	stopCancel()
-	if dialCtx.Err() != nil {
-		return nil, dialCtx.Err()
+	// Synchronously transfer ownership before clearing dial deadline.
+	cancelMu.Lock()
+	handedOff = true
+	stopped := stopCancel()
+	cancelMu.Unlock()
+	if !stopped || dialCtx.Err() != nil {
+		_ = baseConn.Close()
+		if dialCtx.Err() != nil {
+			return nil, dialCtx.Err()
+		}
+		return nil, context.Canceled
 	}
-	_ = rawConn.SetDeadline(time.Time{})
-	handover = true
+	_ = activeConn.SetDeadline(time.Time{})
 
 	return &wsConn{
-		conn: rawConn,
+		conn: activeConn,
 		br:   br,
 	}, nil
 }
@@ -185,38 +202,51 @@ func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyRawURL, ta
 	}
 	proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
 
-	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	baseConn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, err
 	}
 
+	// Keep baseConn strictly immutable for the AfterFunc closure and synchronize
+	// ownership handoff so proxy TLS wrapping and cancellation cannot race (fixes RC-P1-01).
+	var cancelMu sync.Mutex
+	handedOff := false
 	stopCancel := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-		_ = conn.Close()
+		cancelMu.Lock()
+		defer cancelMu.Unlock()
+		if handedOff {
+			return
+		}
+		_ = baseConn.SetDeadline(time.Now())
+		_ = baseConn.Close()
 	})
-	handover := false
 	defer func() {
+		cancelMu.Lock()
+		wasHandedOff := handedOff
+		handedOff = true
+		cancelMu.Unlock()
 		stopCancel()
-		if !handover {
-			_ = conn.Close()
+		if !wasHandedOff {
+			_ = baseConn.Close()
 		}
 	}()
 
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+		_ = baseConn.SetDeadline(deadline)
 	}
 
+	activeConn := baseConn
 	// Support HTTPS corporate proxies by completing TLS to the proxy BEFORE sending CONNECT (fixes F-P1-04).
 	if pScheme == "https" {
 		proxyTLS := cloneTLSConfigForHost(tlsCfg, proxyHost)
-		tConn := tls.Client(conn, proxyTLS)
+		tConn := tls.Client(baseConn, proxyTLS)
 		if err := tConn.HandshakeContext(ctx); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, fmt.Errorf("proxy tls handshake: %w", err)
 		}
-		conn = tConn
+		activeConn = tConn
 	}
 
 	var authHeader string
@@ -225,13 +255,13 @@ func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyRawURL, ta
 		authHeader = "Proxy-Authorization: Basic " + creds + "\r\n"
 	}
 	reqStr := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", targetAddr, targetAddr, authHeader)
-	if _, err := io.WriteString(conn, reqStr); err != nil {
+	if _, err := io.WriteString(activeConn, reqStr); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	br := bufio.NewReader(conn)
+	br := bufio.NewReader(activeConn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -243,17 +273,25 @@ func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyRawURL, ta
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("proxy CONNECT rejected with HTTP %d", resp.StatusCode)
 	}
+
+	resultConn := activeConn
 	if br.Buffered() > 0 {
 		// Preserve any bytes already buffered past the CONNECT response headers.
-		conn = &bufferedConn{Conn: conn, br: br}
+		resultConn = &bufferedConn{Conn: activeConn, br: br}
 	}
 
-	stopCancel()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	cancelMu.Lock()
+	handedOff = true
+	stopped := stopCancel()
+	cancelMu.Unlock()
+	if !stopped || ctx.Err() != nil {
+		_ = baseConn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, context.Canceled
 	}
-	handover = true
-	return conn, nil
+	return resultConn, nil
 }
 
 type bufferedConn struct {
@@ -307,10 +345,22 @@ func computeWSAccept(key string) string {
 // answering Ping frames with masked Pong frames, enforcing RFC 6455 control
 // frame and UTF-8 contracts, and terminating cleanly on Close or cancellation.
 func (w *wsConn) ReadTextMessage(ctx context.Context) ([]byte, error) {
+	var cancelMu sync.Mutex
+	readDone := false
 	stopCancel := context.AfterFunc(ctx, func() {
+		cancelMu.Lock()
+		defer cancelMu.Unlock()
+		if readDone {
+			return
+		}
 		_ = w.conn.SetReadDeadline(time.Now())
 	})
-	defer stopCancel()
+	defer func() {
+		cancelMu.Lock()
+		readDone = true
+		cancelMu.Unlock()
+		stopCancel()
+	}()
 
 	var assembled []byte
 	inFragment := false

@@ -18,21 +18,28 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultSlackAPIBaseURL = "https://slack.com/api"
-	defaultSlackAPITimeout = 10 * time.Second
-	maxTrackedSlackTickets = 512
-	slackSignatureMaxSkew  = 5 * time.Minute
-	maxSlackCallbackBytes  = 256 << 10 // 256 KiB
-	maxSlackCardRetries    = 3
+	defaultSlackAPIBaseURL    = "https://slack.com/api"
+	defaultSlackAPITimeout    = 10 * time.Second
+	defaultSlackHTTPACKBudget = 500 * time.Millisecond // strictly under Slack's 3-second HTTP ACK deadline
+	maxTrackedSlackTickets    = 512
+	slackSignatureMaxSkew     = 5 * time.Minute
+	maxSlackCallbackBytes     = 256 << 10 // 256 KiB
+	maxSlackCardRetries       = 3
+	slackDecisionWorkers      = 4
+	slackDecisionQueueSize    = 256
+	maxSlackSectionRunes      = 2000
+	maxSlackFallbackRunes     = 300
 )
 
 var (
 	errSlackPlannedDisconnect = errors.New("hitl/slack: planned server disconnect")
 	errSlackUnexpectedEOF     = errors.New("hitl/slack: unexpected socket mode EOF")
+	errSlackDecisionQueueFull = errors.New("hitl/slack: decision queue full")
 )
 
 // SlackConfig configures WireFuse's pure-stdlib Slack B2B approval channel.
@@ -44,6 +51,7 @@ type SlackConfig struct {
 	AllowedUserIDs    []string
 	APIBaseURL        string
 	ProxyURL          string
+	HTTPACKBudget     time.Duration
 	HTTPClient        *http.Client
 	TLSConfig         *tls.Config
 	Logger            *slog.Logger
@@ -60,10 +68,23 @@ type cardSyncTask struct {
 	attempt int
 }
 
+type slackDecisionResult struct {
+	message string
+	err     error
+}
+
+type slackDecisionTask struct {
+	action   string
+	ticketID string
+	actor    string
+	done     chan slackDecisionResult
+}
+
 // SlackBot delivers Block Kit single-use approval cards to Slack channels and
 // handles Approve/Deny button clicks via outbound Socket Mode or signed HTTP
-// interactivity callbacks. Card updates execute on a bounded async worker with
-// retry so Slack's 3-second HTTP ACK deadline is never breached.
+// interactivity callbacks. Both decision auditing and card updates are backed
+// by bounded worker pools so Slack's 3-second HTTP ACK deadline is never
+// breached while strictly preserving audit-before-publish invariants.
 type SlackBot struct {
 	gate            *Gate
 	botToken        string
@@ -74,6 +95,7 @@ type SlackBot struct {
 	allowedUsers    map[string]struct{}
 	apiBaseURL      string
 	proxyURL        string
+	ackBudget       time.Duration
 	apiClient       *http.Client
 	tlsConfig       *tls.Config
 	logger          *slog.Logger
@@ -83,12 +105,18 @@ type SlackBot struct {
 	lifeCancel context.CancelFunc
 	closeOnce  sync.Once
 
+	decisionCh      chan slackDecisionTask
+	decisionWG      sync.WaitGroup
+	failedDecisions atomic.Uint64
+
 	cardCh chan cardSyncTask
 	cardWG sync.WaitGroup
 
-	mu        sync.Mutex
-	sentByID  map[string][]sentSlackMsg
-	sentOrder []string
+	mu             sync.Mutex
+	sentByID       map[string][]sentSlackMsg
+	sentOrder      []string
+	inFlightDec    map[string]struct{}
+	activeCardSync map[string]uint64
 }
 
 // NewSlackBot validates cfg (fail-closed) and builds a SlackBot bound to gate.
@@ -161,6 +189,11 @@ func NewSlackBot(gate *Gate, cfg SlackConfig) (*SlackBot, error) {
 		}
 	}
 
+	ackBudget := cfg.HTTPACKBudget
+	if ackBudget <= 0 || ackBudget > 2500*time.Millisecond {
+		ackBudget = defaultSlackHTTPACKBudget
+	}
+
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	bot := &SlackBot{
 		gate:            gate,
@@ -172,14 +205,26 @@ func NewSlackBot(gate *Gate, cfg SlackConfig) (*SlackBot, error) {
 		allowedUsers:    allowedUsers,
 		apiBaseURL:      baseURL,
 		proxyURL:        strings.TrimSpace(cfg.ProxyURL),
+		ackBudget:       ackBudget,
 		apiClient:       apiClient,
 		tlsConfig:       cfg.TLSConfig,
 		logger:          logger,
 		now:             time.Now,
 		lifeCtx:         lifeCtx,
 		lifeCancel:      lifeCancel,
+		decisionCh:      make(chan slackDecisionTask, slackDecisionQueueSize),
 		cardCh:          make(chan cardSyncTask, 128),
 		sentByID:        make(map[string][]sentSlackMsg),
+		inFlightDec:     make(map[string]struct{}),
+		activeCardSync:  make(map[string]uint64),
+	}
+
+	// Bounded decision workers decouple Slack's 3-second HTTP ACK deadline from
+	// potentially slow approval audit persistence while strictly preserving
+	// audit-before-publish invariants (fixes RC-P1-04).
+	for i := 0; i < slackDecisionWorkers; i++ {
+		bot.decisionWG.Add(1)
+		go bot.decisionLoop()
 	}
 
 	// Background card-sync worker decouples Slack 3s HTTP ACK from slow chat.update
@@ -187,10 +232,73 @@ func NewSlackBot(gate *Gate, cfg SlackConfig) (*SlackBot, error) {
 	bot.cardWG.Add(1)
 	go bot.cardSyncLoop()
 
+	// Gate's DecisionListener is the SINGLE authoritative trigger for normal card sync
+	// so each card version never exceeds 1 initial attempt + 3 retries (fixes RC-P2-03).
 	gate.AddDecisionListener(func(tk Ticket) {
 		bot.enqueueCardUpdate(tk)
 	})
 	return bot, nil
+}
+
+func (s *SlackBot) decisionLoop() {
+	defer s.decisionWG.Done()
+	for {
+		select {
+		case <-s.lifeCtx.Done():
+			return
+		case task := <-s.decisionCh:
+			if s.lifeCtx.Err() != nil {
+				s.clearInFlightDecision(task.ticketID)
+				if task.done != nil {
+					task.done <- slackDecisionResult{message: "shutting down", err: ErrGateClosed}
+				}
+				return
+			}
+			var (
+				tk  Ticket
+				err error
+			)
+			switch task.action {
+			case "approve":
+				tk, err = s.gate.Approve(task.ticketID, task.actor)
+			case "deny":
+				tk, err = s.gate.Deny(task.ticketID, task.actor)
+			default:
+				err = fmt.Errorf("unsupported action %q", task.action)
+			}
+			s.clearInFlightDecision(task.ticketID)
+
+			res := slackDecisionResult{err: err}
+			if err != nil {
+				s.failedDecisions.Add(1)
+				s.logger.Warn("slack: decision execution failed", "ticket_id", task.ticketID, "action", task.action, "err", err)
+				res.message = err.Error()
+				// NEVER overwrite cards with StatusPending when another decision is in progress (F-P1-07).
+				if tk.Status != "" && tk.Status != StatusPending {
+					s.enqueueCardUpdate(tk)
+				}
+			} else if task.action == "approve" {
+				res.message = "approved"
+			} else {
+				res.message = "denied"
+			}
+			if task.done != nil {
+				task.done <- res
+			}
+		}
+	}
+}
+
+func (s *SlackBot) clearInFlightDecision(ticketID string) {
+	s.mu.Lock()
+	delete(s.inFlightDec, ticketID)
+	s.mu.Unlock()
+}
+
+// FailedDecisions returns the number of asynchronous Slack decision tasks that
+// returned an error (e.g. audit failure, expiration, or already decided).
+func (s *SlackBot) FailedDecisions() uint64 {
+	return s.failedDecisions.Load()
 }
 
 func (s *SlackBot) cardSyncLoop() {
@@ -210,9 +318,17 @@ func (s *SlackBot) cardSyncLoop() {
 				tk = latest
 			}
 			if tk.Status == StatusPending || tk.Status == "" {
+				s.clearActiveCardSync(tk.ID, task.ticket.Version)
 				continue
 			}
 			failed := s.updateSentCards(s.lifeCtx, tk, formatSlackStatusLine(tk))
+			if failed == 0 {
+				// If a parallel Notify finished posting to another channel while we were
+				// updating earlier channels, flush those remaining refs once now.
+				if s.hasTrackedRefs(tk.ID) && s.lifeCtx.Err() == nil {
+					failed = s.updateSentCards(s.lifeCtx, tk, formatSlackStatusLine(tk))
+				}
+			}
 			if failed > 0 && task.attempt < maxSlackCardRetries && s.lifeCtx.Err() == nil {
 				delay := time.Duration(150*(1<<task.attempt)) * time.Millisecond
 				nextTask := cardSyncTask{ticket: tk, attempt: task.attempt + 1}
@@ -229,30 +345,62 @@ func (s *SlackBot) cardSyncLoop() {
 						case s.cardCh <- nextTask:
 						case <-s.lifeCtx.Done():
 						default:
+							s.clearActiveCardSync(tk.ID, tk.Version)
 						}
 					}
 				}()
+			} else {
+				s.clearActiveCardSync(tk.ID, tk.Version)
 			}
 		}
 	}
+}
+
+func (s *SlackBot) hasTrackedRefs(ticketID string) bool {
+	s.mu.Lock()
+	n := len(s.sentByID[ticketID])
+	s.mu.Unlock()
+	return n > 0
+}
+
+func (s *SlackBot) clearActiveCardSync(ticketID string, ver uint64) {
+	s.mu.Lock()
+	if cur, ok := s.activeCardSync[ticketID]; ok && cur <= ver {
+		delete(s.activeCardSync, ticketID)
+	}
+	s.mu.Unlock()
 }
 
 func (s *SlackBot) enqueueCardUpdate(tk Ticket) {
 	if tk.ID == "" || tk.Status == "" || tk.Status == StatusPending || s.lifeCtx.Err() != nil {
 		return
 	}
+	s.mu.Lock()
+	if len(s.sentByID[tk.ID]) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	if curVer, active := s.activeCardSync[tk.ID]; active && tk.Version <= curVer {
+		s.mu.Unlock()
+		return
+	}
+	s.activeCardSync[tk.ID] = tk.Version
+	s.mu.Unlock()
+
 	select {
 	case s.cardCh <- cardSyncTask{ticket: tk, attempt: 0}:
 	default:
+		s.clearActiveCardSync(tk.ID, tk.Version)
 		s.logger.Warn("slack: card update queue full; dropping update", "ticket_id", tk.ID)
 	}
 }
 
 // Close cancels Run() and all in-flight Slack API/WebSocket calls and waits
-// for background card sync workers to exit cleanly (fixes F-P1-04).
+// for background decision and card sync workers to exit cleanly (fixes F-P1-04).
 func (s *SlackBot) Close() {
 	s.closeOnce.Do(func() {
 		s.lifeCancel()
+		s.decisionWG.Wait()
 		s.cardWG.Wait()
 	})
 }
@@ -288,9 +436,7 @@ func (s *SlackBot) HasInteractivityCallback() bool {
 // to every authorized Slack channel.
 func (s *SlackBot) Notify(ctx context.Context, ticket Ticket) error {
 	blocks := buildSlackTicketBlocks(ticket, "")
-	fallback := fmt.Sprintf("WireFuse Approval Required: %s %s %s%s (%s)",
-		ticket.ID, ticket.Method, truncateUTF8(ticket.Host, 128), truncateUTF8(ticket.Path, 160),
-		FormatAmountWithCurrency(ticket.AmountDisplay, ticket.Currency))
+	fallback := buildSlackFallbackText(ticket)
 
 	callCtx, cancel := context.WithTimeout(s.lifeCtx, defaultSlackAPITimeout)
 	defer cancel()
@@ -430,7 +576,7 @@ func (s *SlackBot) runSocketSession(ctx context.Context) error {
 		case "disconnect":
 			return errSlackPlannedDisconnect
 		case "interactive":
-			s.handleInteractiveRaw(env.Payload)
+			s.dispatchInteractiveAsync(env.Payload)
 		}
 	}
 }
@@ -438,8 +584,9 @@ func (s *SlackBot) runSocketSession(ctx context.Context) error {
 // InteractionHandler returns an http.Handler for Slack Interactivity HTTP
 // callbacks (POST application/x-www-form-urlencoded with `payload=...`),
 // enforcing Slack's HMAC-SHA256 signature and 5-minute anti-replay window.
-// Card edits run asynchronously so HTTP 200 ACK returns well within Slack's 3s
-// interactive response deadline (fixes F-P1-05).
+// Decision auditing and card updates execute on bounded background workers so
+// HTTP 200 ACK always returns well within Slack's 3s deadline without ever
+// publishing Approved status before audit succeeds (fixes F-P1-05 & RC-P1-04).
 func (s *SlackBot) InteractionHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.signingSecret == "" {
@@ -472,10 +619,46 @@ func (s *SlackBot) InteractionHandler() http.Handler {
 			http.Error(w, "missing payload field", http.StatusBadRequest)
 			return
 		}
-		statusText := s.handleInteractiveRaw([]byte(payloadRaw))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": statusText})
+
+		task, immediateMsg, ok := s.parseInteractiveTask([]byte(payloadRaw))
+		if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": immediateMsg})
+			return
+		}
+
+		task.done = make(chan slackDecisionResult, 1)
+		inProgress, qerr := s.enqueueDecision(task)
+		if qerr != nil {
+			http.Error(w, qerr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if inProgress {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "in_progress", "message": "decision already in progress"})
+			return
+		}
+
+		timer := time.NewTimer(s.ackBudget)
+		defer timer.Stop()
+		select {
+		case res := <-task.done:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": res.message})
+		case <-timer.C:
+			// Slow audit is still running in the background worker; ACK Slack within
+			// its 3-second budget without publishing Approved early.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "queued", "message": "decision queued for audit and processing"})
+		case <-r.Context().Done():
+			return
+		case <-s.lifeCtx.Done():
+			http.Error(w, "slack bot shutting down", http.StatusServiceUnavailable)
+		}
 	})
 }
 
@@ -523,66 +706,80 @@ type slackInteractivePayload struct {
 	} `json:"actions"`
 }
 
-func (s *SlackBot) handleInteractiveRaw(raw []byte) string {
+func (s *SlackBot) parseInteractiveTask(raw []byte) (slackDecisionTask, string, bool) {
 	var p slackInteractivePayload
 	if err := json.Unmarshal(raw, &p); err != nil {
 		s.logger.Warn("slack: decode interactive payload failed", "err", err)
-		return "invalid payload"
+		return slackDecisionTask{}, "invalid payload", false
 	}
 	if p.Type != "block_actions" || len(p.Actions) == 0 {
-		return "ignored"
+		return slackDecisionTask{}, "ignored", false
 	}
 
 	channelID := strings.TrimSpace(p.Channel.ID)
 	userID := strings.TrimSpace(p.User.ID)
 	if !s.isAuthorized(channelID, userID) {
 		s.logger.Warn("slack: rejected unauthorized approval click", "channel_id", channelID, "user_id", userID)
-		return "unauthorized"
+		return slackDecisionTask{}, "unauthorized", false
 	}
 
 	act := p.Actions[0]
 	action, ticketID, intentTag, ok := parseCallbackData(act.Value)
 	if !ok {
-		return "unrecognized action"
+		return slackDecisionTask{}, "unrecognized action", false
+	}
+	if action != "approve" && action != "deny" {
+		return slackDecisionTask{}, "unsupported action", false
 	}
 
 	existing, found := s.gate.Get(ticketID)
 	if !found {
-		return "ticket not found"
+		return slackDecisionTask{}, "ticket not found", false
 	}
 	if intentShortTag(existing.IntentHash) != intentTag {
 		s.logger.Warn("slack: callback intent hash tag mismatch", "ticket_id", ticketID, "channel_id", channelID, "user_id", userID)
-		return "intent mismatch"
+		return slackDecisionTask{}, "intent mismatch", false
 	}
 
-	actor := formatSlackActor(p.User.Username, p.User.Name, userID, channelID)
-	var (
-		tk  Ticket
-		err error
-	)
-	switch action {
-	case "approve":
-		tk, err = s.gate.Approve(ticketID, actor)
-	case "deny":
-		tk, err = s.gate.Deny(ticketID, actor)
+	return slackDecisionTask{
+		action:   action,
+		ticketID: ticketID,
+		actor:    formatSlackActor(p.User.Username, p.User.Name, userID, channelID),
+	}, "", true
+}
+
+func (s *SlackBot) enqueueDecision(task slackDecisionTask) (alreadyInProgress bool, err error) {
+	s.mu.Lock()
+	if s.lifeCtx.Err() != nil {
+		s.mu.Unlock()
+		return false, ErrGateClosed
+	}
+	if _, dup := s.inFlightDec[task.ticketID]; dup {
+		s.mu.Unlock()
+		return true, nil
+	}
+	s.inFlightDec[task.ticketID] = struct{}{}
+	s.mu.Unlock()
+
+	select {
+	case s.decisionCh <- task:
+		return false, nil
 	default:
-		return "unsupported action"
+		s.clearInFlightDecision(task.ticketID)
+		s.failedDecisions.Add(1)
+		s.logger.Warn("slack: decision queue full; rejecting interactive callback", "ticket_id", task.ticketID)
+		return false, errSlackDecisionQueueFull
 	}
+}
 
-	if err != nil {
-		// NEVER edit cards with StatusPending when another channel's decision is
-		// still in progress (fixes F-P1-07). Only sync published non-pending states.
-		if tk.Status != "" && tk.Status != StatusPending {
-			s.enqueueCardUpdate(tk)
-		}
-		return err.Error()
+func (s *SlackBot) dispatchInteractiveAsync(raw []byte) {
+	task, _, ok := s.parseInteractiveTask(raw)
+	if !ok {
+		return
 	}
-
-	s.enqueueCardUpdate(tk)
-	if action == "approve" {
-		return "approved"
+	if _, err := s.enqueueDecision(task); err != nil {
+		s.logger.Warn("slack: socket mode interactive dispatch failed", "ticket_id", task.ticketID, "err", err)
 	}
-	return "denied"
 }
 
 func (s *SlackBot) isAuthorized(channelID, userID string) bool {
@@ -734,7 +931,7 @@ func (s *SlackBot) redactString(v string) string {
 }
 
 func formatSlackStatusLine(t Ticket) string {
-	note := escapeSlackMrkdwn(truncateUTF8(t.DecisionNote, 200))
+	note := escapeAndCapSlackMrkdwn(t.DecisionNote, 200)
 	switch t.Status {
 	case StatusApproved, StatusConsumed:
 		if note != "" {
@@ -751,34 +948,54 @@ func formatSlackStatusLine(t Ticket) string {
 	case StatusCancelled:
 		return ":no_entry_sign: *CANCELLED*"
 	default:
-		return fmt.Sprintf(":information_source: Status: *%s*", strings.ToUpper(string(t.Status)))
+		return fmt.Sprintf(":information_source: Status: *%s*", escapeAndCapSlackMrkdwn(strings.ToUpper(string(t.Status)), 32))
 	}
 }
 
+func buildSlackFallbackText(t Ticket) string {
+	amt := FormatAmountWithCurrency(t.AmountDisplay, t.Currency)
+	prefix := fmt.Sprintf("WireFuse Approval Required: %s", truncateUTF8(t.ID, 48))
+	if amt != "" {
+		prefix += " (" + amt + ")"
+	}
+	reqPart := fmt.Sprintf(" %s %s%s", truncateUTF8(t.Method, 16), truncateUTF8(t.Host, 80), truncateUTF8(t.Path, 80))
+	return truncateUTF8(prefix+reqPart, maxSlackFallbackRunes)
+}
+
 // buildSlackTicketBlocks constructs Block Kit approval cards while bounding
-// every section field strictly under Slack's 2,000-character limit (fixes F-P2-04).
+// every section field strictly under Slack's 2,000-character limit and
+// preserving the full formatted amount (fixes F-P2-04 & RC-P2-05).
 func buildSlackTicketBlocks(t Ticket, finalStatus string) []map[string]any {
 	fields := []map[string]any{
-		{"type": "mrkdwn", "text": fmt.Sprintf("*Ticket:*\n`%s`", escapeSlackMrkdwn(t.ID))},
-		{"type": "mrkdwn", "text": fmt.Sprintf("*Service:*\n%s", escapeSlackMrkdwn(truncateUTF8(t.Service, 128)))},
+		{"type": "mrkdwn", "text": fmt.Sprintf("*Ticket:*\n`%s`", escapeAndCapSlackMrkdwn(t.ID, 64))},
+		{"type": "mrkdwn", "text": fmt.Sprintf("*Service:*\n%s", escapeAndCapSlackMrkdwn(t.Service, 128))},
 	}
 	if t.AmountDisplay != "" {
+		// FormatAmountWithCurrency caps Currency independently so the actual amount is never cut off.
+		amtStr := escapeAndCapSlackMrkdwn(FormatAmountWithCurrency(t.AmountDisplay, t.Currency), 128)
 		fields = append(fields, map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*Amount:*\n*%s*", escapeSlackMrkdwn(truncateUTF8(FormatAmountWithCurrency(t.AmountDisplay, t.Currency), 128))),
+			"text": fmt.Sprintf("*Amount:*\n*%s*", amtStr),
 		})
 	}
 	if t.Payee != "" {
 		fields = append(fields, map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*Payee:*\n`%s`", escapeSlackMrkdwn(truncateUTF8(t.Payee, 160))),
+			"text": fmt.Sprintf("*Payee:*\n`%s`", escapeAndCapSlackMrkdwn(t.Payee, 160)),
 		})
 	}
-	reqSummary := fmt.Sprintf("%s %s%s", t.Method, truncateUTF8(t.Host, 128), truncateUTF8(t.Path, 240))
+	reqSummary := fmt.Sprintf("%s %s%s", truncateUTF8(t.Method, 16), truncateUTF8(t.Host, 128), truncateUTF8(t.Path, 240))
 	fields = append(fields,
-		map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Request:*\n`%s`", escapeSlackMrkdwn(reqSummary))},
+		map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Request:*\n`%s`", escapeAndCapSlackMrkdwn(reqSummary, 400))},
 		map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Expires:*\n%s", t.ExpiresAt.UTC().Format("2006-01-02 15:04:05 UTC"))},
 	)
+
+	reasonText := fmt.Sprintf("*Reason:* %s\n*Intent Hash:* `%s`",
+		escapeAndCapSlackMrkdwn(t.Reason, 400),
+		escapeAndCapSlackMrkdwn(formatIntentPreview(t.IntentHash), 64))
+	if len([]rune(reasonText)) > maxSlackSectionRunes {
+		reasonText = truncateUTF8(reasonText, maxSlackSectionRunes)
+	}
 
 	blocks := []map[string]any{
 		{
@@ -793,9 +1010,7 @@ func buildSlackTicketBlocks(t Ticket, finalStatus string) []map[string]any {
 			"type": "section",
 			"text": map[string]any{
 				"type": "mrkdwn",
-				"text": fmt.Sprintf("*Reason:* %s\n*Intent Hash:* `%s`",
-					escapeSlackMrkdwn(truncateUTF8(t.Reason, 400)),
-					escapeSlackMrkdwn(formatIntentPreview(t.IntentHash))),
+				"text": reasonText,
 			},
 		},
 	}
@@ -836,6 +1051,39 @@ func buildSlackTicketBlocks(t Ticket, finalStatus string) []map[string]any {
 func escapeSlackMrkdwn(s string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "`", "'")
 	return r.Replace(s)
+}
+
+func escapeAndCapSlackMrkdwn(s string, maxRunes int) string {
+	s = truncateUTF8(s, maxRunes)
+	esc := escapeSlackMrkdwn(s)
+	if len([]rune(esc)) <= maxRunes {
+		return esc
+	}
+	// Escaping expanded '&'/'<'/'>': shrink raw input until escaped length fits cleanly.
+	runes := []rune(s)
+	hi := len(runes)
+	lo := 0
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		cand := escapeSlackMrkdwn(truncateUTF8(string(runes[:mid]), mid))
+		if len([]rune(cand)) <= maxRunes {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo == 0 {
+		return ""
+	}
+	if lo < len(runes) && maxRunes >= 3 {
+		cand := escapeSlackMrkdwn(string(runes[:lo])) + "..."
+		for len([]rune(cand)) > maxRunes && lo > 0 {
+			lo--
+			cand = escapeSlackMrkdwn(string(runes[:lo])) + "..."
+		}
+		return cand
+	}
+	return escapeSlackMrkdwn(string(runes[:lo]))
 }
 
 func formatSlackActor(username, name, userID, channelID string) string {
