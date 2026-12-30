@@ -2871,3 +2871,183 @@ func TestPostPublishPrimaryCancelRevokesHoldForSecondaryExplicitIDAndAsyncNotify
 		}
 	})
 }
+
+func TestV020P102HotReloadDoesNotDriftExistingTicketModeOrTTL(t *testing.T) {
+	t.Run("HoldToAsyncDuringCreateAuditAndRejoin", func(t *testing.T) {
+		g := NewGate(2*time.Minute, "hold", nil)
+		defer g.Close()
+
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var enteredOnce sync.Once
+		g.SetAuditSink(func(ev string, _ Ticket) error {
+			if ev == "APPROVAL_CREATED" {
+				enteredOnce.Do(func() {
+					close(auditEntered)
+					<-releaseAudit
+				})
+			}
+			return nil
+		})
+
+		intent := "sha256:hold2async000000000000000000000000000000000000000000000000000001"
+		priDone := make(chan Outcome, 1)
+		go func() {
+			priDone <- g.Authorize(context.Background(), Request{RequestID: "req_pri", Service: "bank", IntentHash: intent})
+		}()
+
+		<-auditEntered
+		// Hot-reload Gate defaults from hold/2m -> async/5m while ticket is mid-creation!
+		g.UpdateDefaults(5*time.Minute, "async")
+		close(releaseAudit)
+
+		// Wait until ticket is published.
+		var tk Ticket
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+			if p := g.ListPending(); len(p) == 1 {
+				tk = p[0]
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if tk.ID == "" {
+			t.Fatal("ticket was not published")
+		}
+		if ttl := tk.ExpiresAt.Sub(tk.CreatedAt); ttl != 2*time.Minute {
+			t.Fatalf("existing ticket TTL drifted: got %v, want 2m", ttl)
+		}
+
+		// Primary MUST still be waiting in hold mode (not returned Pending).
+		select {
+		case out := <-priDone:
+			t.Fatalf("V020-P1-02 REGRESSION: hold ticket creator returned early after reload to async: %+v", out)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Secondary caller joining the same pending hold ticket MUST also obey t.mode ("hold"), not g.mode ("async")!
+		secCtx, secCancel := context.WithCancel(context.Background())
+		secDone := make(chan Outcome, 1)
+		go func() {
+			secDone <- g.Authorize(secCtx, Request{RequestID: "req_sec", Service: "bank", IntentHash: intent, ApprovalID: tk.ID})
+		}()
+		select {
+		case out := <-secDone:
+			secCancel()
+			t.Fatalf("V020-P1-02 REGRESSION: rejoiner on hold ticket got async Pending after reload: %+v", out)
+		case <-time.After(30 * time.Millisecond):
+		}
+		secCancel()
+		<-secDone
+
+		// Approve -> primary completes and consumes its hold grant cleanly!
+		if _, err := g.Approve(tk.ID, "ops"); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		outPri := <-priDone
+		if !outPri.Approved {
+			t.Fatalf("expected primary hold caller to receive Approved, got %+v", outPri)
+		}
+
+		// Brand-new intent MUST use reloaded async/5m defaults!
+		outNew := g.Authorize(context.Background(), Request{RequestID: "req_new", Service: "bank", IntentHash: "sha256:newintent000000000000000000000000000000000000000000000000000002"})
+		if !outNew.Pending {
+			t.Fatalf("expected new ticket to use reloaded async mode, got %+v", outNew)
+		}
+		if ttl := outNew.Ticket.ExpiresAt.Sub(outNew.Ticket.CreatedAt); ttl != 5*time.Minute {
+			t.Fatalf("expected new ticket TTL=5m, got %v", ttl)
+		}
+	})
+
+	t.Run("AsyncToHoldDuringCreateAuditAndRejoin", func(t *testing.T) {
+		g := NewGate(2*time.Minute, "async", nil)
+		defer g.Close()
+
+		auditEntered := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var enteredOnce sync.Once
+		g.SetAuditSink(func(ev string, _ Ticket) error {
+			if ev == "APPROVAL_CREATED" {
+				enteredOnce.Do(func() {
+					close(auditEntered)
+					<-releaseAudit
+				})
+			}
+			return nil
+		})
+
+		intent := "sha256:async2hold000000000000000000000000000000000000000000000000000003"
+		priDone := make(chan Outcome, 1)
+		go func() {
+			priDone <- g.Authorize(context.Background(), Request{RequestID: "req_a1", Service: "bank", IntentHash: intent})
+		}()
+
+		<-auditEntered
+		// Hot-reload Gate defaults from async/2m -> hold/5m during creation audit!
+		g.UpdateDefaults(5*time.Minute, "hold")
+		close(releaseAudit)
+
+		// Creator MUST still return async Pending promptly (NOT block in hold mode!).
+		var outPri Outcome
+		select {
+		case outPri = <-priDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("V020-P1-02 REGRESSION: async ticket creator blocked in hold mode after reload!")
+		}
+		if !outPri.Pending {
+			t.Fatalf("expected Pending=true for async ticket, got %+v", outPri)
+		}
+
+		// Re-joining the same pending async ticket MUST also return Pending promptly!
+		rejoinDone := make(chan Outcome, 1)
+		go func() {
+			rejoinDone <- g.Authorize(context.Background(), Request{RequestID: "req_a2", Service: "bank", IntentHash: intent, ApprovalID: outPri.Ticket.ID})
+		}()
+		select {
+		case outRejoin := <-rejoinDone:
+			if !outRejoin.Pending {
+				t.Fatalf("expected rejoin on async ticket to return Pending, got %+v", outRejoin)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("V020-P1-02 REGRESSION: rejoin on existing async ticket blocked in hold mode after reload!")
+		}
+	})
+}
+
+func TestV020P204GateStatsExcludesExpiredTicketsWithoutSideEffects(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cur := base
+	g := NewGate(2*time.Minute, "async", nil)
+	g.now = func() time.Time { return cur }
+	defer g.Close()
+
+	var auditCount atomic.Int32
+	g.SetAuditSink(func(_ string, _ Ticket) error {
+		auditCount.Add(1)
+		return nil
+	})
+
+	o1 := g.Authorize(context.Background(), Request{RequestID: "r1", Service: "bank", IntentHash: "sha256:stats00000000000000000000000000000000000000000000000000000000001"})
+	o2 := g.Authorize(context.Background(), Request{RequestID: "r2", Service: "bank", IntentHash: "sha256:stats00000000000000000000000000000000000000000000000000000000002"})
+	if !o1.Pending || !o2.Pending {
+		t.Fatalf("expected pending tickets: %+v %+v", o1, o2)
+	}
+	if _, err := g.Approve(o2.Ticket.ID, "ops"); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	p, a, _ := g.Stats()
+	if p != 1 || a != 2 {
+		t.Fatalf("before expiry Stats() = (%d, %d), want (1, 2)", p, a)
+	}
+
+	// Advance past TTL and call Stats() WITHOUT calling ListPending().
+	auditsBefore := auditCount.Load()
+	cur = base.Add(3 * time.Minute)
+	p2, a2, _ := g.Stats()
+	if p2 != 0 || a2 != 0 {
+		t.Fatalf("V020-P2-04 REGRESSION: expired tickets still counted in Stats() = (%d, %d), want (0, 0)", p2, a2)
+	}
+	if got := auditCount.Load(); got != auditsBefore {
+		t.Fatalf("Stats() must be pure read-only with zero audit side effects: before=%d after=%d", auditsBefore, got)
+	}
+}

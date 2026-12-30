@@ -390,6 +390,71 @@ func (r *GuardrailRules) HasAmountRules() bool {
 	return r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil
 }
 
+// ErrIncompatibleLedgerUnit is returned when a hot reload attempts to change
+// the monetary accounting unit (format, amount field, amount_scale, or currency
+// semantics) of a service that has an active or configured enforced daily spend
+// ledger, which would mix incompatible units in state.json.
+var ErrIncompatibleLedgerUnit = errors.New("policy: incompatible ledger accounting unit across reload")
+
+// ServiceAccountingUnit returns a canonical identifier describing how one minor
+// ledger unit is computed for svc. Returns "" if svc does not extract amounts.
+// Note: minor_unit_digits is display-only and intentionally excluded here; the
+// unit identity captures format, amount field, amount_scale, and currency semantics.
+func ServiceAccountingUnit(svc *ServiceRule) string {
+	if svc == nil || svc.Extract == nil || strings.TrimSpace(svc.Extract.Amount) == "" {
+		return ""
+	}
+	scale := svc.Extract.AmountScale
+	if scale <= 0 {
+		scale = 1
+	}
+	return fmt.Sprintf("fmt=%s|amt=%s|scale=%d|cur=%s|curdef=%s",
+		strings.ToLower(strings.TrimSpace(svc.Extract.Format)),
+		strings.TrimSpace(svc.Extract.Amount),
+		scale,
+		strings.TrimSpace(svc.Extract.Currency),
+		strings.ToUpper(strings.TrimSpace(svc.Extract.CurrencyDefault)),
+	)
+}
+
+// CheckReloadLedgerCompatibility verifies that hot-reloading from oldCfg to
+// newCfg will not mix incompatible monetary accounting units in state for any
+// service with enforced daily spend tracking (or active persisted 24h entries).
+func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state *StateStore) error {
+	if newCfg == nil {
+		return errors.New("policy: new config is nil")
+	}
+	oldByName := make(map[string]*ServiceRule)
+	if oldCfg != nil {
+		for i := range oldCfg.Services {
+			svc := &oldCfg.Services[i]
+			oldByName[svc.Name] = svc
+		}
+	}
+
+	for i := range newCfg.Services {
+		newSvc := &newCfg.Services[i]
+		if newSvc.Rules.DailyLimit == nil || newSvc.IsShadow() {
+			continue
+		}
+		newUnit := ServiceAccountingUnit(newSvc)
+		var oldEnforcedUnit string
+		if oldSvc, ok := oldByName[newSvc.Name]; ok && oldSvc.Rules.DailyLimit != nil && !oldSvc.IsShadow() {
+			oldEnforcedUnit = ServiceAccountingUnit(oldSvc)
+			if oldEnforcedUnit != newUnit {
+				return fmt.Errorf("%w: service %q changed accounting unit (%s -> %s); use a new service name or drain and reset state before changing units",
+					ErrIncompatibleLedgerUnit, newSvc.Name, oldEnforcedUnit, newUnit)
+			}
+		}
+		if state != nil {
+			if err := state.CheckServiceUnitCompatibility(newSvc.Name, newUnit, oldEnforcedUnit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func effectivePorts(s *ServiceRule) []int {
 	if s.Port != nil {
 		return []int{*s.Port}

@@ -133,8 +133,8 @@ export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
 
 ### 5. 生产灰度、零停机热重载与零依赖监控（`v0.2.0`）
 
-- **Shadow 影子模式（Dry-Run）**：在任意 service（或 `defaults`）中配置 `enforcement: shadow`，不中断真实业务流量，同时照常执行零密钥注入、5 层响应脱敏、未匹配域名拦截与 HTTPS 校验，并在 `audit.jsonl` 记录 `shadow_would_decision` / `shadow_would_reason`、返回 `X-WireFuse-Shadow-Would-*` 响应头、上报 `wirefuse_shadow_would_total` 指标（不污染生产消费账本）。
-- **零停机策略热重载**：修改 `policy.yaml` 后原子切换，校验、密钥读取或审计任一环节失败自动保旧：
+- **Shadow 影子模式（Dry-Run）**：在任意 service（或 `defaults`）中配置 `enforcement: shadow`，不中断真实业务流量，同时照常执行零密钥注入、5 层响应脱敏、未匹配域名拦截与 HTTPS 校验，并在 `audit.jsonl` 记录 `shadow_would_decision` / `shadow_would_reason`、返回 `X-WireFuse-Shadow-Would-*` 响应头、上报 `wirefuse_shadow_would_total` 指标（不污染生产消费账本）。*（影子模式将触发审批的请求保守按放行计入 24h 模拟水位；同一路径混配 `enforce` + `shadow` 时，未声明 Method 强制按 `403 METHOD_DENIED` 拦截。）*
+- **零停机策略热重载**：修改 `policy.yaml` 后原子切换，校验、密钥读取、不兼容账本计量单位变更或审计任一环节失败自动保旧，兼容的影子模拟窗口无缝延续：
   ```bash
   # 通过 CLI / Admin API 热重载（全平台通用）：
   ./bin/wirefuse policy reload --token <admin-token>
@@ -144,8 +144,8 @@ export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
   ```
 - **零依赖运维可观测性（纯 Go 标准库，挂载于 Admin 端口）**：
   - `GET /healthz`：进程存活探针
-  - `GET /readyz`：Fail-Closed 就绪探针（账本或审计链一旦损坏立即返回 `503`）
-  - `GET /metrics`：标准 Prometheus 指标（请求决策分布、Shadow 预拦截统计、日额度水位、审批等待耗时直方图、`wirefuse_ledger_broken`、`wirefuse_audit_broken`、热重载计数）
+  - `GET /readyz`：Fail-Closed 就绪探针（账本损坏、审计链损坏或关闭中立即返回 `503`）
+  - `GET /metrics`：标准 Prometheus 指标（请求决策分布、Shadow 预拦截统计、日额度水位、审批等待耗时直方图、`wirefuse_ledger_broken`、`wirefuse_audit_broken`、热重载计数；建议使用稳定的逻辑服务名，异常高基数自动聚合至 `_overflow`）
 
 ---
 

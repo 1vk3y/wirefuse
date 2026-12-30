@@ -40,6 +40,37 @@ var (
 	ErrStateClosed = errors.New("policy: state store is closed")
 )
 
+const (
+	velocityWindow   = time.Minute
+	dailySpendWindow = 24 * time.Hour
+)
+
+// isWithinRollingWindow reports whether ts falls within the inclusive rolling
+// window [now - window, +inf). Shared by StateStore and shadowTracker so
+// exact-boundary behavior matches identically between enforce and shadow modes.
+func isWithinRollingWindow(ts, now int64, window time.Duration) bool {
+	return ts >= now-int64(window)
+}
+
+// evaluateSpendAddition applies unified checked-int64 spend math and
+// fail-closed daily_limit == 0 freeze semantics shared by Enforce and Shadow.
+func evaluateSpendAddition(current, amountMinor, dailyLimit int64) (nextTotal int64, allowed bool, overflow bool) {
+	if dailyLimit == 0 {
+		return current, false, false
+	}
+	if amountMinor == 0 {
+		return current, true, false
+	}
+	sum, ok := checkedAddInt64(current, amountMinor)
+	if !ok {
+		return current, false, true
+	}
+	if sum > dailyLimit {
+		return current, false, false
+	}
+	return sum, true, false
+}
+
 type spendEntry struct {
 	ID           string      `json:"id"`
 	RequestID    string      `json:"request_id,omitempty"`
@@ -49,6 +80,7 @@ type spendEntry struct {
 	DispatchedAt int64       `json:"dispatched_at,omitempty"`
 	CommittedAt  int64       `json:"committed_at,omitempty"`
 	AmountMinor  int64       `json:"amount_minor"`
+	Unit         string      `json:"unit,omitempty"`
 }
 
 func (e spendEntry) effectiveTimestamp() int64 {
@@ -242,11 +274,10 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 	}
 
 	now := s.now().UnixNano()
-	cutoff := now - int64(time.Minute)
 	existing := s.requests[service]
 	kept := make([]int64, 0, len(existing)+1)
 	for _, t := range existing {
-		if t >= cutoff {
+		if isWithinRollingWindow(t, now, velocityWindow) {
 			kept = append(kept, t)
 		}
 	}
@@ -267,6 +298,13 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 // dailyLimit (with checked int64 arithmetic and fail-closed dailyLimit == 0
 // semantics) and persists a RESERVED entry before updating memory.
 func (s *StateStore) ReserveDailySpend(service, requestID string, amountMinor, dailyLimit int64) (string, int64, bool, error) {
+	return s.ReserveDailySpendWithUnit(service, requestID, "", amountMinor, dailyLimit)
+}
+
+// ReserveDailySpendWithUnit behaves like ReserveDailySpend while also tagging
+// the persisted spend entry with its canonical accounting unit signature so
+// future hot reloads cannot mix incompatible monetary units in the same ledger.
+func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, amountMinor, dailyLimit int64) (string, int64, bool, error) {
 	if s == nil {
 		return "", 0, true, nil
 	}
@@ -284,12 +322,11 @@ func (s *StateStore) ReserveDailySpend(service, requestID string, amountMinor, d
 	}
 
 	now := s.now().UnixNano()
-	cutoff := now - int64(24*time.Hour)
 	existing := s.spends[service]
 	kept := make([]spendEntry, 0, len(existing)+1)
 	var current int64
 	for _, e := range existing {
-		if e.effectiveTimestamp() >= cutoff {
+		if isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) {
 			var ok bool
 			current, ok = checkedAddInt64(current, e.AmountMinor)
 			if !ok {
@@ -299,20 +336,15 @@ func (s *StateStore) ReserveDailySpend(service, requestID string, amountMinor, d
 		}
 	}
 
-	// Explicit daily_limit: 0 freezes all spend for the service (fail-closed).
-	if dailyLimit == 0 {
+	nextTotal, allowed, overflow := evaluateSpendAddition(current, amountMinor, dailyLimit)
+	if overflow {
+		return "", current, false, ErrAmountOverflow
+	}
+	if !allowed {
 		return "", current, false, nil
 	}
 	if amountMinor == 0 {
 		return "", current, true, nil
-	}
-
-	nextTotal, ok := checkedAddInt64(current, amountMinor)
-	if !ok {
-		return "", current, false, ErrAmountOverflow
-	}
-	if nextTotal > dailyLimit {
-		return "", current, false, nil
 	}
 
 	nextSeq := s.seq + 1
@@ -324,6 +356,7 @@ func (s *StateStore) ReserveDailySpend(service, requestID string, amountMinor, d
 		Timestamp:   now,
 		ReservedAt:  now,
 		AmountMinor: amountMinor,
+		Unit:        unit,
 	})
 
 	nextSpends := cloneSpendsWith(s.spends, service, kept)
@@ -333,6 +366,41 @@ func (s *StateStore) ReserveDailySpend(service, requestID string, amountMinor, d
 	s.seq = nextSeq
 	s.spends = nextSpends
 	return resID, nextTotal, true, nil
+}
+
+// CheckServiceUnitCompatibility verifies that all active (in-window or
+// in-flight) spend entries persisted for service are compatible with
+// expectedUnit. For legacy v0.1.0 entries lacking a stored Unit tag,
+// compatibility is accepted only when legacyKnownUnit matches expectedUnit.
+func (s *StateStore) CheckServiceUnitCompatibility(service, expectedUnit, legacyKnownUnit string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now().UnixNano()
+	for _, e := range s.spends[service] {
+		active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
+			e.Status == SpendReserved || e.Status == SpendDispatching
+		if !active {
+			continue
+		}
+		if e.Unit != "" {
+			if e.Unit != expectedUnit {
+				return fmt.Errorf("%w: service %q has active ledger entries recorded under %s, cannot reload with %s",
+					ErrIncompatibleLedgerUnit, service, e.Unit, expectedUnit)
+			}
+			continue
+		}
+		// Legacy entry without stored unit: only safe if the previously active
+		// enforced service config had the exact same unit.
+		if legacyKnownUnit == "" || legacyKnownUnit != expectedUnit {
+			return fmt.Errorf("%w: service %q has active legacy ledger entries with unverified unit, cannot safely reload to %s",
+				ErrIncompatibleLedgerUnit, service, expectedUnit)
+		}
+	}
+	return nil
 }
 
 // MarkDispatched transitions a RESERVED entry to DISPATCHING before sending the

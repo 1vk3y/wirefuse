@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -161,6 +162,19 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}
 	defer func() { _ = stateStore.Close() }()
 
+	// Fail closed on startup if active persisted spend entries in state.json
+	// carry an explicit accounting unit incompatible with the loaded policy.
+	for i := range cfg.Services {
+		svc := &cfg.Services[i]
+		if svc.Rules.DailyLimit == nil || svc.IsShadow() {
+			continue
+		}
+		unit := policy.ServiceAccountingUnit(svc)
+		if err := stateStore.CheckServiceUnitCompatibility(svc.Name, unit, unit); err != nil {
+			return err
+		}
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	token := strings.TrimSpace(*adminToken)
 	if token == "" {
@@ -296,7 +310,10 @@ func runServeContext(runCtx context.Context, args []string) error {
 		AllowPrivateUpstream: *allowPrivate,
 	})
 
-	var reloadMu sync.Mutex
+	var (
+		reloadMu     sync.Mutex
+		shuttingDown atomic.Bool
+	)
 	type reloadReport struct {
 		Status         string `json:"status"`
 		Trigger        string `json:"trigger"`
@@ -309,6 +326,11 @@ func runServeContext(runCtx context.Context, args []string) error {
 	reloadPolicy := func(trigger string) (reloadReport, int, error) {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
+
+		if shuttingDown.Load() || proxySrv.IsClosing() {
+			metricsReg.IncPolicyReload(false)
+			return reloadReport{}, http.StatusServiceUnavailable, errors.New("wirefuse is shutting down; policy reload rejected")
+		}
 
 		newCfg, loadErr := policy.LoadFile(*cfgPath)
 		if loadErr != nil {
@@ -333,11 +355,34 @@ func runServeContext(runCtx context.Context, args []string) error {
 			return reloadReport{}, http.StatusBadRequest, secErr
 		}
 
+		prevEngine := proxySrv.Engine()
+		var prevCfg *policy.Config
+		if prevEngine != nil {
+			prevCfg = prevEngine.Config()
+		}
+		if compatErr := policy.CheckReloadLedgerCompatibility(prevCfg, newCfg, stateStore); compatErr != nil {
+			metricsReg.IncPolicyReload(false)
+			_, _ = auditLog.Record(audit.Event{
+				EventType: "POLICY_RELOAD_FAILED",
+				Decision:  "ERROR",
+				Reason:    "INCOMPATIBLE_LEDGER_UNIT",
+				Note:      fmt.Sprintf("trigger=%s err=%v", trigger, compatErr),
+			})
+			return reloadReport{}, http.StatusBadRequest, compatErr
+		}
+
 		shadowCount := 0
 		for i := range newCfg.Services {
 			if newCfg.Services[i].IsShadow() {
 				shadowCount++
 			}
+		}
+
+		// Re-check shutdown right before auditing & publishing reload so a slow
+		// LoadFile started just before shutdown cannot commit after closing began.
+		if shuttingDown.Load() || proxySrv.IsClosing() {
+			metricsReg.IncPolicyReload(false)
+			return reloadReport{}, http.StatusServiceUnavailable, errors.New("wirefuse is shutting down; policy reload rejected")
 		}
 
 		// Persist POLICY_RELOADED audit BEFORE swapping active runtime state (fail-closed).
@@ -351,7 +396,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 			return reloadReport{}, http.StatusServiceUnavailable, fmt.Errorf("audit policy reload failed (keeping previous policy): %w", aerr)
 		}
 
-		newEngine := policy.NewEngine(newCfg, stateStore)
+		newEngine := policy.NewEngineWithCarryover(newCfg, stateStore, prevEngine)
 		proxySrv.Reload(newEngine, newSecStore)
 		gate.UpdateDefaults(newCfg.ApprovalTTLDuration(), newCfg.Defaults.ApprovalMode)
 		metricsReg.IncPolicyReload(true)
@@ -369,10 +414,28 @@ func runServeContext(runCtx context.Context, args []string) error {
 		return rep, http.StatusOK, nil
 	}
 
+	writeMethodNotAllowed := func(w http.ResponseWriter, r *http.Request, allow string, jsonBody bool) {
+		w.Header().Set("Allow", allow)
+		if jsonBody {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		if r.Method == http.MethodHead {
+			return
+		}
+		if jsonBody {
+			_, _ = io.WriteString(w, "{\"error\":\"method not allowed\"}\n")
+		} else {
+			_, _ = io.WriteString(w, "method not allowed\n")
+		}
+	}
+
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, r, "GET, HEAD", false)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -386,7 +449,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	})
 	adminMux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, r, "GET, HEAD", false)
 			return
 		}
 		var errs []string
@@ -398,7 +461,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		if !auditOK {
 			errs = append(errs, "audit: "+auditLog.BrokenErr().Error())
 		}
-		closing := proxySrv.IsClosing()
+		closing := shuttingDown.Load() || proxySrv.IsClosing()
 		if closing {
 			errs = append(errs, "proxy: shutting down")
 		}
@@ -427,7 +490,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	})
 	adminMux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, r, "GET, HEAD", false)
 			return
 		}
 		pending, active, dropped := gate.Stats()
@@ -462,7 +525,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	})
 	adminMux.HandleFunc("/v1/policy/reload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, r, "POST", true)
 			return
 		}
 		expected := "Bearer " + token
@@ -541,6 +604,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}()
 
 	shutdownAll := func() error {
+		shuttingDown.Store(true)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var errs []error
@@ -550,6 +614,9 @@ func runServeContext(runCtx context.Context, args []string) error {
 		if err := adminSrv.Shutdown(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("admin shutdown: %w", err))
 		}
+		// Ensure any in-flight reloadPolicy finishes before closing state/audit stores (V020-P3-02).
+		reloadMu.Lock()
+		reloadMu.Unlock()
 		botCancel()
 		if tgBot != nil {
 			if err := tgBot.Shutdown(ctx); err != nil {

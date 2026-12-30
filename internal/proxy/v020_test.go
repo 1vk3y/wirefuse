@@ -2,9 +2,11 @@ package proxy_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -353,5 +355,346 @@ func TestProxyConcurrentHotReloadZeroTornReads(t *testing.T) {
 	}
 	if seenA.Load()+seenB.Load() != 120 {
 		t.Fatalf("expected 120 total upstream calls, got A=%d B=%d", seenA.Load(), seenB.Load())
+	}
+}
+
+func TestV020P001ProxyMixedShadowEnforceOrderIndependent(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+	roots := x509.NewCertPool()
+	roots.AddCert(upstream.Certificate())
+
+	makeYAML := func(shadowFirst bool) string {
+		svcShadow := fmt.Sprintf(`  - name: get-shadow
+    host: "%s"
+    port: %d
+    enforcement: shadow
+    path_prefix: "/v1/transfer"
+    methods: ["GET"]
+`, upURL.Hostname(), upPort)
+		svcEnforce := fmt.Sprintf(`  - name: post-enforce
+    host: "%s"
+    port: %d
+    enforcement: enforce
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+`, upURL.Hostname(), upPort)
+		if shadowFirst {
+			return "version: 1\nservices:\n" + svcShadow + svcEnforce
+		}
+		return "version: 1\nservices:\n" + svcEnforce + svcShadow
+	}
+
+	for _, tc := range []struct {
+		name        string
+		shadowFirst bool
+	}{
+		{"ShadowFirst", true},
+		{"EnforceFirst", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamCalls.Store(0)
+			cfg, err := policy.Parse([]byte(makeYAML(tc.shadowFirst)))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			st, _ := policy.OpenState("")
+			epCA, _ := ca.NewEphemeral()
+			auditLog, _ := audit.Open("")
+
+			srv := proxy.New("127.0.0.1:0", proxy.Options{
+				CA:                   epCA,
+				Engine:               policy.NewEngine(cfg, st),
+				Audit:                auditLog,
+				AllowPrivateUpstream: true,
+				UpstreamTLSConfig:    &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+			})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			go func() { _ = srv.Serve(ln) }()
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(ctx)
+			}()
+
+			pURL, _ := url.Parse("http://" + ln.Addr().String())
+			client := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: &http.Transport{
+					Proxy:           http.ProxyURL(pURL),
+					TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+				},
+			}
+			defer client.CloseIdleConnections()
+
+			// GET -> 200 SHADOW_ALLOW
+			rGet, err := client.Get(upstream.URL + "/v1/transfer")
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			_ = rGet.Body.Close()
+			if rGet.StatusCode != http.StatusOK || rGet.Header.Get("X-WireFuse-Decision") != "SHADOW_ALLOW" {
+				t.Fatalf("GET: status=%d dec=%q", rGet.StatusCode, rGet.Header.Get("X-WireFuse-Decision"))
+			}
+
+			// POST -> 200 ALLOW
+			rPost, err := client.Post(upstream.URL+"/v1/transfer", "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatalf("POST: %v", err)
+			}
+			_ = rPost.Body.Close()
+			if rPost.StatusCode != http.StatusOK || rPost.Header.Get("X-WireFuse-Decision") != "ALLOW" {
+				t.Fatalf("POST: status=%d dec=%q", rPost.StatusCode, rPost.Header.Get("X-WireFuse-Decision"))
+			}
+
+			// PATCH (undeclared) -> MUST be 403 DENY with 0 additional upstream calls in BOTH orderings!
+			beforePatch := upstreamCalls.Load()
+			reqPatch, _ := http.NewRequest(http.MethodPatch, upstream.URL+"/v1/transfer", strings.NewReader(`{}`))
+			rPatch, err := client.Do(reqPatch)
+			if err != nil {
+				t.Fatalf("PATCH: %v", err)
+			}
+			_ = rPatch.Body.Close()
+			if rPatch.StatusCode != http.StatusForbidden || rPatch.Header.Get("X-WireFuse-Decision") != "DENY" {
+				t.Fatalf("V020-P0-01 REGRESSION (%s): PATCH got status=%d dec=%q, want 403 DENY", tc.name, rPatch.StatusCode, rPatch.Header.Get("X-WireFuse-Decision"))
+			}
+			if got := upstreamCalls.Load(); got != beforePatch {
+				t.Fatalf("V020-P0-01 REGRESSION (%s): PATCH reached upstream (%d -> %d)", tc.name, beforePatch, got)
+			}
+		})
+	}
+}
+
+func TestV020P103ShadowCompressedBodyWithBodySubstitutionPreservesGzip(t *testing.T) {
+	const realSecret = "sk_live_gzip_shadow_secret_555555"
+
+	// Construct a stored-block gzip payload so the literal ASCII placeholder
+	// `{{VAULT:TOKEN}}` appears directly inside the compressed byte stream!
+	plainPayload := `{"token":"{{VAULT:TOKEN}}","to":"vendor_ok","amount":50}`
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.NoCompression)
+	if err != nil {
+		t.Fatalf("gzip.NewWriterLevel: %v", err)
+	}
+	if _, err := gw.Write([]byte(plainPayload)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	origGzip := gzBuf.Bytes()
+	if !bytes.Contains(origGzip, []byte("{{VAULT:TOKEN}}")) {
+		t.Fatal("test setup error: stored gzip stream must contain literal placeholder")
+	}
+
+	var (
+		gotAuth    string
+		gotBody    []byte
+		decompBody string
+		decompErr  error
+	)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotBody, _ = io.ReadAll(r.Body)
+		gr, gerr := gzip.NewReader(bytes.NewReader(gotBody))
+		if gerr != nil {
+			decompErr = gerr
+			http.Error(rw, "corrupt gzip", http.StatusBadRequest)
+			return
+		}
+		defer func() { _ = gr.Close() }()
+		b, rerr := io.ReadAll(gr)
+		if rerr != nil {
+			decompErr = rerr
+			http.Error(rw, "corrupt gzip body", http.StatusBadRequest)
+			return
+		}
+		decompBody = string(b)
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer upstream.Close()
+
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+	cfg := &policy.Config{
+		Version: 1,
+		Secrets: map[string]secrets.Spec{"TOKEN": {FromEnv: "UNUSED"}},
+		Services: []policy.ServiceRule{
+			{
+				Name:        "shadow-gz",
+				Host:        upURL.Hostname(),
+				Port:        &upPort,
+				Enforcement: "shadow",
+				PathPrefix:  "/v1/transfer",
+				Methods:     []string{"POST"},
+				Inject: policy.InjectConfig{
+					Headers:          map[string]string{"Authorization": "Bearer {{VAULT:TOKEN}}"},
+					BodySubstitution: true,
+					AllowedSecrets:   []string{"TOKEN"},
+				},
+				Extract: &policy.ExtractConfig{
+					Format:      "json",
+					Amount:      "amount",
+					AmountScale: 100,
+					Payee:       "to",
+				},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	st, _ := policy.OpenState("")
+	epCA, _ := ca.NewEphemeral()
+	auditLog, _ := audit.Open("")
+	roots := x509.NewCertPool()
+	roots.AddCert(upstream.Certificate())
+
+	srv := proxy.New("127.0.0.1:0", proxy.Options{
+		CA:                   epCA,
+		Engine:               policy.NewEngine(cfg, st),
+		Secrets:              secrets.NewFromMap(map[string]string{"TOKEN": realSecret}),
+		Audit:                auditLog,
+		AllowPrivateUpstream: true,
+		UpstreamTLSConfig:    &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	pURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pURL),
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/transfer", bytes.NewReader(origGzip))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do gzip shadow req: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("V020-P1-03 REGRESSION: upstream rejected gzip body (status=%d, decompErr=%v)", resp.StatusCode, decompErr)
+	}
+	if decompErr != nil || decompBody != plainPayload || !bytes.Equal(gotBody, origGzip) {
+		t.Fatalf("V020-P1-03 REGRESSION: gzip bytes altered! decompErr=%v decomp=%q", decompErr, decompBody)
+	}
+	if gotAuth != "Bearer "+realSecret {
+		t.Fatalf("expected header injection to still succeed on compressed shadow request, got %q", gotAuth)
+	}
+	if got := resp.Header.Get("X-WireFuse-Shadow-Would-Reason"); got != "UNSUPPORTED_REQUEST_ENCODING" {
+		t.Fatalf("expected UNSUPPORTED_REQUEST_ENCODING shadow header, got %q", got)
+	}
+}
+
+func TestV020P203ShadowUpstreamDisconnectStillRecordsShadowMetric(t *testing.T) {
+	port443 := 443
+	cfg := &policy.Config{
+		Version: 1,
+		Services: []policy.ServiceRule{
+			{
+				Name:        "shadow-drop",
+				Host:        "api.bank.test",
+				Port:        &port443,
+				Enforcement: "shadow",
+				PathPrefix:  "/v1/transfer",
+				Methods:     []string{"POST"},
+				Extract:     &policy.ExtractConfig{Format: "json", Amount: "amount", AmountScale: 100, Payee: "to"},
+				Rules:       policy.GuardrailRules{PayeeDenylist: []string{"attacker_*"}},
+			},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	st, _ := policy.OpenState("")
+	epCA, _ := ca.NewEphemeral()
+	auditLog, _ := audit.Open("")
+	reg := metrics.NewRegistry("v0.2.0-test")
+
+	srv := proxy.New("127.0.0.1:0", proxy.Options{
+		CA:                   epCA,
+		Engine:               policy.NewEngine(cfg, st),
+		Audit:                auditLog,
+		Metrics:              reg,
+		AllowPrivateUpstream: true,
+		UpstreamRoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		}),
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	pURL, _ := url.Parse("http://" + ln.Addr().String())
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pURL),
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: epCA.CertPool()},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Post("https://api.bank.test/v1/transfer", "application/json", strings.NewReader(`{"to":"attacker_1","amount":50}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream EOF, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-WireFuse-Shadow-Would-Decision") != "DENY" || resp.Header.Get("X-WireFuse-Shadow-Would-Reason") != "PAYEE_DENIED" {
+		t.Fatalf("expected shadow headers on 502 disconnect response, got dec=%q reason=%q",
+			resp.Header.Get("X-WireFuse-Shadow-Would-Decision"), resp.Header.Get("X-WireFuse-Shadow-Would-Reason"))
+	}
+
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf, metrics.RuntimeSnapshot{})
+	out := buf.String()
+	for _, want := range []string{
+		`wirefuse_requests_total{service="shadow-drop",decision="unknown",reason="UPSTREAM_OUTCOME_UNKNOWN"} 1`,
+		`wirefuse_shadow_would_total{service="shadow-drop",would_decision="deny",would_reason="PAYEE_DENIED"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("V020-P2-03 REGRESSION: metrics missing %q\n%s", want, out)
+		}
 	}
 }

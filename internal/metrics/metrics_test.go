@@ -76,3 +76,27 @@ func TestRegistryWritePrometheusAndConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistryCardinalityOverflowGuard(t *testing.T) {
+	reg := NewRegistry("v0.2.0-test")
+	for i := 0; i < maxCounterSeries+50; i++ {
+		svc := "ephemeral-" + strings.Repeat("x", 4) + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
+		reg.IncRequest(svc, "ALLOW", "POLICY_AUTO_ALLOW")
+		reg.IncShadowWould(svc, "DENY", "PAYEE_DENIED")
+		reg.IncSecretRedacted(svc)
+	}
+	reg.mu.Lock()
+	reqLen := len(reg.requests)
+	shLen := len(reg.shadowWould)
+	redLen := len(reg.secretsRedacted)
+	reg.mu.Unlock()
+
+	if reqLen > maxCounterSeries+1 || shLen > maxCounterSeries+1 || redLen > maxCounterSeries+1 {
+		t.Fatalf("cardinality overflow guard failed: req=%d sh=%d red=%d (cap=%d)", reqLen, shLen, redLen, maxCounterSeries)
+	}
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf, RuntimeSnapshot{})
+	if !strings.Contains(buf.String(), `service="_overflow"`) {
+		t.Fatal("expected overflow series to aggregate under _overflow")
+	}
+}

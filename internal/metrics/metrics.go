@@ -10,6 +10,11 @@ import (
 	"time"
 )
 
+// maxCounterSeries bounds distinct label combinations stored per counter map so
+// misconfigured ephemeral service names cannot cause unbounded memory or scrape
+// growth (overflow series aggregate cleanly under service="_overflow").
+const maxCounterSeries = 4096
+
 // approvalWaitBuckets defines Prometheus histogram upper bounds in seconds for
 // HITL approval wait durations (covering instant async to full 5m hold waits).
 var approvalWaitBuckets = []float64{0.1, 0.5, 1, 5, 15, 30, 60, 120, 300}
@@ -92,6 +97,9 @@ func (r *Registry) IncRequest(service, decision, reason string) {
 		reason:   normalizeLabel(reason, "UNKNOWN"),
 	}
 	r.mu.Lock()
+	if _, exists := r.requests[k]; !exists && len(r.requests) >= maxCounterSeries {
+		k.service = "_overflow"
+	}
 	r.requests[k]++
 	r.mu.Unlock()
 }
@@ -107,6 +115,9 @@ func (r *Registry) IncShadowWould(service, wouldDecision, wouldReason string) {
 		wouldReason:   normalizeLabel(wouldReason, "UNKNOWN"),
 	}
 	r.mu.Lock()
+	if _, exists := r.shadowWould[k]; !exists && len(r.shadowWould) >= maxCounterSeries {
+		k.service = "_overflow"
+	}
 	r.shadowWould[k]++
 	r.mu.Unlock()
 }
@@ -118,6 +129,9 @@ func (r *Registry) IncSecretRedacted(service string) {
 	}
 	svc := normalizeLabel(service, "_unmatched")
 	r.mu.Lock()
+	if _, exists := r.secretsRedacted[svc]; !exists && len(r.secretsRedacted) >= maxCounterSeries {
+		svc = "_overflow"
+	}
 	r.secretsRedacted[svc]++
 	r.mu.Unlock()
 }

@@ -60,17 +60,18 @@ type txContext struct {
 	useTLS    bool
 	maxBody   int64
 
-	reqPath        string
-	eval           *policy.EvalResult
-	svcName        string
-	intentHash     string
-	payee          string
-	currency       string
-	amountMinor    *int64
-	amountDisplay  string
-	approvalID     string
-	spendReserveID string
-	dispatched     bool
+	reqPath              string
+	eval                 *policy.EvalResult
+	svcName              string
+	intentHash           string
+	payee                string
+	currency             string
+	amountMinor          *int64
+	amountDisplay        string
+	approvalID           string
+	spendReserveID       string
+	dispatched           bool
+	shadowMetricRecorded bool
 }
 
 func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, host string, port int, useTLS bool) {
@@ -136,6 +137,11 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 			}
 		}
 	}
+
+	// Record finalized shadow-mode dry-run prediction immediately after Stage 2
+	// so any downstream secret error, upstream network disconnect, or response
+	// read failure still reflects the policy prediction in metrics (V020-P2-03).
+	tx.recordShadowWouldOnce()
 
 	// Stage 3: Per-intent single-use HITL approval gate.
 	if !tx.enforceHITL() {
@@ -209,6 +215,13 @@ func (tx *txContext) enforceHITL() bool {
 		return false
 	}
 
+	var snapMode string
+	var snapTTL time.Duration
+	if tx.engine != nil && tx.engine.Config() != nil {
+		snapMode = tx.engine.Config().Defaults.ApprovalMode
+		snapTTL = tx.engine.Config().ApprovalTTLDuration()
+	}
+
 	waitStart := time.Now()
 	outcome := tx.srv.gate.Authorize(tx.r.Context(), hitl.Request{
 		RequestID:     tx.requestID,
@@ -223,6 +236,8 @@ func (tx *txContext) enforceHITL() bool {
 		Currency:      tx.currency,
 		Reason:        tx.eval.Message,
 		ApprovalID:    strings.TrimSpace(tx.r.Header.Get(hitl.ApprovalHeader)),
+		Mode:          snapMode,
+		TTL:           snapTTL,
 	})
 	tx.srv.metrics.ObserveApprovalWait(time.Since(waitStart))
 	tx.approvalID = outcome.Ticket.ID
@@ -334,7 +349,12 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 			}
 			outURL.RawQuery = q.Encode()
 		}
-		if tx.eval.Service.Inject.BodySubstitution && len(outBody) > 0 && secrets.ContainsPlaceholder(string(outBody)) {
+		// Never perform raw string template replacement over content-encoded
+		// (e.g. gzip/deflate) payloads; treat encoded request bodies as opaque
+		// bytes so passthrough compression stays valid (fixes V020-P1-03).
+		ce := strings.TrimSpace(tx.r.Header.Get("Content-Encoding"))
+		isEncodedBody := ce != "" && !strings.EqualFold(ce, "identity")
+		if tx.eval.Service.Inject.BodySubstitution && !isEncodedBody && len(outBody) > 0 && secrets.ContainsPlaceholder(string(outBody)) {
 			allowed := tx.eval.Service.Inject.AllowedSecretSet()
 			if len(allowed) == 0 {
 				tx.failSecretError(secrets.ErrSecretNotAllowed)
@@ -583,9 +603,7 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 	}
 
 	tx.srv.metrics.IncRequest(tx.svcName, finalDecision, tx.eval.ReasonCode)
-	if tx.eval.Shadow {
-		tx.srv.metrics.IncShadowWould(tx.svcName, string(tx.eval.ShadowWouldDecision), tx.eval.ShadowWouldReason)
-	}
+	tx.recordShadowWouldOnce()
 	if wasRedacted {
 		tx.srv.metrics.IncSecretRedacted(tx.svcName)
 	}
@@ -778,6 +796,10 @@ func (tx *txContext) writeJSONPayload(status int, payload map[string]any) {
 	hdr.Del("Content-Encoding")
 	hdr.Del("Transfer-Encoding")
 	hdr.Set(RequestIDHeader, tx.requestID)
+	if tx.eval != nil && tx.eval.Shadow {
+		hdr.Set("X-WireFuse-Shadow-Would-Decision", string(tx.eval.ShadowWouldDecision))
+		hdr.Set("X-WireFuse-Shadow-Would-Reason", tx.eval.ShadowWouldReason)
+	}
 	hdr.Set("Content-Type", "application/json")
 	hdr.Set("Content-Length", strconv.Itoa(len(body)))
 
@@ -787,6 +809,14 @@ func (tx *txContext) writeJSONPayload(status int, payload map[string]any) {
 	if _, werr := tx.w.Write(body); werr != nil {
 		tx.srv.logger.Warn("downstream JSON response write failed", "request_id", tx.requestID, "err", werr)
 	}
+}
+
+func (tx *txContext) recordShadowWouldOnce() {
+	if tx.shadowMetricRecorded || tx.eval == nil || !tx.eval.Shadow {
+		return
+	}
+	tx.shadowMetricRecorded = true
+	tx.srv.metrics.IncShadowWould(tx.svcName, string(tx.eval.ShadowWouldDecision), tx.eval.ShadowWouldReason)
 }
 
 func (tx *txContext) recordAudit(evType, decision, reason string, httpStatus int, redacted bool, note string) error {

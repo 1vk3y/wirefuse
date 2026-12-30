@@ -258,7 +258,9 @@ type Request struct {
 	Payee         string
 	Currency      string
 	Reason        string
-	ApprovalID    string // optional X-WireFuse-Approval-ID header from agent
+	ApprovalID    string        // optional X-WireFuse-Approval-ID header from agent
+	Mode          string        // optional per-request runtime snapshot override ("hold" | "async")
+	TTL           time.Duration // optional per-request runtime snapshot TTL override
 }
 
 // Outcome describes the result of Gate.Authorize.
@@ -414,16 +416,27 @@ func (g *Gate) UpdateDefaults(ttl time.Duration, mode string) {
 	g.mu.Unlock()
 }
 
-// Stats returns a pure in-memory snapshot of pending tickets, active tickets
-// (pending + unconsumed approved), and dropped notifications for /metrics
-// without triggering pruning I/O.
+// Stats returns a pure in-memory snapshot of non-expired, published pending
+// tickets, active tickets (pending + unconsumed approved), and dropped
+// notifications for /metrics without triggering pruning I/O or audit events
+// (fixes V020-P2-04).
 func (g *Gate) Stats() (pending int, active int, dropped uint64) {
 	if g == nil {
 		return 0, 0, 0
 	}
+	now := g.now().UTC()
 	g.mu.Lock()
-	pending = g.pendingCountLocked()
-	active = g.activeCountLocked()
+	for _, t := range g.byID {
+		if t.creating || !now.Before(t.ExpiresAt) {
+			continue
+		}
+		if t.Status == StatusPending {
+			pending++
+			active++
+		} else if t.Status == StatusApproved {
+			active++
+		}
+	}
 	g.mu.Unlock()
 	return pending, active, g.droppedNotif.Load()
 }
@@ -642,7 +655,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				return Outcome{Ticket: cp, Err: fmt.Errorf("%w: ticket %s bound to %s, request has %s", ErrIntentMismatch, t.ID, shortHash(t.IntentHash), shortHash(req.IntentHash))}
 			}
 			if t.Status == StatusPending {
-				if g.mode == "async" {
+				if t.mode == "async" {
 					cp := *t
 					g.mu.Unlock()
 					emitAudits(sink, expiredAudits)
@@ -725,7 +738,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		// 3b. Deduplicate an already-published Pending ticket for the exact IntentHash.
 		for _, t := range g.byIntent[req.IntentHash] {
 			if !t.creating && t.Status == StatusPending {
-				if g.mode == "async" {
+				if t.mode == "async" {
 					cp := *t
 					g.mu.Unlock()
 					emitAudits(sink, expiredAudits)
@@ -754,6 +767,17 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		// 4. Reserve ticket slot with creating=true and inflightCreate entry so capacity
 		// and deduplication are accounted for while hiding the ticket from operators
 		// until APPROVAL_CREATED audit is durably persisted (fixes F-P1-02 & RC-P2-01).
+		// Capture creation-time mode and TTL immutably on the Ticket (using request
+		// snapshot overrides when supplied) so concurrent hot reloads never drift an
+		// already-created ticket's mode or expiration (fixes V020-P1-02).
+		createMode := g.mode
+		if req.Mode == "hold" || req.Mode == "async" {
+			createMode = req.Mode
+		}
+		createTTL := g.ttl
+		if req.TTL > 0 {
+			createTTL = req.TTL
+		}
 		ticket := &Ticket{
 			ID:            newTicketID(),
 			RequestID:     req.RequestID,
@@ -769,14 +793,14 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			Reason:        req.Reason,
 			Status:        StatusPending,
 			CreatedAt:     now,
-			ExpiresAt:     now.Add(g.ttl),
+			ExpiresAt:     now.Add(createTTL),
 			Version:       1,
-			mode:          g.mode,
+			mode:          createMode,
 			done:          make(chan struct{}),
 			creating:      true,
 		}
 		var primaryWaiterID uint64
-		if g.mode == "hold" {
+		if createMode == "hold" {
 			ticket.primaryCtx = ctx
 			primaryWaiterID = ticket.addHoldWaiterLocked(ctx, true)
 		}
@@ -813,7 +837,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		// Publish ticket atomically (unless Gate closed or hold caller cancelled during creation audit).
 		g.mu.Lock()
 		ticket.creating = false
-		if g.closed || (g.mode == "hold" && ctx != nil && ctx.Err() != nil) {
+		if g.closed || (ticket.mode == "hold" && ctx != nil && ctx.Err() != nil) {
 			if primaryWaiterID != 0 {
 				ticket.removeHoldWaiterLocked(primaryWaiterID)
 			}
@@ -846,7 +870,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		notifier := g.notifier
 		notifyCh := g.notifyCh
 		notifyStop := g.notifyStop
-		mode := g.mode
+		mode := ticket.mode
 		g.mu.Unlock()
 
 		if notifier != nil {

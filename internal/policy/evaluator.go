@@ -2,7 +2,6 @@ package policy
 
 import (
 	"fmt"
-	"math"
 	"path"
 	"strings"
 	"sync"
@@ -54,66 +53,167 @@ type shadowSpendEntry struct {
 	amount int64
 }
 
-// shadowTracker tracks in-memory velocity and rolling 24h spend for services
-// running in `enforcement: shadow` mode so dry-run evaluation accurately
-// observes rate and anti-smurfing breaches without mutating state.json or
-// polluting enforced spend caps.
-type shadowTracker struct {
-	mu     sync.Mutex
-	reqs   map[string][]int64
-	spends map[string][]shadowSpendEntry
+// shadowServiceWindow maintains bounded, per-service rolling velocity and
+// 24h spend queues with O(1) running sums and backing-array compaction so
+// shadow dry-run prediction matches Enforce semantics identically without
+// mutating state.json or retaining unbounded peak memory.
+type shadowServiceWindow struct {
+	mu       sync.Mutex
+	unit     string
+	reqs     []int64
+	spends   []shadowSpendEntry
+	spendSum int64
 }
 
-func newShadowTracker() *shadowTracker {
-	return &shadowTracker{
-		reqs:   make(map[string][]int64),
-		spends: make(map[string][]shadowSpendEntry),
+func compactInt64Slice(s []int64) []int64 {
+	if cap(s) > 64 && len(s)*4 < cap(s) {
+		out := make([]int64, len(s), max(len(s)*2, 32))
+		copy(out, s)
+		return out
 	}
+	return s
+}
+
+func compactSpendSlice(s []shadowSpendEntry) []shadowSpendEntry {
+	if cap(s) > 64 && len(s)*4 < cap(s) {
+		out := make([]shadowSpendEntry, len(s), max(len(s)*2, 32))
+		copy(out, s)
+		return out
+	}
+	return s
+}
+
+func (w *shadowServiceWindow) checkAndRecordVelocity(maxPerMin int, now int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	// Prune expired entries from head (handles monotonic and non-monotonic clocks safely).
+	dst := 0
+	for _, ts := range w.reqs {
+		if isWithinRollingWindow(ts, now, velocityWindow) {
+			w.reqs[dst] = ts
+			dst++
+		}
+	}
+	w.reqs = compactInt64Slice(w.reqs[:dst])
+
+	if len(w.reqs) >= maxPerMin {
+		// Mirror Enforce semantics: rejected requests do NOT consume rate capacity.
+		return false
+	}
+	w.reqs = append(w.reqs, now)
+	return true
+}
+
+func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit, now int64) (int64, bool, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	// Prune expired entries from head and update running spendSum incrementally.
+	prunedAny := false
+	dst := 0
+	for _, e := range w.spends {
+		if isWithinRollingWindow(e.ts, now, dailySpendWindow) {
+			w.spends[dst] = e
+			dst++
+		} else {
+			w.spendSum -= e.amount
+			prunedAny = true
+		}
+	}
+	if prunedAny {
+		if dst == 0 {
+			w.spendSum = 0
+		}
+		w.spends = compactSpendSlice(w.spends[:dst])
+	}
+
+	nextTotal, allowed, overflow := evaluateSpendAddition(w.spendSum, amountMinor, dailyLimit)
+	if overflow || !allowed {
+		// Mirror Enforce semantics: rejected requests do NOT consume daily spend cap.
+		return w.spendSum, false, overflow
+	}
+	if amountMinor == 0 {
+		return w.spendSum, true, false
+	}
+	w.spends = append(w.spends, shadowSpendEntry{ts: now, amount: amountMinor})
+	w.spendSum = nextTotal
+	return nextTotal, true, false
+}
+
+func (w *shadowServiceWindow) stats() (reqLen, reqCap, spendLen, spendCap int, spendSum int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.reqs), cap(w.reqs), len(w.spends), cap(w.spends), w.spendSum
+}
+
+// shadowTracker holds per-service dry-run rolling windows keyed by service name.
+type shadowTracker struct {
+	mu       sync.RWMutex
+	services map[string]*shadowServiceWindow
+}
+
+func newShadowTracker(cfg *Config, prev *Engine) *shadowTracker {
+	st := &shadowTracker{
+		services: make(map[string]*shadowServiceWindow),
+	}
+	if cfg == nil {
+		return st
+	}
+	var prevByName map[string]*ServiceRule
+	if prev != nil && prev.cfg != nil && prev.shadow != nil {
+		prevByName = make(map[string]*ServiceRule, len(prev.cfg.Services))
+		for i := range prev.cfg.Services {
+			s := &prev.cfg.Services[i]
+			prevByName[s.Name] = s
+		}
+	}
+	for i := range cfg.Services {
+		svc := &cfg.Services[i]
+		if !svc.IsShadow() {
+			continue
+		}
+		unit := ServiceAccountingUnit(svc)
+		if prevSvc, ok := prevByName[svc.Name]; ok && prevSvc.IsShadow() && ServiceAccountingUnit(prevSvc) == unit {
+			if existing := prev.shadow.getExisting(svc.Name); existing != nil {
+				st.services[svc.Name] = existing
+				continue
+			}
+		}
+		st.services[svc.Name] = &shadowServiceWindow{unit: unit}
+	}
+	return st
+}
+
+func (st *shadowTracker) getExisting(service string) *shadowServiceWindow {
+	st.mu.RLock()
+	w := st.services[service]
+	st.mu.RUnlock()
+	return w
+}
+
+func (st *shadowTracker) windowFor(service string) *shadowServiceWindow {
+	st.mu.RLock()
+	w := st.services[service]
+	st.mu.RUnlock()
+	if w != nil {
+		return w
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if w = st.services[service]; w == nil {
+		w = &shadowServiceWindow{}
+		st.services[service] = w
+	}
+	return w
 }
 
 func (st *shadowTracker) checkAndRecordVelocity(service string, maxPerMin int, now int64) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	cutoff := now - int64(time.Minute)
-	kept := st.reqs[service][:0]
-	for _, ts := range st.reqs[service] {
-		if ts > cutoff {
-			kept = append(kept, ts)
-		}
-	}
-	within := len(kept) < maxPerMin
-	kept = append(kept, now)
-	st.reqs[service] = kept
-	return within
+	return st.windowFor(service).checkAndRecordVelocity(maxPerMin, now)
 }
 
-func (st *shadowTracker) checkAndRecordSpend(service string, amountMinor, dailyLimit, now int64) (int64, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	cutoff := now - int64(24*time.Hour)
-	kept := st.spends[service][:0]
-	var current int64
-	for _, e := range st.spends[service] {
-		if e.ts > cutoff {
-			kept = append(kept, e)
-			if e.amount > math.MaxInt64-current {
-				current = math.MaxInt64
-			} else {
-				current += e.amount
-			}
-		}
-	}
-	var totalAfter int64
-	overflow := amountMinor > math.MaxInt64-current
-	if overflow {
-		totalAfter = math.MaxInt64
-	} else {
-		totalAfter = current + amountMinor
-	}
-	within := !overflow && dailyLimit > 0 && totalAfter <= dailyLimit
-	kept = append(kept, shadowSpendEntry{ts: now, amount: amountMinor})
-	st.spends[service] = kept
-	return totalAfter, within
+func (st *shadowTracker) checkAndRecordSpend(service string, amountMinor, dailyLimit, now int64) (int64, bool, bool) {
+	return st.windowFor(service).checkAndRecordSpend(amountMinor, dailyLimit, now)
 }
 
 // Engine evaluates incoming HTTP requests against a validated Config + StateStore.
@@ -121,11 +221,41 @@ type Engine struct {
 	cfg    *Config
 	state  *StateStore
 	shadow *shadowTracker
+	now    func() time.Time
 }
 
 // NewEngine constructs a policy Engine.
 func NewEngine(cfg *Config, state *StateStore) *Engine {
-	return &Engine{cfg: cfg, state: state, shadow: newShadowTracker()}
+	return NewEngineWithCarryover(cfg, state, nil)
+}
+
+// NewEngineWithCarryover constructs a policy Engine for hot-reload, carrying
+// over in-memory shadow windows for shadow services whose name and accounting
+// unit remain compatible while dropping windows for removed or changed services.
+func NewEngineWithCarryover(cfg *Config, state *StateStore, prev *Engine) *Engine {
+	nowFn := time.Now
+	if prev != nil && prev.now != nil {
+		nowFn = prev.now
+	}
+	return &Engine{
+		cfg:    cfg,
+		state:  state,
+		shadow: newShadowTracker(cfg, prev),
+		now:    nowFn,
+	}
+}
+
+// ShadowWindowStats returns internal window length, capacity, and running sum
+// for a shadow service (primarily for diagnostics and tests).
+func (e *Engine) ShadowWindowStats(service string) (reqLen, reqCap, spendLen, spendCap int, spendSum int64) {
+	if e == nil || e.shadow == nil {
+		return 0, 0, 0, 0, 0
+	}
+	w := e.shadow.getExisting(service)
+	if w == nil {
+		return 0, 0, 0, 0, 0
+	}
+	return w.stats()
 }
 
 // Config returns the underlying policy Config.
@@ -162,7 +292,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	}
 
 	upperMethod := strings.ToUpper(strings.TrimSpace(in.Method))
-	svc := e.matchService(in.Host, in.Port, normPath, upperMethod, in.UseTLS)
+	svc, methodMatched, enforceUnmatchedMethod := e.matchService(in.Host, in.Port, normPath, upperMethod, in.UseTLS)
 	if svc == nil {
 		if e.cfg.Defaults.UnmatchedHost == "passthrough" {
 			return &EvalResult{
@@ -222,20 +352,28 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		}
 	}
 
-	if !methodAllowed(upperMethod, svc.Methods) {
-		return finalize(&EvalResult{
+	if !methodMatched {
+		denyRes := &EvalResult{
 			Decision:       DecisionDeny,
 			ReasonCode:     "METHOD_DENIED",
 			Message:        fmt.Sprintf("HTTP method %s is not permitted for service %q", upperMethod, svc.Name),
 			Service:        svc,
 			NormalizedPath: normPath,
-		})
+		}
+		// When equal-rank route candidates mix enforce and shadow services and
+		// none declare this method, fail closed deterministically regardless of
+		// YAML declaration order (fixes V020-P0-01).
+		if enforceUnmatchedMethod {
+			return denyRes
+		}
+		return finalize(denyRes)
 	}
 
+	nowNano := e.now().UTC().UnixNano()
 	if svc.Rules.MaxRequestsPerMinute > 0 {
 		var allowed bool
 		if shadow {
-			allowed = e.shadow.checkAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute, time.Now().UTC().UnixNano())
+			allowed = e.shadow.checkAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute, nowNano)
 		} else {
 			var verr error
 			allowed, verr = e.state.CheckAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute)
@@ -333,18 +471,32 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 
 	// 4. Rolling 24h daily spend limit (durable atomic reservation in enforce mode;
 	// isolated in-memory rolling simulation in shadow mode so state.json is untouched).
+	// Note: In shadow mode, requests that subsequently qualify for HITL escalation
+	// are modeled optimistically as approved against the simulated 24h cap (providing
+	// a conservative upper bound for dry-run cap alerting).
 	var reserveID string
 	var dailyAfter int64
 	if rules.DailyLimit != nil && intent.AmountMinor != nil {
 		if shadow {
-			var ok bool
-			dailyAfter, ok = e.shadow.checkAndRecordSpend(svc.Name, *intent.AmountMinor, *rules.DailyLimit, time.Now().UTC().UnixNano())
+			var ok, overflow bool
+			dailyAfter, ok, overflow = e.shadow.checkAndRecordSpend(svc.Name, *intent.AmountMinor, *rules.DailyLimit, nowNano)
+			if overflow {
+				return finalize(&EvalResult{
+					Decision:        DecisionDeny,
+					ReasonCode:      "DAILY_LIMIT_EXCEEDED",
+					Message:         fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
+					Service:         svc,
+					NormalizedPath:  normPath,
+					Intent:          intent,
+					DailySpendAfter: dailyAfter,
+				})
+			}
 			if !ok {
 				scale, minorDigits := extractDisplaySpec(svc.Extract)
 				return finalize(&EvalResult{
 					Decision:        DecisionDeny,
 					ReasonCode:      "DAILY_LIMIT_EXCEEDED",
-					Message:         fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (shadow_after=%s, requested=%s)", FormatAmountDisplay(*rules.DailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay),
+					Message:         fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s)", FormatAmountDisplay(*rules.DailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay),
 					Service:         svc,
 					NormalizedPath:  normPath,
 					Intent:          intent,
@@ -354,7 +506,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		} else {
 			var ok bool
 			var serr error
-			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpend(svc.Name, in.RequestID, *intent.AmountMinor, *rules.DailyLimit)
+			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpendWithUnit(svc.Name, in.RequestID, ServiceAccountingUnit(svc), *intent.AmountMinor, *rules.DailyLimit)
 			if serr != nil {
 				return &EvalResult{
 					Decision:       DecisionDeny,
@@ -463,24 +615,25 @@ func extractDisplaySpec(ext *ExtractConfig) (int64, *int) {
 	return scale, ext.MinorUnitDigits
 }
 
-func (e *Engine) matchService(host string, port int, reqPath, upperMethod string, useTLS bool) *ServiceRule {
+func (e *Engine) matchService(host string, port int, reqPath, upperMethod string, useTLS bool) (svc *ServiceRule, methodMatched bool, enforceUnmatchedMethod bool) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if reqPath == "" {
 		reqPath = "/"
 	}
-	var best *ServiceRule
-	bestExactHost := false
-	bestPathLen := -1
-	bestMethodMatch := false
+	var (
+		bestExactHost bool
+		bestPathLen   = -1
+		candidates    []*ServiceRule
+	)
 
 	for i := range e.cfg.Services {
-		svc := &e.cfg.Services[i]
-		exact, ok := matchHost(host, svc.Host)
+		cand := &e.cfg.Services[i]
+		exact, ok := matchHost(host, cand.Host)
 		if !ok {
 			continue
 		}
-		if svc.Port != nil {
-			if *svc.Port != port {
+		if cand.Port != nil {
+			if *cand.Port != port {
 				continue
 			}
 		} else {
@@ -492,30 +645,48 @@ func (e *Engine) matchService(host string, port int, reqPath, upperMethod string
 				continue
 			}
 		}
-		if !matchPathPrefix(reqPath, svc.PathPrefix) {
+		if !matchPathPrefix(reqPath, cand.PathPrefix) {
 			continue
 		}
-		pathLen := len(svc.PathPrefix)
-		mMatch := methodAllowed(upperMethod, svc.Methods)
-
-		better := false
-		if best == nil {
-			better = true
-		} else if exact != bestExactHost {
-			better = exact
-		} else if pathLen != bestPathLen {
-			better = pathLen > bestPathLen
-		} else if mMatch && !bestMethodMatch {
-			better = true
-		}
-		if better {
-			best = svc
+		pathLen := len(cand.PathPrefix)
+		if len(candidates) == 0 || (exact && !bestExactHost) || (exact == bestExactHost && pathLen > bestPathLen) {
 			bestExactHost = exact
 			bestPathLen = pathLen
-			bestMethodMatch = mMatch
+			candidates = append(candidates[:0], cand)
+		} else if exact == bestExactHost && pathLen == bestPathLen {
+			candidates = append(candidates, cand)
 		}
 	}
-	return best
+	if len(candidates) == 0 {
+		return nil, false, false
+	}
+
+	// 1. Prefer the exact method-matching rule among equal-rank path candidates.
+	for _, c := range candidates {
+		if methodAllowed(upperMethod, c.Methods) {
+			return c, true, false
+		}
+	}
+
+	// 2. No equal-rank candidate declared this method. Pick deterministically
+	// (independent of YAML ordering): if ANY candidate is enforce, treat the
+	// undeclared method as strictly enforced METHOD_DENIED.
+	var repEnforce, repShadow *ServiceRule
+	for _, c := range candidates {
+		if !c.IsShadow() {
+			if repEnforce == nil || c.Name < repEnforce.Name {
+				repEnforce = c
+			}
+		} else {
+			if repShadow == nil || c.Name < repShadow.Name {
+				repShadow = c
+			}
+		}
+	}
+	if repEnforce != nil {
+		return repEnforce, false, true
+	}
+	return repShadow, false, false
 }
 
 func matchHost(actual, pattern string) (exact bool, ok bool) {

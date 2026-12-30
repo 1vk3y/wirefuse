@@ -839,3 +839,252 @@ services:
 		t.Fatalf("audit.VerifyFile after shadow + hot-reload failed: %v", err)
 	}
 }
+
+func TestV020P002AndP301AndP302ReloadUnitRejectAllowHeadersAndShutdownReload(t *testing.T) {
+	inFlightEntered := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var holdNextReq sync.Mutex
+	shouldHold := false
+
+	var upstreamCalls int
+	var callsMu sync.Mutex
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		holdNextReq.Lock()
+		h := shouldHold
+		holdNextReq.Unlock()
+		if h {
+			close(inFlightEntered)
+			<-releaseInFlight
+		}
+		callsMu.Lock()
+		upstreamCalls++
+		callsMu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer bankSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	writePolicy := func(scale, minorDigits, dailyLimit int) {
+		doc := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: unit
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: %d
+      minor_unit_digits: %d
+      currency_default: "USD"
+    rules:
+      auto_allow_max: %d
+      hard_deny_above: %d
+      daily_limit: %d
+`, bankURL.Hostname(), bankPort, scale, minorDigits, dailyLimit, dailyLimit, dailyLimit)
+		if err := os.WriteFile(policyPath, []byte(doc), 0o600); err != nil {
+			t.Fatalf("write policy: %v", err)
+		}
+	}
+	// Phase 1: scale=1, daily_limit=100
+	writePolicy(1, 0, 100)
+
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminToken = "v020-unit-token"
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", adminToken,
+			"--ca-dir", filepath.Join(tmp, "ca"),
+			"--audit", auditPath,
+			"--state", filepath.Join(tmp, "state.json"),
+			"--allow-private-upstream",
+		})
+	}()
+
+	httpClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		resp, err := httpClient.Get(adminBase + "/healthz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// V020-P3-01: verify RFC 9110 Allow headers on 405 responses across all 4 endpoints.
+	allowChecks := []struct {
+		method    string
+		path      string
+		wantAllow string
+	}{
+		{http.MethodPost, "/healthz", "GET, HEAD"},
+		{http.MethodPost, "/readyz", "GET, HEAD"},
+		{http.MethodPost, "/metrics", "GET, HEAD"},
+		{http.MethodGet, "/v1/policy/reload", "POST"},
+		{http.MethodHead, "/v1/policy/reload", "POST"},
+	}
+	for _, ac := range allowChecks {
+		req, _ := http.NewRequest(ac.method, adminBase+ac.path, nil)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			serveCancel()
+			t.Fatalf("%s %s: %v", ac.method, ac.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			serveCancel()
+			t.Fatalf("%s %s: got %d, want 405", ac.method, ac.path, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Allow"); got != ac.wantAllow {
+			serveCancel()
+			t.Fatalf("V020-P3-01 REGRESSION %s %s: Allow=%q, want %q", ac.method, ac.path, got, ac.wantAllow)
+		}
+		if ac.method == http.MethodHead && len(body) != 0 {
+			serveCancel()
+			t.Fatalf("HEAD %s 405 must have empty body, got %d bytes", ac.path, len(body))
+		}
+	}
+
+	pURL, _ := url.Parse("http://" + proxyAddr)
+	agentClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(pURL),
+			DisableKeepAlives: true,
+		},
+	}
+
+	// V020-P0-02: Spend 80 under scale=1/limit=100, then attempt hot-reload to scale=100/limit=10000!
+	r1, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":80}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("first transfer 80: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		serveCancel()
+		t.Fatalf("expected 200 for first 80, got %d", r1.StatusCode)
+	}
+
+	writePolicy(100, 2, 10000)
+	relReq, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/policy/reload", nil)
+	relReq.Header.Set("Authorization", "Bearer "+adminToken)
+	relResp, err := httpClient.Do(relReq)
+	if err != nil {
+		serveCancel()
+		t.Fatalf("reload request: %v", err)
+	}
+	relBody, _ := io.ReadAll(relResp.Body)
+	_ = relResp.Body.Close()
+	if relResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(relBody), "incompatible ledger accounting unit") {
+		serveCancel()
+		t.Fatalf("V020-P0-02 REGRESSION: unit-changing reload must fail 400, got status=%d body=%s", relResp.StatusCode, string(relBody))
+	}
+
+	// Next transfer of 30 MUST still be rejected under the preserved scale=1/limit=100 ledger (80+30 > 100)!
+	r2, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":30}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("second transfer 30: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, r2.Body)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusForbidden {
+		serveCancel()
+		t.Fatalf("V020-P0-02 REGRESSION: expected 403 DAILY_LIMIT_EXCEEDED for 30 after rejected unit reload, got %d", r2.StatusCode)
+	}
+
+	// V020-P3-02: Start an in-flight request, enter shutdown (readyz -> 503 closing=true),
+	// and verify POST /v1/policy/reload returns 503 instead of 200!
+	writePolicy(1, 0, 100) // restore valid compatible policy on disk
+	holdNextReq.Lock()
+	shouldHold = true
+	holdNextReq.Unlock()
+
+	inFlightDone := make(chan struct{})
+	go func() {
+		defer close(inFlightDone)
+		resp, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":10}`))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	<-inFlightEntered
+
+	// Trigger shutdown while proxySrv still has an in-flight request so adminSrv stays up briefly during proxy drain.
+	serveCancel()
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+		resp, err := httpClient.Get(adminBase + "/readyz")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(string(b), `"closing":true`) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	shutRelReq, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/policy/reload", nil)
+	shutRelReq.Header.Set("Authorization", "Bearer "+adminToken)
+	shutRelResp, err := httpClient.Do(shutRelReq)
+	if err != nil {
+		close(releaseInFlight)
+		t.Fatalf("reload during shutdown: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, shutRelResp.Body)
+	_ = shutRelResp.Body.Close()
+	if shutRelResp.StatusCode != http.StatusServiceUnavailable {
+		close(releaseInFlight)
+		t.Fatalf("V020-P3-02 REGRESSION: reload during shutdown returned %d, want 503", shutRelResp.StatusCode)
+	}
+
+	close(releaseInFlight)
+	<-inFlightDone
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("shutdown failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
+	}
+
+	callsMu.Lock()
+	gotCalls := upstreamCalls
+	callsMu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("expected exactly 2 upstream calls (80 + 10 in-flight; 30 blocked), got %d", gotCalls)
+	}
+	if _, err := audit.VerifyFile(auditPath); err != nil {
+		t.Fatalf("audit verify failed: %v", err)
+	}
+}
