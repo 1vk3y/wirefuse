@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -54,52 +55,100 @@ type shadowSpendEntry struct {
 }
 
 // shadowServiceWindow maintains bounded, per-service rolling velocity and
-// 24h spend queues with O(1) running sums and backing-array compaction so
-// shadow dry-run prediction matches Enforce semantics identically without
-// mutating state.json or retaining unbounded peak memory.
+// 24h spend queues with amortized O(1) monotonic head pruning, O(1) running
+// spend sums, and backing-array compaction so shadow dry-run prediction matches
+// Enforce semantics identically without O(n) scans on steady-state checks or
+// unbounded peak memory retention (V020-P2-01-R).
 type shadowServiceWindow struct {
-	mu       sync.Mutex
-	unit     string
-	reqs     []int64
-	spends   []shadowSpendEntry
-	spendSum int64
+	mu             sync.Mutex
+	unit           string
+	reqs           []int64
+	reqHead        int
+	reqLastTS      int64
+	reqMonotonic   bool
+	spends         []shadowSpendEntry
+	spendHead      int
+	spendLastTS    int64
+	spendMonotonic bool
+	spendSum       int64
 }
 
-func compactInt64Slice(s []int64) []int64 {
-	if cap(s) > 64 && len(s)*4 < cap(s) {
-		out := make([]int64, len(s), max(len(s)*2, 32))
-		copy(out, s)
-		return out
+func newShadowServiceWindow(unit string) *shadowServiceWindow {
+	return &shadowServiceWindow{
+		unit:           unit,
+		reqMonotonic:   true,
+		spendMonotonic: true,
 	}
-	return s
 }
 
-func compactSpendSlice(s []shadowSpendEntry) []shadowSpendEntry {
-	if cap(s) > 64 && len(s)*4 < cap(s) {
-		out := make([]shadowSpendEntry, len(s), max(len(s)*2, 32))
-		copy(out, s)
-		return out
+func compactInt64Queue(s []int64, head int) ([]int64, int) {
+	active := len(s) - head
+	if active == 0 {
+		if cap(s) > 64 {
+			return nil, 0
+		}
+		return s[:0], 0
 	}
-	return s
+	if head >= 64 && head*2 >= len(s) || (cap(s) > 64 && active*4 < cap(s)) {
+		out := make([]int64, active, max(active*2, 32))
+		copy(out, s[head:])
+		return out, 0
+	}
+	return s, head
+}
+
+func compactSpendQueue(s []shadowSpendEntry, head int) ([]shadowSpendEntry, int) {
+	active := len(s) - head
+	if active == 0 {
+		if cap(s) > 64 {
+			return nil, 0
+		}
+		return s[:0], 0
+	}
+	if head >= 64 && head*2 >= len(s) || (cap(s) > 64 && active*4 < cap(s)) {
+		out := make([]shadowSpendEntry, active, max(active*2, 32))
+		copy(out, s[head:])
+		return out, 0
+	}
+	return s, head
 }
 
 func (w *shadowServiceWindow) checkAndRecordVelocity(maxPerMin int, now int64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	// Prune expired entries from head (handles monotonic and non-monotonic clocks safely).
-	dst := 0
-	for _, ts := range w.reqs {
-		if isWithinRollingWindow(ts, now, velocityWindow) {
-			w.reqs[dst] = ts
-			dst++
+	if w.reqMonotonic && now >= w.reqLastTS {
+		// O(1) fast path when oldest element is still inside the window;
+		// amortized O(1) head pop for expired prefix elements.
+		for w.reqHead < len(w.reqs) && !isWithinRollingWindow(w.reqs[w.reqHead], now, velocityWindow) {
+			w.reqHead++
 		}
+		if w.reqHead > 0 {
+			w.reqs, w.reqHead = compactInt64Queue(w.reqs, w.reqHead)
+		}
+	} else {
+		// Fallback for non-monotonic clocks (e.g., NTP step-back or test clock rewind).
+		w.reqMonotonic = false
+		dst := 0
+		for i := w.reqHead; i < len(w.reqs); i++ {
+			ts := w.reqs[i]
+			if isWithinRollingWindow(ts, now, velocityWindow) {
+				w.reqs[dst] = ts
+				dst++
+			}
+		}
+		w.reqs, w.reqHead = compactInt64Queue(w.reqs[:dst], 0)
 	}
-	w.reqs = compactInt64Slice(w.reqs[:dst])
 
-	if len(w.reqs) >= maxPerMin {
+	if len(w.reqs)-w.reqHead >= maxPerMin {
 		// Mirror Enforce semantics: rejected requests do NOT consume rate capacity.
 		return false
+	}
+	if len(w.reqs) > w.reqHead && now < w.reqLastTS {
+		w.reqMonotonic = false
+	}
+	if now > w.reqLastTS {
+		w.reqLastTS = now
 	}
 	w.reqs = append(w.reqs, now)
 	return true
@@ -109,23 +158,33 @@ func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit, now i
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	// Prune expired entries from head and update running spendSum incrementally.
-	prunedAny := false
-	dst := 0
-	for _, e := range w.spends {
-		if isWithinRollingWindow(e.ts, now, dailySpendWindow) {
-			w.spends[dst] = e
-			dst++
-		} else {
-			w.spendSum -= e.amount
-			prunedAny = true
+	if w.spendMonotonic && now >= w.spendLastTS {
+		// O(1) fast path when oldest entry is still inside the 24h window;
+		// amortized O(1) head pop updating running spendSum incrementally.
+		for w.spendHead < len(w.spends) && !isWithinRollingWindow(w.spends[w.spendHead].ts, now, dailySpendWindow) {
+			w.spendSum -= w.spends[w.spendHead].amount
+			w.spendHead++
 		}
-	}
-	if prunedAny {
-		if dst == 0 {
-			w.spendSum = 0
+		if w.spendHead > 0 {
+			if w.spendHead == len(w.spends) {
+				w.spendSum = 0
+			}
+			w.spends, w.spendHead = compactSpendQueue(w.spends, w.spendHead)
 		}
-		w.spends = compactSpendSlice(w.spends[:dst])
+	} else {
+		w.spendMonotonic = false
+		dst := 0
+		var sum int64
+		for i := w.spendHead; i < len(w.spends); i++ {
+			e := w.spends[i]
+			if isWithinRollingWindow(e.ts, now, dailySpendWindow) {
+				w.spends[dst] = e
+				dst++
+				sum += e.amount
+			}
+		}
+		w.spendSum = sum
+		w.spends, w.spendHead = compactSpendQueue(w.spends[:dst], 0)
 	}
 
 	nextTotal, allowed, overflow := evaluateSpendAddition(w.spendSum, amountMinor, dailyLimit)
@@ -136,6 +195,12 @@ func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit, now i
 	if amountMinor == 0 {
 		return w.spendSum, true, false
 	}
+	if len(w.spends) > w.spendHead && now < w.spendLastTS {
+		w.spendMonotonic = false
+	}
+	if now > w.spendLastTS {
+		w.spendLastTS = now
+	}
 	w.spends = append(w.spends, shadowSpendEntry{ts: now, amount: amountMinor})
 	w.spendSum = nextTotal
 	return nextTotal, true, false
@@ -144,7 +209,7 @@ func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit, now i
 func (w *shadowServiceWindow) stats() (reqLen, reqCap, spendLen, spendCap int, spendSum int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return len(w.reqs), cap(w.reqs), len(w.spends), cap(w.spends), w.spendSum
+	return len(w.reqs) - w.reqHead, cap(w.reqs), len(w.spends) - w.spendHead, cap(w.spends), w.spendSum
 }
 
 // shadowTracker holds per-service dry-run rolling windows keyed by service name.
@@ -180,7 +245,7 @@ func newShadowTracker(cfg *Config, prev *Engine) *shadowTracker {
 				continue
 			}
 		}
-		st.services[svc.Name] = &shadowServiceWindow{unit: unit}
+		st.services[svc.Name] = newShadowServiceWindow(unit)
 	}
 	return st
 }
@@ -202,7 +267,7 @@ func (st *shadowTracker) windowFor(service string) *shadowServiceWindow {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if w = st.services[service]; w == nil {
-		w = &shadowServiceWindow{}
+		w = newShadowServiceWindow("")
 		st.services[service] = w
 	}
 	return w
@@ -483,7 +548,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			if overflow {
 				return finalize(&EvalResult{
 					Decision:        DecisionDeny,
-					ReasonCode:      "DAILY_LIMIT_EXCEEDED",
+					ReasonCode:      "AMOUNT_OVERFLOW",
 					Message:         fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
 					Service:         svc,
 					NormalizedPath:  normPath,
@@ -508,10 +573,25 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			var serr error
 			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpendWithUnit(svc.Name, in.RequestID, ServiceAccountingUnit(svc), *intent.AmountMinor, *rules.DailyLimit)
 			if serr != nil {
+				if errors.Is(serr, ErrAmountOverflow) {
+					return &EvalResult{
+						Decision:        DecisionDeny,
+						ReasonCode:      "AMOUNT_OVERFLOW",
+						Message:         fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
+						Service:         svc,
+						NormalizedPath:  normPath,
+						Intent:          intent,
+						DailySpendAfter: dailyAfter,
+					}
+				}
+				reason := "STATE_PERSISTENCE_ERROR"
+				if errors.Is(serr, ErrIncompatibleLedgerUnit) {
+					reason = "INCOMPATIBLE_LEDGER_UNIT"
+				}
 				return &EvalResult{
 					Decision:       DecisionDeny,
-					ReasonCode:     "STATE_PERSISTENCE_ERROR",
-					Message:        fmt.Sprintf("daily spend state persistence failed (fail-closed): %v", serr),
+					ReasonCode:     reason,
+					Message:        fmt.Sprintf("daily spend reservation failed (fail-closed): %v", serr),
 					Service:        svc,
 					StateError:     true,
 					NormalizedPath: normPath,

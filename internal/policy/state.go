@@ -107,15 +107,16 @@ type persistedState struct {
 // durable persistence (CreateTemp + Sync + Close + Rename + dir Sync) BEFORE
 // publishing updated in-memory state.
 type StateStore struct {
-	mu        sync.Mutex
-	path      string
-	lock      *fileLock
-	closed    bool
-	brokenErr error
-	now       func() time.Time
-	requests  map[string][]int64      // service -> unix nano timestamps (1m window)
-	spends    map[string][]spendEntry // service -> spend entries (24h window)
-	seq       uint64
+	mu          sync.Mutex
+	path        string
+	lock        *fileLock
+	closed      bool
+	brokenErr   error
+	now         func() time.Time
+	requests    map[string][]int64      // service -> unix nano timestamps (1m window)
+	spends      map[string][]spendEntry // service -> spend entries (24h window)
+	activeUnits map[string]string       // service -> authoritative enforced accounting unit
+	seq         uint64
 
 	// Optional fault-injection hook for tests (runs inside persistSnapshotLocked).
 	persistHook func(path string, data []byte) error
@@ -129,10 +130,11 @@ type StateStore struct {
 //     promoted to UNKNOWN so they remain counted against 24h caps until reconciled.
 func OpenState(path string) (*StateStore, error) {
 	st := &StateStore{
-		path:     path,
-		now:      time.Now,
-		requests: make(map[string][]int64),
-		spends:   make(map[string][]spendEntry),
+		path:        path,
+		now:         time.Now,
+		requests:    make(map[string][]int64),
+		spends:      make(map[string][]spendEntry),
+		activeUnits: make(map[string]string),
 	}
 	if path == "" {
 		return st, nil
@@ -322,16 +324,45 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 	}
 
 	now := s.now().UnixNano()
+
+	// Write-boundary unit invariant #1 (V020-P0-02-A): if an authoritative unit
+	// is currently bound for this service, refuse stale in-flight reservations
+	// captured under a different accounting unit before touching the ledger.
+	if unit != "" {
+		if pinned, ok := s.activeUnits[service]; ok && pinned != "" && pinned != unit {
+			return "", 0, false, fmt.Errorf("%w: stale request unit %s conflicts with active ledger unit %s for service %q",
+				ErrIncompatibleLedgerUnit, unit, pinned, service)
+		}
+	}
+
 	existing := s.spends[service]
 	kept := make([]spendEntry, 0, len(existing)+1)
 	var current int64
 	for _, e := range existing {
-		if isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) {
+		inWindow := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow)
+		inFlight := e.Status == SpendReserved || e.Status == SpendDispatching
+		if inWindow || inFlight {
+			// Write-boundary unit invariant #2 (V020-P0-02-A): never sum or mix
+			// active ledger entries recorded under an incompatible or unverified unit.
+			if unit != "" {
+				if e.Unit == "" {
+					return "", current, false, fmt.Errorf("%w: service %q has active untagged legacy ledger entries; migrate legacy state before reserving under %s",
+						ErrIncompatibleLedgerUnit, service, unit)
+				}
+				if e.Unit != unit {
+					return "", current, false, fmt.Errorf("%w: service %q has active ledger entry under %s, cannot reserve under %s",
+						ErrIncompatibleLedgerUnit, service, e.Unit, unit)
+				}
+			}
+		}
+		if inWindow {
 			var ok bool
 			current, ok = checkedAddInt64(current, e.AmountMinor)
 			if !ok {
 				return "", current, false, ErrAmountOverflow
 			}
+			kept = append(kept, e)
+		} else if inFlight {
 			kept = append(kept, e)
 		}
 	}
@@ -371,15 +402,18 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 // CheckServiceUnitCompatibility verifies that all active (in-window or
 // in-flight) spend entries persisted for service are compatible with
 // expectedUnit. For legacy v0.1.0 entries lacking a stored Unit tag,
-// compatibility is accepted only when legacyKnownUnit matches expectedUnit.
+// compatibility is accepted only when a trusted legacyKnownUnit is supplied
+// and matches expectedUnit; callers at startup MUST pass legacyKnownUnit="".
 func (s *StateStore) CheckServiceUnitCompatibility(service, expectedUnit, legacyKnownUnit string) error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.checkServiceUnitCompatibilityLocked(service, expectedUnit, legacyKnownUnit, s.now().UnixNano())
+}
 
-	now := s.now().UnixNano()
+func (s *StateStore) checkServiceUnitCompatibilityLocked(service, expectedUnit, legacyKnownUnit string, now int64) error {
 	for _, e := range s.spends[service] {
 		active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
 			e.Status == SpendReserved || e.Status == SpendDispatching
@@ -388,19 +422,99 @@ func (s *StateStore) CheckServiceUnitCompatibility(service, expectedUnit, legacy
 		}
 		if e.Unit != "" {
 			if e.Unit != expectedUnit {
-				return fmt.Errorf("%w: service %q has active ledger entries recorded under %s, cannot reload with %s",
+				return fmt.Errorf("%w: service %q has active ledger entries recorded under %s, cannot load with %s",
 					ErrIncompatibleLedgerUnit, service, e.Unit, expectedUnit)
 			}
 			continue
 		}
-		// Legacy entry without stored unit: only safe if the previously active
-		// enforced service config had the exact same unit.
 		if legacyKnownUnit == "" || legacyKnownUnit != expectedUnit {
-			return fmt.Errorf("%w: service %q has active legacy ledger entries with unverified unit, cannot safely reload to %s",
-				ErrIncompatibleLedgerUnit, service, expectedUnit)
+			return fmt.Errorf("%w: service %q has active legacy (v0.1.x) ledger entries without a stored accounting unit; confirm your policy matches the historical unit and run once with --migrate-legacy-state-units (or wait for the 24h rolling window to expire)",
+				ErrIncompatibleLedgerUnit, service)
 		}
 	}
 	return nil
+}
+
+// BindEnforcedUnits atomically validates all active ledger entries against the
+// enforced service accounting units (with zero implicit trust for untagged
+// legacy entries) and pins those units as authoritative inside StateStore so
+// stale in-flight requests from prior snapshots cannot write conflicting units.
+func (s *StateStore) BindEnforcedUnits(units map[string]string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return err
+	}
+	now := s.now().UnixNano()
+	for svc, expectedUnit := range units {
+		if err := s.checkServiceUnitCompatibilityLocked(svc, expectedUnit, "", now); err != nil {
+			return err
+		}
+	}
+	next := make(map[string]string, len(units))
+	for k, v := range units {
+		next[k] = v
+	}
+	s.activeUnits = next
+	return nil
+}
+
+// MigrateLegacyUnits explicitly stamps the operator-attested accounting unit
+// onto active untagged (v0.1.x) spend entries and atomically persists the
+// upgraded ledger under the exclusive file lock before returning (V020-P0-02-B).
+// Already-tagged entries are never overwritten and fail closed if they conflict.
+func (s *StateStore) MigrateLegacyUnits(units map[string]string) (int, error) {
+	if s == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return 0, err
+	}
+
+	now := s.now().UnixNano()
+	nextSpends := make(map[string][]spendEntry, len(s.spends))
+	migrated := 0
+
+	for svc, entries := range s.spends {
+		kept := make([]spendEntry, 0, len(entries))
+		for _, e := range entries {
+			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
+				e.Status == SpendReserved || e.Status == SpendDispatching
+			if !active {
+				continue
+			}
+			if e.Unit == "" {
+				targetUnit := units[svc]
+				if targetUnit == "" {
+					return 0, fmt.Errorf("%w: cannot migrate active legacy ledger entries for service %q without an enforced daily_limit policy declaring its accounting unit",
+						ErrIncompatibleLedgerUnit, svc)
+				}
+				e.Unit = targetUnit
+				migrated++
+			} else if targetUnit := units[svc]; targetUnit != "" && e.Unit != targetUnit {
+				return 0, fmt.Errorf("%w: service %q already has tagged ledger entries under %s, cannot migrate to %s",
+					ErrIncompatibleLedgerUnit, svc, e.Unit, targetUnit)
+			}
+			kept = append(kept, e)
+		}
+		if len(kept) > 0 {
+			nextSpends[svc] = kept
+		}
+	}
+
+	if migrated == 0 {
+		return 0, nil
+	}
+	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
+		return 0, err
+	}
+	s.spends = nextSpends
+	return migrated, nil
 }
 
 // MarkDispatched transitions a RESERVED entry to DISPATCHING before sending the

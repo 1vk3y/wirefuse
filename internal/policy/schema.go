@@ -417,6 +417,25 @@ func ServiceAccountingUnit(svc *ServiceRule) string {
 	)
 }
 
+// EnforcedServiceUnits returns the map of service name -> canonical accounting
+// unit for every enforced service in cfg that configures a daily_limit.
+func EnforcedServiceUnits(cfg *Config) map[string]string {
+	units := make(map[string]string)
+	if cfg == nil {
+		return units
+	}
+	for i := range cfg.Services {
+		svc := &cfg.Services[i]
+		if svc.Rules.DailyLimit == nil || svc.IsShadow() {
+			continue
+		}
+		if u := ServiceAccountingUnit(svc); u != "" {
+			units[svc.Name] = u
+		}
+	}
+	return units
+}
+
 // CheckReloadLedgerCompatibility verifies that hot-reloading from oldCfg to
 // newCfg will not mix incompatible monetary accounting units in state for any
 // service with enforced daily spend tracking (or active persisted 24h entries).

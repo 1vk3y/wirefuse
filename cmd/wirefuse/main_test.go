@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/1vk3y/wirefuse/internal/audit"
 	"github.com/1vk3y/wirefuse/internal/hitl"
+	"github.com/1vk3y/wirefuse/internal/policy"
 )
 
 func freeLocalAddr(t *testing.T) string {
@@ -1086,5 +1088,397 @@ services:
 	}
 	if _, err := audit.VerifyFile(auditPath); err != nil {
 		t.Fatalf("audit verify failed: %v", err)
+	}
+}
+
+// TestV020P002AInFlightRequestAcrossShadowAndRemovalDoubleReload reproduces
+// Codex's V020-P0-02-A race over a live HTTP server: an old request captures
+// the scale=1 snapshot while still streaming its body (0 entries in ledger),
+// two reloads switch via shadow OR service removal into enforce(scale=100),
+// and the old request then finishes its body. The stale unit=scale=1 request
+// MUST fail closed at the ledger write boundary (503 INCOMPATIBLE_LEDGER_UNIT)
+// with zero mixed units written to state.json.
+func TestV020P002AInFlightRequestAcrossShadowAndRemovalDoubleReload(t *testing.T) {
+	for _, midMode := range []string{"shadow", "remove"} {
+		t.Run("Via_"+midMode, func(t *testing.T) {
+			var upstreamCalls int
+			var callsMu sync.Mutex
+			bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				callsMu.Lock()
+				upstreamCalls++
+				callsMu.Unlock()
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, `{"status":"OK"}`)
+			}))
+			defer bankSrv.Close()
+
+			bankURL, _ := url.Parse(bankSrv.URL)
+			bankPort, _ := strconv.Atoi(bankURL.Port())
+
+			tmp := t.TempDir()
+			policyPath := filepath.Join(tmp, "policy.yaml")
+			statePath := filepath.Join(tmp, "state.json")
+			auditPath := filepath.Join(tmp, "audit.jsonl")
+
+			writeUnitPolicy := func(enforcement string, scale, limit int, includeSvc bool) {
+				var doc string
+				if !includeSvc {
+					doc = "version: 1\ndefaults:\n  unmatched_host: deny\nservices: []\n"
+				} else {
+					doc = fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: unit
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    enforcement: %s
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: %d
+      currency_default: "USD"
+    rules:
+      auto_allow_max: %d
+      hard_deny_above: %d
+      daily_limit: %d
+`, bankURL.Hostname(), bankPort, enforcement, scale, limit, limit, limit)
+				}
+				if err := os.WriteFile(policyPath, []byte(doc), 0o600); err != nil {
+					t.Fatalf("write policy: %v", err)
+				}
+			}
+			writeUnitPolicy("enforce", 1, 100, true)
+
+			proxyAddr := freeLocalAddr(t)
+			adminAddr := freeLocalAddr(t)
+			adminBase := "http://" + adminAddr
+			const adminToken = "v020-p002a-token"
+
+			serveCtx, serveCancel := context.WithCancel(context.Background())
+			serveDone := make(chan error, 1)
+			go func() {
+				serveDone <- runServeContext(serveCtx, []string{
+					"-c", policyPath,
+					"--listen", proxyAddr,
+					"--admin", adminAddr,
+					"--admin-token", adminToken,
+					"--ca-dir", filepath.Join(tmp, "ca"),
+					"--audit", auditPath,
+					"--state", statePath,
+					"--allow-private-upstream",
+				})
+			}()
+
+			httpClient := &http.Client{
+				Timeout:   3 * time.Second,
+				Transport: &http.Transport{DisableKeepAlives: true},
+			}
+			for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+				resp, err := httpClient.Get(adminBase + "/healthz")
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			reloadNow := func() {
+				req, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/policy/reload", nil)
+				req.Header.Set("Authorization", "Bearer "+adminToken)
+				resp, err := httpClient.Do(req)
+				if err != nil {
+					serveCancel()
+					t.Fatalf("reload: %v", err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					serveCancel()
+					t.Fatalf("expected 200 reload, got %d: %s", resp.StatusCode, string(body))
+				}
+			}
+
+			// Start R1 streaming its body slowly so handlePipeline captures the scale=1
+			// snapshot BEFORE Reload #1 & Reload #2 execute!
+			pr, pw := io.Pipe()
+			pURL, _ := url.Parse("http://" + proxyAddr)
+			agentClient := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: &http.Transport{
+					Proxy:             http.ProxyURL(pURL),
+					DisableKeepAlives: true,
+				},
+			}
+
+			r1StatusCh := make(chan int, 1)
+			r1BodyCh := make(chan string, 1)
+			go func() {
+				req, _ := http.NewRequest(http.MethodPost, bankSrv.URL+"/v1/transfer", pr)
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := agentClient.Do(req)
+				if err != nil {
+					r1StatusCh <- -1
+					r1BodyCh <- err.Error()
+					return
+				}
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				r1StatusCh <- resp.StatusCode
+				r1BodyCh <- string(b)
+			}()
+
+			// Write first chunk so proxy receives request headers and captures scale=1 runtime snapshot.
+			if _, err := pw.Write([]byte(`{"amount":`)); err != nil {
+				serveCancel()
+				t.Fatalf("pipe write 1: %v", err)
+			}
+			// Wait briefly for proxy handlePipeline to enter Stage 1 body read.
+			time.Sleep(40 * time.Millisecond)
+
+			// Reload #1: transition via shadow or service removal (ledger still empty -> 200).
+			if midMode == "shadow" {
+				writeUnitPolicy("shadow", 1, 100, true)
+			} else {
+				writeUnitPolicy("enforce", 1, 100, false)
+			}
+			reloadNow()
+
+			// Reload #2: re-enable enforce under scale=100, daily_limit=10000 (200 -> pins scale=100 in StateStore!).
+			writeUnitPolicy("enforce", 100, 10000, true)
+			reloadNow()
+
+			// Release R1's body ("80}") -> R1 enters EvaluateRequest under stale scale=1 snapshot!
+			_, _ = pw.Write([]byte(`80}`))
+			_ = pw.Close()
+
+			st1 := <-r1StatusCh
+			b1 := <-r1BodyCh
+			if st1 != http.StatusServiceUnavailable || !strings.Contains(b1, "INCOMPATIBLE_LEDGER_UNIT") {
+				serveCancel()
+				t.Fatalf("V020-P0-02-A REGRESSION (%s): stale in-flight scale=1 request was not rejected! status=%d body=%s", midMode, st1, b1)
+			}
+
+			// New request R2 (30 -> 3000 minor under scale=100) succeeds cleanly with pure scale=100 ledger!
+			r2, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":30}`))
+			if err != nil {
+				serveCancel()
+				t.Fatalf("R2: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, r2.Body)
+			_ = r2.Body.Close()
+			if r2.StatusCode != http.StatusOK {
+				serveCancel()
+				t.Fatalf("R2 expected 200 under scale=100, got %d", r2.StatusCode)
+			}
+
+			serveCancel()
+			if err := <-serveDone; err != nil {
+				t.Fatalf("shutdown: %v", err)
+			}
+
+			callsMu.Lock()
+			gotCalls := upstreamCalls
+			callsMu.Unlock()
+			if gotCalls != 1 {
+				t.Fatalf("V020-P0-02-A REGRESSION (%s): expected exactly 1 upstream call (R2 only), got %d", midMode, gotCalls)
+			}
+
+			// Verify persisted state.json opens cleanly with scale=100 (zero mixed-unit corruption!).
+			verifySt, err := policy.OpenState(statePath)
+			if err != nil {
+				t.Fatalf("reopen state: %v", err)
+			}
+			if gotSpend := verifySt.DailySpendSnapshot("unit"); gotSpend != 3000 {
+				_ = verifySt.Close()
+				t.Fatalf("expected pure scale=100 spend=3000 (not 3080!), got %d", gotSpend)
+			}
+			_ = verifySt.Close()
+		})
+	}
+}
+
+// TestV020P002BLegacyStateRestartFailClosedAndExplicitMigration reproduces
+// Codex's V020-P0-02-B restart scenario: an active untagged v0.1.0 spend entry
+// (amount=80, Unit="") MUST fail closed on startup regardless of whether the
+// new policy declares scale=100 or scale=1, and can only proceed after an
+// explicit --migrate-legacy-state-units attestation that permanently tags the
+// persisted entries on disk.
+func TestV020P002BLegacyStateRestartFailClosedAndExplicitMigration(t *testing.T) {
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer bankSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	tmp := t.TempDir()
+	statePath := filepath.Join(tmp, "state.json")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	caDir := filepath.Join(tmp, "ca")
+
+	// Seed a legacy v0.1.0 COMMITTED spend entry (amount=80, Unit="") on disk.
+	seedSt, err := policy.OpenState(statePath)
+	if err != nil {
+		t.Fatalf("seed OpenState: %v", err)
+	}
+	resID, _, ok, err := seedSt.ReserveDailySpend("unit", "legacy_req_1", 80, 100)
+	if err != nil || !ok {
+		t.Fatalf("seed reserve: ok=%v err=%v", ok, err)
+	}
+	if err := seedSt.MarkDispatched("unit", resID); err != nil {
+		t.Fatalf("seed dispatch: %v", err)
+	}
+	if err := seedSt.MarkCommitted("unit", resID); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+	if err := seedSt.Close(); err != nil {
+		t.Fatalf("seed close: %v", err)
+	}
+
+	writeCfg := func(name string, scale, limit int) string {
+		p := filepath.Join(tmp, name)
+		doc := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: unit
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: %d
+      currency_default: "USD"
+    rules:
+      auto_allow_max: %d
+      hard_deny_above: %d
+      daily_limit: %d
+`, bankURL.Hostname(), bankPort, scale, limit, limit, limit)
+		if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	policyScale1 := writeCfg("policy-scale1.yaml", 1, 100)
+	policyScale100 := writeCfg("policy-scale100.yaml", 100, 10000)
+
+	// 1. Default restart with scale=100 MUST fail closed (cannot silently adopt scale=100!).
+	if err := runServeContext(context.Background(), []string{
+		"-c", policyScale100,
+		"--listen", freeLocalAddr(t),
+		"--admin", freeLocalAddr(t),
+		"--ca-dir", caDir,
+		"--audit", auditPath,
+		"--state", statePath,
+		"--allow-private-upstream",
+	}); !errors.Is(err, policy.ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V020-P0-02-B REGRESSION: restart with scale=100 over untagged legacy state must fail with ErrIncompatibleLedgerUnit, got %v", err)
+	}
+
+	// 2. Default restart with scale=1 ALSO fails closed until operator explicitly attests --migrate-legacy-state-units!
+	if err := runServeContext(context.Background(), []string{
+		"-c", policyScale1,
+		"--listen", freeLocalAddr(t),
+		"--admin", freeLocalAddr(t),
+		"--ca-dir", caDir,
+		"--audit", auditPath,
+		"--state", statePath,
+		"--allow-private-upstream",
+	}); !errors.Is(err, policy.ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V020-P0-02-B REGRESSION: default restart over untagged legacy state must require explicit migration, got %v", err)
+	}
+
+	// 3. Explicit --migrate-legacy-state-units with matching scale=1 succeeds, tags disk state, and blocks 30!
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyScale1,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", "mig-token",
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+			"--allow-private-upstream",
+			"--migrate-legacy-state-units",
+		})
+	}()
+
+	httpClient := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		resp, err := httpClient.Get("http://" + adminAddr + "/healthz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	pURL, _ := url.Parse("http://" + proxyAddr)
+	agentClient := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(pURL),
+			DisableKeepAlives: true,
+		},
+	}
+	r30, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":30}`))
+	if err != nil {
+		serveCancel()
+		t.Fatalf("post 30: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, r30.Body)
+	_ = r30.Body.Close()
+	if r30.StatusCode != http.StatusForbidden {
+		serveCancel()
+		t.Fatalf("expected 403 DAILY_LIMIT_EXCEEDED for 30 over migrated 80/100 ledger, got %d", r30.StatusCode)
+	}
+
+	serveCancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("shutdown after migration: %v", err)
+	}
+
+	// 4. Subsequent restart with scale=100 fails closed BOTH without AND with --migrate-legacy-state-units!
+	for _, extra := range [][]string{nil, {"--migrate-legacy-state-units"}} {
+		args := []string{
+			"-c", policyScale100,
+			"--listen", freeLocalAddr(t),
+			"--admin", freeLocalAddr(t),
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+			"--allow-private-upstream",
+		}
+		args = append(args, extra...)
+		if err := runServeContext(context.Background(), args); !errors.Is(err, policy.ErrIncompatibleLedgerUnit) {
+			t.Fatalf("migrated ledger must permanently reject scale=100 restart (extra=%v), got %v", extra, err)
+		}
+	}
+
+	if _, err := audit.VerifyFile(auditPath); err != nil {
+		t.Fatalf("audit verify after migration failed: %v", err)
 	}
 }

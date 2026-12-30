@@ -131,6 +131,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	slackUserIDsRaw := fs.String("slack-user-ids", os.Getenv("WIREFUSE_SLACK_USER_IDS"), "optional comma-separated authorized Slack user IDs")
 	slackProxyURL := fs.String("slack-proxy", os.Getenv("WIREFUSE_SLACK_PROXY"), "optional HTTP/HTTPS proxy URL for Slack API & Socket Mode")
 	allowPrivate := fs.Bool("allow-private-upstream", false, "allow dialing private/loopback upstreams (testing only)")
+	migrateLegacyUnits := fs.Bool("migrate-legacy-state-units", false, "explicitly stamp current policy accounting units onto active untagged v0.1.x state.json entries on startup")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -162,20 +163,33 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}
 	defer func() { _ = stateStore.Close() }()
 
-	// Fail closed on startup if active persisted spend entries in state.json
-	// carry an explicit accounting unit incompatible with the loaded policy.
-	for i := range cfg.Services {
-		svc := &cfg.Services[i]
-		if svc.Rules.DailyLimit == nil || svc.IsShadow() {
-			continue
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// Enforce ledger accounting unit consistency on startup (V020-P0-02-B):
+	// active untagged v0.1.x ledger entries NEVER silently adopt a new config's
+	// unit; operators must either wait for the 24h window to expire or attest
+	// historical unit match explicitly with --migrate-legacy-state-units.
+	enforcedUnits := policy.EnforcedServiceUnits(cfg)
+	if *migrateLegacyUnits {
+		migrated, merr := stateStore.MigrateLegacyUnits(enforcedUnits)
+		if merr != nil {
+			return merr
 		}
-		unit := policy.ServiceAccountingUnit(svc)
-		if err := stateStore.CheckServiceUnitCompatibility(svc.Name, unit, unit); err != nil {
-			return err
+		if migrated > 0 {
+			if _, aerr := auditLog.Record(audit.Event{
+				EventType: "STATE_LEGACY_UNITS_MIGRATED",
+				Decision:  "ALLOW",
+				Reason:    "EXPLICIT_UNIT_MIGRATION",
+				Note:      fmt.Sprintf("migrated=%d", migrated),
+			}); aerr != nil {
+				return fmt.Errorf("audit legacy state unit migration: %w", aerr)
+			}
+			logger.Info("migrated active legacy ledger entries with attested accounting units", "entries", migrated)
 		}
 	}
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := stateStore.BindEnforcedUnits(enforcedUnits); err != nil {
+		return err
+	}
 	token := strings.TrimSpace(*adminToken)
 	if token == "" {
 		token = randomHex(16)
@@ -385,6 +399,22 @@ func runServeContext(runCtx context.Context, args []string) error {
 			return reloadReport{}, http.StatusServiceUnavailable, errors.New("wirefuse is shutting down; policy reload rejected")
 		}
 
+		// Atomically validate and bind the new authoritative enforced accounting
+		// units inside StateStore BEFORE auditing and swapping runtime snapshots
+		// (closes any TOCTOU window with in-flight reservations, V020-P0-02-A).
+		oldEnforcedUnits := policy.EnforcedServiceUnits(prevCfg)
+		newEnforcedUnits := policy.EnforcedServiceUnits(newCfg)
+		if bindErr := stateStore.BindEnforcedUnits(newEnforcedUnits); bindErr != nil {
+			metricsReg.IncPolicyReload(false)
+			_, _ = auditLog.Record(audit.Event{
+				EventType: "POLICY_RELOAD_FAILED",
+				Decision:  "ERROR",
+				Reason:    "INCOMPATIBLE_LEDGER_UNIT",
+				Note:      fmt.Sprintf("trigger=%s err=%v", trigger, bindErr),
+			})
+			return reloadReport{}, http.StatusBadRequest, bindErr
+		}
+
 		// Persist POLICY_RELOADED audit BEFORE swapping active runtime state (fail-closed).
 		if _, aerr := auditLog.Record(audit.Event{
 			EventType: "POLICY_RELOADED",
@@ -392,6 +422,8 @@ func runServeContext(runCtx context.Context, args []string) error {
 			Reason:    "HOT_RELOAD",
 			Note:      fmt.Sprintf("trigger=%s services=%d shadow=%d secrets=%d", trigger, len(newCfg.Services), shadowCount, len(newCfg.Secrets)),
 		}); aerr != nil {
+			// Restore previous active unit bindings on audit rollback!
+			_ = stateStore.BindEnforcedUnits(oldEnforcedUnits)
 			metricsReg.IncPolicyReload(false)
 			return reloadReport{}, http.StatusServiceUnavailable, fmt.Errorf("audit policy reload failed (keeping previous policy): %w", aerr)
 		}

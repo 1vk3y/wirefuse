@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// maxCounterSeries bounds distinct label combinations stored per counter map so
-// misconfigured ephemeral service names cannot cause unbounded memory or scrape
-// growth (overflow series aggregate cleanly under service="_overflow").
+// maxCounterSeries enforces a strict upper bound on total distinct series per
+// counter map (reserving 1 guaranteed catch-all overflow slot so total map size
+// never exceeds maxCounterSeries even under unbounded service/decision/reason
+// combinations, with zero lost counts).
 const maxCounterSeries = 4096
 
 // approvalWaitBuckets defines Prometheus histogram upper bounds in seconds for
@@ -97,8 +98,8 @@ func (r *Registry) IncRequest(service, decision, reason string) {
 		reason:   normalizeLabel(reason, "UNKNOWN"),
 	}
 	r.mu.Lock()
-	if _, exists := r.requests[k]; !exists && len(r.requests) >= maxCounterSeries {
-		k.service = "_overflow"
+	if _, exists := r.requests[k]; !exists && len(r.requests) >= maxCounterSeries-1 {
+		k = reqKey{service: "_overflow", decision: "overflow", reason: "CARDINALITY_CAP"}
 	}
 	r.requests[k]++
 	r.mu.Unlock()
@@ -115,8 +116,8 @@ func (r *Registry) IncShadowWould(service, wouldDecision, wouldReason string) {
 		wouldReason:   normalizeLabel(wouldReason, "UNKNOWN"),
 	}
 	r.mu.Lock()
-	if _, exists := r.shadowWould[k]; !exists && len(r.shadowWould) >= maxCounterSeries {
-		k.service = "_overflow"
+	if _, exists := r.shadowWould[k]; !exists && len(r.shadowWould) >= maxCounterSeries-1 {
+		k = shadowKey{service: "_overflow", wouldDecision: "overflow", wouldReason: "CARDINALITY_CAP"}
 	}
 	r.shadowWould[k]++
 	r.mu.Unlock()
@@ -129,7 +130,7 @@ func (r *Registry) IncSecretRedacted(service string) {
 	}
 	svc := normalizeLabel(service, "_unmatched")
 	r.mu.Lock()
-	if _, exists := r.secretsRedacted[svc]; !exists && len(r.secretsRedacted) >= maxCounterSeries {
+	if _, exists := r.secretsRedacted[svc]; !exists && len(r.secretsRedacted) >= maxCounterSeries-1 {
 		svc = "_overflow"
 	}
 	r.secretsRedacted[svc]++

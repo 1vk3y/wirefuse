@@ -262,7 +262,8 @@ Verify the SHA-256 audit log offline at any time:
 - **Zero-Dependency Observability (Admin Listener)**:
   - `GET /healthz` — process liveness probe (`200 OK`)
   - `GET /readyz` — fail-closed readiness probe (`503` if spend ledger or audit chain enters broken state, or while shutting down)
-  - `GET /metrics` — Prometheus Text Exposition Format (`wirefuse_requests_total`, `wirefuse_shadow_would_total`, `wirefuse_daily_spend_minor`, `wirefuse_daily_limit_minor`, `wirefuse_approval_wait_seconds`, `wirefuse_ledger_broken`, `wirefuse_audit_broken`, `wirefuse_policy_reloads_total`). Use stable logical service names (avoid ephemeral instance/deployment IDs in `services[].name`); overflow series cap cleanly under `_overflow`.
+  - `GET /metrics` — Prometheus Text Exposition Format (`wirefuse_requests_total`, `wirefuse_shadow_would_total`, `wirefuse_daily_spend_minor`, `wirefuse_daily_limit_minor`, `wirefuse_approval_wait_seconds`, `wirefuse_ledger_broken`, `wirefuse_audit_broken`, `wirefuse_policy_reloads_total`). Use stable logical service names (avoid ephemeral instance/deployment IDs in `services[].name`); each counter family enforces a strict `4,096`-series cap (folding overflow into `_overflow`).
+- **Upgrading active `v0.1.x` ledgers**: `v0.2.0` tags each persisted spend entry with its canonical accounting unit (`format`, `amount`, `amount_scale`, `currency`). If upgrading with active (`<24h`) untagged `v0.1.x` entries in `state.json`, WireFuse fails closed until you either let the 24h window expire or run once with `--migrate-legacy-state-units` using the matching historical `policy.yaml`.
 
 ---
 

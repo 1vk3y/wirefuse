@@ -79,20 +79,42 @@ func TestRegistryWritePrometheusAndConcurrency(t *testing.T) {
 
 func TestRegistryCardinalityOverflowGuard(t *testing.T) {
 	reg := NewRegistry("v0.2.0-test")
-	for i := 0; i < maxCounterSeries+50; i++ {
-		svc := "ephemeral-" + strings.Repeat("x", 4) + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
-		reg.IncRequest(svc, "ALLOW", "POLICY_AUTO_ALLOW")
-		reg.IncShadowWould(svc, "DENY", "PAYEE_DENIED")
+	decisions := []struct{ dec, reason string }{
+		{"ALLOW", "POLICY_AUTO_ALLOW"},
+		{"DENY", "PAYEE_DENIED"},
+		{"DENY", "DAILY_LIMIT_EXCEEDED"},
+		{"ESCALATE", "AMOUNT_REQUIRES_APPROVAL"},
+		{"UNKNOWN", "UPSTREAM_OUTCOME_UNKNOWN"},
+	}
+	for i := 0; i < maxCounterSeries+1000; i++ {
+		svc := "ephemeral-" + time.Duration(i).String()
+		d := decisions[i%len(decisions)]
+		reg.IncRequest(svc, d.dec, d.reason)
+		reg.IncShadowWould(svc, d.dec, d.reason)
 		reg.IncSecretRedacted(svc)
 	}
 	reg.mu.Lock()
 	reqLen := len(reg.requests)
 	shLen := len(reg.shadowWould)
 	redLen := len(reg.secretsRedacted)
+	var reqSum, shSum, redSum uint64
+	for _, v := range reg.requests {
+		reqSum += v
+	}
+	for _, v := range reg.shadowWould {
+		shSum += v
+	}
+	for _, v := range reg.secretsRedacted {
+		redSum += v
+	}
 	reg.mu.Unlock()
 
-	if reqLen > maxCounterSeries+1 || shLen > maxCounterSeries+1 || redLen > maxCounterSeries+1 {
-		t.Fatalf("cardinality overflow guard failed: req=%d sh=%d red=%d (cap=%d)", reqLen, shLen, redLen, maxCounterSeries)
+	if reqLen > maxCounterSeries || shLen > maxCounterSeries || redLen > maxCounterSeries {
+		t.Fatalf("V020-P3-03-R REGRESSION: exceeded strict maxCounterSeries=%d: req=%d sh=%d red=%d", maxCounterSeries, reqLen, shLen, redLen)
+	}
+	wantTotal := uint64(maxCounterSeries + 1000)
+	if reqSum != wantTotal || shSum != wantTotal || redSum != wantTotal {
+		t.Fatalf("lost counts under cardinality cap: req=%d sh=%d red=%d want=%d", reqSum, shSum, redSum, wantTotal)
 	}
 	var buf bytes.Buffer
 	reg.WritePrometheus(&buf, RuntimeSnapshot{})

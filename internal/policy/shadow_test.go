@@ -584,3 +584,184 @@ func TestV020P002ReloadLedgerUnitCompatibility(t *testing.T) {
 		t.Fatalf("V020-P0-02 REGRESSION: remove-then-readd bypassed persisted unit check: %v", err)
 	}
 }
+
+func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cur := base
+	nowFn := func() time.Time { return cur }
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	st.now = nowFn
+
+	const unit1 = "fmt=json|amt=amount|scale=1|cur=|curdef=USD"
+	const unit100 = "fmt=json|amt=amount|scale=100|cur=|curdef=USD"
+
+	// 1. Direct write-boundary check: active unit1 entry rejects unit100 reservation.
+	if _, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r1", unit1, 80, 100); err != nil || !ok {
+		t.Fatalf("first unit1 reserve: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r2", unit100, 3000, 10000); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
+		t.Fatalf("V020-P0-02-A REGRESSION: write boundary allowed unit100 over active unit1: ok=%v err=%v", ok, err)
+	}
+
+	// 2. Active unit pinning rejects stale in-flight reservation even when ledger is empty.
+	stEmpty, _ := OpenState("")
+	stEmpty.now = nowFn
+	if err := stEmpty.BindEnforcedUnits(map[string]string{"bank": unit100}); err != nil {
+		t.Fatalf("BindEnforcedUnits: %v", err)
+	}
+	if _, _, ok, err := stEmpty.ReserveDailySpendWithUnit("bank", "stale", unit1, 80, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
+		t.Fatalf("V020-P0-02-A REGRESSION: stale unit1 bypassed active unit100 pin: ok=%v err=%v", ok, err)
+	}
+	_ = st.Close()
+
+	// 3. Legacy v0.1.0 untagged active entry: rejected by default, migrated explicitly, permanently tagged on disk.
+	legPath := filepath.Join(t.TempDir(), "legacy-state.json")
+	legSt, err := OpenState(legPath)
+	if err != nil {
+		t.Fatalf("OpenState legacy: %v", err)
+	}
+	legSt.now = nowFn
+	resID, _, ok, err := legSt.ReserveDailySpend("unit", "leg1", 80, 100)
+	if err != nil || !ok {
+		t.Fatalf("legacy ReserveDailySpend: ok=%v err=%v", ok, err)
+	}
+	if err := legSt.MarkDispatched("unit", resID); err != nil {
+		t.Fatalf("MarkDispatched: %v", err)
+	}
+	if err := legSt.MarkCommitted("unit", resID); err != nil {
+		t.Fatalf("MarkCommitted: %v", err)
+	}
+
+	// Default BindEnforcedUnits MUST reject active untagged legacy entries (even for unit1!).
+	if err := legSt.BindEnforcedUnits(map[string]string{"unit": unit100}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V020-P0-02-B REGRESSION: untagged legacy ledger accepted unit100: %v", err)
+	}
+	if err := legSt.BindEnforcedUnits(map[string]string{"unit": unit1}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V020-P0-02-B REGRESSION: untagged legacy ledger accepted unit1 without migration: %v", err)
+	}
+	// Write boundary also rejects reserving with a tagged unit over an unmigrated legacy entry.
+	if _, _, _, err := legSt.ReserveDailySpendWithUnit("unit", "r2", unit100, 3000, 10000); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("write boundary must reject tagged reserve over unmigrated legacy entry: %v", err)
+	}
+
+	// Explicit migration stamps unit1 atomically onto disk.
+	migrated, err := legSt.MigrateLegacyUnits(map[string]string{"unit": unit1})
+	if err != nil || migrated != 1 {
+		t.Fatalf("MigrateLegacyUnits: migrated=%d err=%v", migrated, err)
+	}
+	if err := legSt.BindEnforcedUnits(map[string]string{"unit": unit1}); err != nil {
+		t.Fatalf("BindEnforcedUnits after migration: %v", err)
+	}
+	_ = legSt.Close()
+
+	// Reopen from disk: tagged entries now permanently reject unit100 (even if MigrateLegacyUnits is retried!).
+	reopened, err := OpenState(legPath)
+	if err != nil {
+		t.Fatalf("reopen legacy: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reopened.now = nowFn
+	if err := reopened.BindEnforcedUnits(map[string]string{"unit": unit100}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("reopened migrated ledger accepted unit100: %v", err)
+	}
+	if _, err := reopened.MigrateLegacyUnits(map[string]string{"unit": unit100}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("MigrateLegacyUnits must never overwrite already-tagged unit1 with unit100: %v", err)
+	}
+	if err := reopened.BindEnforcedUnits(map[string]string{"unit": unit1}); err != nil {
+		t.Fatalf("reopened migrated ledger should accept matching unit1: %v", err)
+	}
+
+	// 4. Naturally expired (>24h) committed legacy untagged entries do NOT block BindEnforcedUnits.
+	expSt, _ := OpenState("")
+	expSt.now = nowFn
+	oldID, _, _, _ := expSt.ReserveDailySpend("unit", "old", 80, 100)
+	_ = expSt.MarkDispatched("unit", oldID)
+	_ = expSt.MarkCommitted("unit", oldID)
+	cur = base.Add(25 * time.Hour)
+	if err := expSt.BindEnforcedUnits(map[string]string{"unit": unit100}); err != nil {
+		t.Fatalf("expired legacy entries should not block startup: %v", err)
+	}
+}
+
+func TestV020P201ShadowWindowO1FastPathAndNonMonotonicFallback(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cur := base
+	w := newShadowServiceWindow("unit")
+
+	// Fill 4096 monotonic entries inside the window.
+	for i := 0; i < 4096; i++ {
+		cur = base.Add(time.Duration(i) * time.Millisecond)
+		if !w.checkAndRecordVelocity(5000, cur.UnixNano()) {
+			t.Fatalf("velocity rejected at %d", i)
+		}
+		if _, ok, _ := w.checkAndRecordSpend(1, 5000, cur.UnixNano()); !ok {
+			t.Fatalf("spend rejected at %d", i)
+		}
+	}
+	// Advance to expire first 2000 entries -> verify head pops & sum stays exact!
+	cur = base.Add(24*time.Hour + 2000*time.Millisecond)
+	sumAfter, ok, _ := w.checkAndRecordSpend(5, 5000, cur.UnixNano())
+	if !ok {
+		t.Fatal("expected spend after partial expiry to succeed")
+	}
+	// Remaining entries: indices 2000..4095 (2096 entries * 1) + new 5 = 2101.
+	if sumAfter != 2101 {
+		t.Fatalf("running spendSum mismatch after monotonic head pop: got %d, want 2101", sumAfter)
+	}
+
+	// Non-monotonic clock rewind still prunes accurately without corrupting sum.
+	cur = base.Add(24*time.Hour + 1500*time.Millisecond)
+	sumRewind, ok, _ := w.checkAndRecordSpend(2, 5000, cur.UnixNano())
+	if !ok || sumRewind != 2103 {
+		t.Fatalf("non-monotonic rewind failed: ok=%v sum=%d want=2103", ok, sumRewind)
+	}
+}
+
+func TestV020UnifiedAmountOverflowReasonCode(t *testing.T) {
+	port443 := 443
+	makeEng := func(enforcement string) *Engine {
+		lim := int64(math.MaxInt64)
+		cfg := &Config{
+			Version: 1,
+			Services: []ServiceRule{
+				{
+					Name:        "ovf",
+					Host:        "api.bank.example.com",
+					Port:        &port443,
+					Enforcement: enforcement,
+					PathPrefix:  "/v1/transfer",
+					Methods:     []string{"POST"},
+					Extract:     &ExtractConfig{Format: "json", Amount: "amount", AmountScale: 1},
+					Rules:       GuardrailRules{DailyLimit: &lim},
+				},
+			},
+		}
+		if err := cfg.NormalizeAndValidate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		st, _ := OpenState("")
+		return NewEngine(cfg, st)
+	}
+
+	engEnf := makeEng("enforce")
+	engSh := makeEng("shadow")
+
+	// Fill MaxInt64, then add 1 -> BOTH Enforce and Shadow report AMOUNT_OVERFLOW!
+	_ = engEnf.EvaluateRequest(EvalInput{RequestID: "e1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":9223372036854775807}`)})
+	_ = engSh.EvaluateRequest(EvalInput{RequestID: "s1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":9223372036854775807}`)})
+
+	re := engEnf.EvaluateRequest(EvalInput{RequestID: "e2", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":1}`)})
+	rs := engSh.EvaluateRequest(EvalInput{RequestID: "s2", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":1}`)})
+
+	if re.Decision != DecisionDeny || re.ReasonCode != "AMOUNT_OVERFLOW" || re.StateError {
+		t.Fatalf("enforce overflow expected DENY/AMOUNT_OVERFLOW (StateError=false), got %+v", re)
+	}
+	if rs.ShadowWouldDecision != DecisionDeny || rs.ShadowWouldReason != "AMOUNT_OVERFLOW" {
+		t.Fatalf("shadow overflow expected would=DENY/AMOUNT_OVERFLOW, got %+v", rs)
+	}
+}
