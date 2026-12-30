@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -608,7 +609,8 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 		t.Fatalf("V020-P0-02-A REGRESSION: write boundary allowed unit100 over active unit1: ok=%v err=%v", ok, err)
 	}
 
-	// 2. Active unit pinning rejects stale in-flight reservation even when ledger is empty.
+	// 2. Active unit pinning rejects both stale conflicting units AND empty-unit
+	// writes (Codex Section 6 P2) even when the ledger has no active entries yet.
 	stEmpty, _ := OpenState("")
 	stEmpty.now = nowFn
 	if err := stEmpty.BindEnforcedUnits(map[string]string{"bank": unit100}); err != nil {
@@ -617,9 +619,18 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 	if _, _, ok, err := stEmpty.ReserveDailySpendWithUnit("bank", "stale", unit1, 80, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
 		t.Fatalf("V020-P0-02-A REGRESSION: stale unit1 bypassed active unit100 pin: ok=%v err=%v", ok, err)
 	}
+	if _, _, ok, err := stEmpty.ReserveDailySpend("bank", "untagged-bound", 80, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
+		t.Fatalf("Section-6-P2 REGRESSION: empty-unit ReserveDailySpend bypassed active unit100 pin: ok=%v err=%v", ok, err)
+	}
+	// Empty-unit ReserveDailySpend is ALSO rejected on an unbound store when active tagged entries already exist.
+	if _, _, ok, err := st.ReserveDailySpend("bank", "untagged-tagged", 10, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
+		t.Fatalf("Section-6-P2 REGRESSION: empty-unit ReserveDailySpend wrote onto active unit1 entries: ok=%v err=%v", ok, err)
+	}
 	_ = st.Close()
 
-	// 3. Legacy v0.1.0 untagged active entry: rejected by default, migrated explicitly, permanently tagged on disk.
+	// 3. Legacy v0.1.0 untagged active entry: rejected globally by ValidateNoActiveLegacyUnits
+	// and BindEnforcedUnits, migrated atomically with 2-phase PendingMigration marker,
+	// and permanently tagged on disk.
 	legPath := filepath.Join(t.TempDir(), "legacy-state.json")
 	legSt, err := OpenState(legPath)
 	if err != nil {
@@ -637,6 +648,10 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 		t.Fatalf("MarkCommitted: %v", err)
 	}
 
+	// Global startup check MUST reject active untagged legacy entries even when no services are passed.
+	if err := legSt.ValidateNoActiveLegacyUnits(); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V020-P0-02-B1 REGRESSION: ValidateNoActiveLegacyUnits missed untagged legacy entry: %v", err)
+	}
 	// Default BindEnforcedUnits MUST reject active untagged legacy entries (even for unit1!).
 	if err := legSt.BindEnforcedUnits(map[string]string{"unit": unit100}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
 		t.Fatalf("V020-P0-02-B REGRESSION: untagged legacy ledger accepted unit100: %v", err)
@@ -649,10 +664,33 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 		t.Fatalf("write boundary must reject tagged reserve over unmigrated legacy entry: %v", err)
 	}
 
-	// Explicit migration stamps unit1 atomically onto disk.
-	migrated, err := legSt.MigrateLegacyUnits(map[string]string{"unit": unit1})
-	if err != nil || migrated != 1 {
-		t.Fatalf("MigrateLegacyUnits: migrated=%d err=%v", migrated, err)
+	// Explicit migration stamps unit1 + PendingMigration atomically onto disk.
+	pm, err := legSt.MigrateLegacyUnits(map[string]string{"unit": unit1})
+	if err != nil || pm == nil || pm.Migrated != 1 || !strings.HasPrefix(pm.ID, "mig_") {
+		t.Fatalf("MigrateLegacyUnits: pm=%+v err=%v", pm, err)
+	}
+	// Before PendingMigration is cleared (audit reconciliation incomplete), BindEnforcedUnits,
+	// ValidateNoActiveLegacyUnits, ReserveDailySpendWithUnit, and a second MigrateLegacyUnits MUST fail closed!
+	if err := legSt.ValidateNoActiveLegacyUnits(); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("ValidateNoActiveLegacyUnits should fail while PendingMigration is uncleared: %v", err)
+	}
+	if err := legSt.BindEnforcedUnits(map[string]string{"unit": unit1}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("BindEnforcedUnits should fail while PendingMigration is uncleared: %v", err)
+	}
+	if _, _, _, err := legSt.ReserveDailySpendWithUnit("unit", "r-pending", unit1, 10, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("ReserveDailySpendWithUnit should fail while PendingMigration is uncleared: %v", err)
+	}
+	if err := legSt.ClearPendingMigration("mig_wrong_id"); err == nil {
+		t.Fatal("ClearPendingMigration with mismatched ID must fail")
+	}
+	if err := legSt.ClearPendingMigration(pm.ID); err != nil {
+		t.Fatalf("ClearPendingMigration: %v", err)
+	}
+	if legSt.PendingMigration() != nil {
+		t.Fatalf("expected nil PendingMigration after clear, got %+v", legSt.PendingMigration())
+	}
+	if err := legSt.ValidateNoActiveLegacyUnits(); err != nil {
+		t.Fatalf("ValidateNoActiveLegacyUnits after migration: %v", err)
 	}
 	if err := legSt.BindEnforcedUnits(map[string]string{"unit": unit1}); err != nil {
 		t.Fatalf("BindEnforcedUnits after migration: %v", err)
@@ -666,6 +704,12 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 	}
 	defer func() { _ = reopened.Close() }()
 	reopened.now = nowFn
+	if reopened.PendingMigration() != nil {
+		t.Fatalf("reopened state should have nil PendingMigration, got %+v", reopened.PendingMigration())
+	}
+	if err := reopened.ValidateNoActiveLegacyUnits(); err != nil {
+		t.Fatalf("reopened ValidateNoActiveLegacyUnits: %v", err)
+	}
 	if err := reopened.BindEnforcedUnits(map[string]string{"unit": unit100}); !errors.Is(err, ErrIncompatibleLedgerUnit) {
 		t.Fatalf("reopened migrated ledger accepted unit100: %v", err)
 	}
@@ -676,13 +720,16 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 		t.Fatalf("reopened migrated ledger should accept matching unit1: %v", err)
 	}
 
-	// 4. Naturally expired (>24h) committed legacy untagged entries do NOT block BindEnforcedUnits.
+	// 4. Naturally expired (>24h) committed legacy untagged entries do NOT block ValidateNoActiveLegacyUnits or BindEnforcedUnits.
 	expSt, _ := OpenState("")
 	expSt.now = nowFn
 	oldID, _, _, _ := expSt.ReserveDailySpend("unit", "old", 80, 100)
 	_ = expSt.MarkDispatched("unit", oldID)
 	_ = expSt.MarkCommitted("unit", oldID)
 	cur = base.Add(25 * time.Hour)
+	if err := expSt.ValidateNoActiveLegacyUnits(); err != nil {
+		t.Fatalf("expired legacy entries should not block ValidateNoActiveLegacyUnits: %v", err)
+	}
 	if err := expSt.BindEnforcedUnits(map[string]string{"unit": unit100}); err != nil {
 		t.Fatalf("expired legacy entries should not block startup: %v", err)
 	}
@@ -691,21 +738,22 @@ func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
 func TestV020P201ShadowWindowO1FastPathAndNonMonotonicFallback(t *testing.T) {
 	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	cur := base
+	nowFn := func() time.Time { return cur }
 	w := newShadowServiceWindow("unit")
 
 	// Fill 4096 monotonic entries inside the window.
 	for i := 0; i < 4096; i++ {
 		cur = base.Add(time.Duration(i) * time.Millisecond)
-		if !w.checkAndRecordVelocity(5000, cur.UnixNano()) {
+		if !w.checkAndRecordVelocity(5000, nowFn) {
 			t.Fatalf("velocity rejected at %d", i)
 		}
-		if _, ok, _ := w.checkAndRecordSpend(1, 5000, cur.UnixNano()); !ok {
+		if _, ok, _ := w.checkAndRecordSpend(1, 5000, nowFn); !ok {
 			t.Fatalf("spend rejected at %d", i)
 		}
 	}
 	// Advance to expire first 2000 entries -> verify head pops & sum stays exact!
 	cur = base.Add(24*time.Hour + 2000*time.Millisecond)
-	sumAfter, ok, _ := w.checkAndRecordSpend(5, 5000, cur.UnixNano())
+	sumAfter, ok, _ := w.checkAndRecordSpend(5, 5000, nowFn)
 	if !ok {
 		t.Fatal("expected spend after partial expiry to succeed")
 	}
@@ -714,11 +762,61 @@ func TestV020P201ShadowWindowO1FastPathAndNonMonotonicFallback(t *testing.T) {
 		t.Fatalf("running spendSum mismatch after monotonic head pop: got %d, want 2101", sumAfter)
 	}
 
-	// Non-monotonic clock rewind still prunes accurately without corrupting sum.
+	// Non-monotonic clock rewind inserts in sorted order so subsequent calls stay O(1)!
 	cur = base.Add(24*time.Hour + 1500*time.Millisecond)
-	sumRewind, ok, _ := w.checkAndRecordSpend(2, 5000, cur.UnixNano())
+	if !w.checkAndRecordVelocity(5000, nowFn) {
+		t.Fatal("expected rewound velocity to succeed")
+	}
+	sumRewind, ok, _ := w.checkAndRecordSpend(2, 5000, nowFn)
 	if !ok || sumRewind != 2103 {
 		t.Fatalf("non-monotonic rewind failed: ok=%v sum=%d want=2103", ok, sumRewind)
+	}
+	// Verify internal slices remain strictly sorted after backward clock step!
+	for i := w.reqHead + 1; i < len(w.reqs); i++ {
+		if w.reqs[i] < w.reqs[i-1] {
+			t.Fatalf("reqs unsorted after clock rewind at index %d: %d < %d", i, w.reqs[i], w.reqs[i-1])
+		}
+	}
+	for i := w.spendHead + 1; i < len(w.spends); i++ {
+		if w.spends[i].ts < w.spends[i-1].ts {
+			t.Fatalf("spends unsorted after clock rewind at index %d: %d < %d", i, w.spends[i].ts, w.spends[i-1].ts)
+		}
+	}
+	// Verify subsequent expiry pops the earlier-timestamped rewound entry in exact chronological order.
+	cur = base.Add(48*time.Hour + 1500*time.Millisecond + time.Nanosecond)
+	sumAfterRewindExpire, ok, _ := w.checkAndRecordSpend(10, 5000, nowFn)
+	// Only the (24h+2000ms, amt=5) entry remains active -> 5 + 10 = 15!
+	if !ok || sumAfterRewindExpire != 15 {
+		t.Fatalf("expected sum=15 after rewound entry expired, got ok=%v sum=%d", ok, sumAfterRewindExpire)
+	}
+
+	// Concurrent 8-goroutine stress with real wall clock: slices stay strictly sorted and exact!
+	wc := newShadowServiceWindow("concurrent")
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				_ = wc.checkAndRecordVelocity(10000, time.Now)
+				_, _, _ = wc.checkAndRecordSpend(1, 10000, time.Now)
+			}
+		}()
+	}
+	wg.Wait()
+	rLen, _, sLen, _, sSum := wc.stats()
+	if rLen != 1600 || sLen != 1600 || sSum != 1600 {
+		t.Fatalf("concurrent shadow stats mismatch: req=%d spend=%d sum=%d", rLen, sLen, sSum)
+	}
+	for i := wc.reqHead + 1; i < len(wc.reqs); i++ {
+		if wc.reqs[i] < wc.reqs[i-1] {
+			t.Fatalf("concurrent reqs unsorted at %d", i)
+		}
+	}
+	for i := wc.spendHead + 1; i < len(wc.spends); i++ {
+		if wc.spends[i].ts < wc.spends[i-1].ts {
+			t.Fatalf("concurrent spends unsorted at %d", i)
+		}
 	}
 }
 

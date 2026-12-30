@@ -165,27 +165,53 @@ func runServeContext(runCtx context.Context, args []string) error {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	// Enforce ledger accounting unit consistency on startup (V020-P0-02-B):
-	// active untagged v0.1.x ledger entries NEVER silently adopt a new config's
-	// unit; operators must either wait for the 24h window to expire or attest
-	// historical unit match explicitly with --migrate-legacy-state-units.
-	enforcedUnits := policy.EnforcedServiceUnits(cfg)
-	if *migrateLegacyUnits {
-		migrated, merr := stateStore.MigrateLegacyUnits(enforcedUnits)
-		if merr != nil {
-			return merr
+	// Enforce ledger accounting unit consistency on startup (V020-P0-02-B &
+	// V020-P1-FINAL-01):
+	//  1. Recover any crash-interrupted legacy migration (reconciling its
+	//     STATE_LEGACY_UNITS_MIGRATED audit event idempotently before clearing).
+	//  2. If --migrate-legacy-state-units is explicitly set, atomically stamp
+	//     attested units + PendingMigration marker, record the audit event with
+	//     the migration ID, and clear the marker.
+	//  3. Globally verify ZERO active untagged legacy entries remain anywhere in
+	//     state.json (including shadow, removed, or no-daily-limit services).
+	//  4. Validate and bind authoritative enforced service units in StateStore.
+	completePendingMigration := func(pm *policy.PendingMigration) error {
+		if pm == nil {
+			return nil
 		}
-		if migrated > 0 {
+		if !auditLog.HasMigrationAudit(pm.ID) {
 			if _, aerr := auditLog.Record(audit.Event{
+				RequestID: pm.ID,
 				EventType: "STATE_LEGACY_UNITS_MIGRATED",
 				Decision:  "ALLOW",
 				Reason:    "EXPLICIT_UNIT_MIGRATION",
-				Note:      fmt.Sprintf("migrated=%d", migrated),
+				Note:      fmt.Sprintf("migration_id=%s migrated=%d", pm.ID, pm.Migrated),
 			}); aerr != nil {
-				return fmt.Errorf("audit legacy state unit migration: %w", aerr)
+				return fmt.Errorf("audit legacy state unit migration %s: %w", pm.ID, aerr)
 			}
-			logger.Info("migrated active legacy ledger entries with attested accounting units", "entries", migrated)
+			logger.Info("recorded legacy ledger unit migration audit", "migration_id", pm.ID, "entries", pm.Migrated)
 		}
+		if cerr := stateStore.ClearPendingMigration(pm.ID); cerr != nil {
+			return fmt.Errorf("clear pending legacy migration %s: %w", pm.ID, cerr)
+		}
+		return nil
+	}
+	if err := completePendingMigration(stateStore.PendingMigration()); err != nil {
+		return err
+	}
+
+	enforcedUnits := policy.EnforcedServiceUnits(cfg)
+	if *migrateLegacyUnits {
+		pm, merr := stateStore.MigrateLegacyUnits(enforcedUnits)
+		if merr != nil {
+			return merr
+		}
+		if err := completePendingMigration(pm); err != nil {
+			return err
+		}
+	}
+	if err := stateStore.ValidateNoActiveLegacyUnits(); err != nil {
+		return err
 	}
 	if err := stateStore.BindEnforcedUnits(enforcedUnits); err != nil {
 		return err

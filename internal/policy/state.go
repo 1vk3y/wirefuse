@@ -1,12 +1,15 @@
 package policy
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -96,10 +99,45 @@ func (e spendEntry) effectiveTimestamp() int64 {
 	return e.Timestamp
 }
 
+// PendingMigration records a crash-safe 2-phase marker persisted atomically
+// alongside stamped legacy spend entries so that an audit-write failure or
+// crash between state persistence and audit logging can be reconciled
+// idempotently on restart without losing the migration audit event
+// (V020-P1-FINAL-01).
+type PendingMigration struct {
+	ID        string            `json:"id"`
+	Migrated  int               `json:"migrated"`
+	Services  map[string]string `json:"services,omitempty"`
+	CreatedAt int64             `json:"created_at"`
+}
+
+func clonePendingMigration(pm *PendingMigration) *PendingMigration {
+	if pm == nil {
+		return nil
+	}
+	cp := *pm
+	if len(pm.Services) > 0 {
+		cp.Services = make(map[string]string, len(pm.Services))
+		for k, v := range pm.Services {
+			cp.Services[k] = v
+		}
+	}
+	return &cp
+}
+
+func newMigrationID() (string, error) {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("policy: generate migration id: %w", err)
+	}
+	return "mig_" + hex.EncodeToString(buf[:]), nil
+}
+
 type persistedState struct {
-	Version  int                     `json:"version"`
-	Requests map[string][]int64      `json:"requests,omitempty"`
-	Spends   map[string][]spendEntry `json:"spends,omitempty"`
+	Version          int                     `json:"version"`
+	Requests         map[string][]int64      `json:"requests,omitempty"`
+	Spends           map[string][]spendEntry `json:"spends,omitempty"`
+	PendingMigration *PendingMigration       `json:"pending_migration,omitempty"`
 }
 
 // StateStore tracks rolling per-minute request counts and rolling 24h
@@ -107,16 +145,17 @@ type persistedState struct {
 // durable persistence (CreateTemp + Sync + Close + Rename + dir Sync) BEFORE
 // publishing updated in-memory state.
 type StateStore struct {
-	mu          sync.Mutex
-	path        string
-	lock        *fileLock
-	closed      bool
-	brokenErr   error
-	now         func() time.Time
-	requests    map[string][]int64      // service -> unix nano timestamps (1m window)
-	spends      map[string][]spendEntry // service -> spend entries (24h window)
-	activeUnits map[string]string       // service -> authoritative enforced accounting unit
-	seq         uint64
+	mu               sync.Mutex
+	path             string
+	lock             *fileLock
+	closed           bool
+	brokenErr        error
+	now              func() time.Time
+	requests         map[string][]int64      // service -> unix nano timestamps (1m window)
+	spends           map[string][]spendEntry // service -> spend entries (24h window)
+	activeUnits      map[string]string       // service -> authoritative enforced accounting unit
+	pendingMigration *PendingMigration       // non-nil until STATE_LEGACY_UNITS_MIGRATED is durably audited
+	seq              uint64
 
 	// Optional fault-injection hook for tests (runs inside persistSnapshotLocked).
 	persistHook func(path string, data []byte) error
@@ -168,6 +207,13 @@ func OpenState(path string) (*StateStore, error) {
 		if ps.Version != 0 && ps.Version != 1 && ps.Version != 2 {
 			_ = fl.Close()
 			return nil, fmt.Errorf("policy: unsupported state file version %d in %s", ps.Version, path)
+		}
+		if ps.PendingMigration != nil {
+			if ps.PendingMigration.ID == "" || ps.PendingMigration.Migrated <= 0 {
+				_ = fl.Close()
+				return nil, fmt.Errorf("policy: corrupt state file %s: invalid pending_migration marker", path)
+			}
+			st.pendingMigration = clonePendingMigration(ps.PendingMigration)
 		}
 		now := st.now().UnixNano()
 		reqCutoff := now - int64(time.Minute)
@@ -231,7 +277,7 @@ func OpenState(path string) (*StateStore, error) {
 			}
 		}
 		if needsRecoveryPersist {
-			if err := st.persistSnapshotLocked(st.requests, st.spends); err != nil {
+			if err := st.persistSnapshotLocked(st.requests, st.spends, st.pendingMigration); err != nil {
 				_ = fl.Close()
 				return nil, fmt.Errorf("policy: persist recovered state %s: %w", path, err)
 			}
@@ -289,7 +335,7 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 	kept = append(kept, now)
 
 	nextReqs := cloneRequestsWith(s.requests, service, kept)
-	if err := s.persistSnapshotLocked(nextReqs, s.spends); err != nil {
+	if err := s.persistSnapshotLocked(nextReqs, s.spends, s.pendingMigration); err != nil {
 		return false, err
 	}
 	s.requests = nextReqs
@@ -322,17 +368,20 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 	if err := s.checkWritableLocked(); err != nil {
 		return "", 0, false, err
 	}
+	if s.pendingMigration != nil {
+		return "", 0, false, fmt.Errorf("%w: pending legacy migration %s has not completed audit reconciliation",
+			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
+	}
 
 	now := s.now().UnixNano()
 
 	// Write-boundary unit invariant #1 (V020-P0-02-A): if an authoritative unit
-	// is currently bound for this service, refuse stale in-flight reservations
-	// captured under a different accounting unit before touching the ledger.
-	if unit != "" {
-		if pinned, ok := s.activeUnits[service]; ok && pinned != "" && pinned != unit {
-			return "", 0, false, fmt.Errorf("%w: stale request unit %s conflicts with active ledger unit %s for service %q",
-				ErrIncompatibleLedgerUnit, unit, pinned, service)
-		}
+	// is currently bound for this service, refuse stale reservations captured
+	// under a different unit as well as untagged (empty-unit) reservations
+	// before touching the ledger.
+	if pinned, ok := s.activeUnits[service]; ok && pinned != "" && pinned != unit {
+		return "", 0, false, fmt.Errorf("%w: reservation unit %q conflicts with active ledger unit %s for service %q",
+			ErrIncompatibleLedgerUnit, unit, pinned, service)
 	}
 
 	existing := s.spends[service]
@@ -343,7 +392,8 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 		inFlight := e.Status == SpendReserved || e.Status == SpendDispatching
 		if inWindow || inFlight {
 			// Write-boundary unit invariant #2 (V020-P0-02-A): never sum or mix
-			// active ledger entries recorded under an incompatible or unverified unit.
+			// active ledger entries recorded under an incompatible or unverified
+			// unit, and never accept an empty-unit write over tagged entries.
 			if unit != "" {
 				if e.Unit == "" {
 					return "", current, false, fmt.Errorf("%w: service %q has active untagged legacy ledger entries; migrate legacy state before reserving under %s",
@@ -353,6 +403,9 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 					return "", current, false, fmt.Errorf("%w: service %q has active ledger entry under %s, cannot reserve under %s",
 						ErrIncompatibleLedgerUnit, service, e.Unit, unit)
 				}
+			} else if e.Unit != "" {
+				return "", current, false, fmt.Errorf("%w: service %q has active tagged ledger entry under %s, cannot reserve with empty unit",
+					ErrIncompatibleLedgerUnit, service, e.Unit)
 			}
 		}
 		if inWindow {
@@ -391,7 +444,7 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 	})
 
 	nextSpends := cloneSpendsWith(s.spends, service, kept)
-	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
+	if err := s.persistSnapshotLocked(s.requests, nextSpends, s.pendingMigration); err != nil {
 		return "", current, false, err
 	}
 	s.seq = nextSeq
@@ -435,6 +488,78 @@ func (s *StateStore) checkServiceUnitCompatibilityLocked(service, expectedUnit, 
 	return nil
 }
 
+// PendingMigration returns a defensive copy of any unacknowledged legacy unit
+// migration marker awaiting durable audit reconciliation, or nil if none.
+func (s *StateStore) PendingMigration() *PendingMigration {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return clonePendingMigration(s.pendingMigration)
+}
+
+// ClearPendingMigration atomically clears the crash-recovery migration marker
+// after the corresponding STATE_LEGACY_UNITS_MIGRATED audit event has been
+// durably persisted (V020-P1-FINAL-01).
+func (s *StateStore) ClearPendingMigration(migrationID string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return err
+	}
+	if s.pendingMigration == nil {
+		return nil
+	}
+	if migrationID != "" && s.pendingMigration.ID != migrationID {
+		return fmt.Errorf("policy: pending migration ID mismatch: active=%q clear=%q", s.pendingMigration.ID, migrationID)
+	}
+	if err := s.persistSnapshotLocked(s.requests, s.spends, nil); err != nil {
+		return err
+	}
+	s.pendingMigration = nil
+	return nil
+}
+
+// ValidateNoActiveLegacyUnits scans EVERY service persisted in StateStore
+// (regardless of whether the service is currently in shadow mode, removed from
+// policy, or no longer declares daily_limit) and fails closed if any active
+// (within 24h or in-flight) untagged v0.1.x spend entry remains (V020-P0-02-B1).
+func (s *StateStore) ValidateNoActiveLegacyUnits() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return err
+	}
+	if s.pendingMigration != nil {
+		return fmt.Errorf("%w: pending legacy migration %s has not completed audit reconciliation",
+			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
+	}
+	now := s.now().UnixNano()
+	svcs := make([]string, 0, len(s.spends))
+	for svc := range s.spends {
+		svcs = append(svcs, svc)
+	}
+	sort.Strings(svcs)
+	for _, svc := range svcs {
+		for _, e := range s.spends[svc] {
+			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
+				e.Status == SpendReserved || e.Status == SpendDispatching
+			if active && e.Unit == "" {
+				return fmt.Errorf("%w: service %q has active legacy (v0.1.x) ledger entries without a stored accounting unit; confirm your policy declares an enforced daily_limit with the matching historical unit and run once with --migrate-legacy-state-units (or wait for the 24h rolling window to expire)",
+					ErrIncompatibleLedgerUnit, svc)
+			}
+		}
+	}
+	return nil
+}
+
 // BindEnforcedUnits atomically validates all active ledger entries against the
 // enforced service accounting units (with zero implicit trust for untagged
 // legacy entries) and pins those units as authoritative inside StateStore so
@@ -448,9 +573,18 @@ func (s *StateStore) BindEnforcedUnits(units map[string]string) error {
 	if err := s.checkWritableLocked(); err != nil {
 		return err
 	}
+	if s.pendingMigration != nil {
+		return fmt.Errorf("%w: pending legacy migration %s has not completed audit reconciliation",
+			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
+	}
 	now := s.now().UnixNano()
-	for svc, expectedUnit := range units {
-		if err := s.checkServiceUnitCompatibilityLocked(svc, expectedUnit, "", now); err != nil {
+	svcs := make([]string, 0, len(units))
+	for svc := range units {
+		svcs = append(svcs, svc)
+	}
+	sort.Strings(svcs)
+	for _, svc := range svcs {
+		if err := s.checkServiceUnitCompatibilityLocked(svc, units[svc], "", now); err != nil {
 			return err
 		}
 	}
@@ -463,24 +597,39 @@ func (s *StateStore) BindEnforcedUnits(units map[string]string) error {
 }
 
 // MigrateLegacyUnits explicitly stamps the operator-attested accounting unit
-// onto active untagged (v0.1.x) spend entries and atomically persists the
-// upgraded ledger under the exclusive file lock before returning (V020-P0-02-B).
+// onto active untagged (v0.1.x) spend entries and atomically persists BOTH the
+// upgraded ledger and a PendingMigration crash-recovery marker under the
+// exclusive file lock before returning (V020-P0-02-B & V020-P1-FINAL-01).
 // Already-tagged entries are never overwritten and fail closed if they conflict.
-func (s *StateStore) MigrateLegacyUnits(units map[string]string) (int, error) {
+// Callers MUST record STATE_LEGACY_UNITS_MIGRATED (using pm.ID as RequestID)
+// and then call ClearPendingMigration(pm.ID).
+func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigration, error) {
 	if s == nil {
-		return 0, nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkWritableLocked(); err != nil {
-		return 0, err
+		return nil, err
+	}
+	if s.pendingMigration != nil {
+		return nil, fmt.Errorf("%w: pending legacy migration %s must complete audit reconciliation before starting another migration",
+			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
 	}
 
 	now := s.now().UnixNano()
+	svcs := make([]string, 0, len(s.spends))
+	for svc := range s.spends {
+		svcs = append(svcs, svc)
+	}
+	sort.Strings(svcs)
+
 	nextSpends := make(map[string][]spendEntry, len(s.spends))
+	migratedServices := make(map[string]string)
 	migrated := 0
 
-	for svc, entries := range s.spends {
+	for _, svc := range svcs {
+		entries := s.spends[svc]
 		kept := make([]spendEntry, 0, len(entries))
 		for _, e := range entries {
 			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
@@ -491,13 +640,14 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (int, error) {
 			if e.Unit == "" {
 				targetUnit := units[svc]
 				if targetUnit == "" {
-					return 0, fmt.Errorf("%w: cannot migrate active legacy ledger entries for service %q without an enforced daily_limit policy declaring its accounting unit",
+					return nil, fmt.Errorf("%w: cannot migrate active legacy ledger entries for service %q without an enforced daily_limit policy declaring its accounting unit",
 						ErrIncompatibleLedgerUnit, svc)
 				}
 				e.Unit = targetUnit
+				migratedServices[svc] = targetUnit
 				migrated++
 			} else if targetUnit := units[svc]; targetUnit != "" && e.Unit != targetUnit {
-				return 0, fmt.Errorf("%w: service %q already has tagged ledger entries under %s, cannot migrate to %s",
+				return nil, fmt.Errorf("%w: service %q already has tagged ledger entries under %s, cannot migrate to %s",
 					ErrIncompatibleLedgerUnit, svc, e.Unit, targetUnit)
 			}
 			kept = append(kept, e)
@@ -508,13 +658,24 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (int, error) {
 	}
 
 	if migrated == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
-		return 0, err
+	migID, err := newMigrationID()
+	if err != nil {
+		return nil, err
+	}
+	pm := &PendingMigration{
+		ID:        migID,
+		Migrated:  migrated,
+		Services:  migratedServices,
+		CreatedAt: now,
+	}
+	if err := s.persistSnapshotLocked(s.requests, nextSpends, pm); err != nil {
+		return nil, err
 	}
 	s.spends = nextSpends
-	return migrated, nil
+	s.pendingMigration = pm
+	return clonePendingMigration(pm), nil
 }
 
 // MarkDispatched transitions a RESERVED entry to DISPATCHING before sending the
@@ -591,7 +752,7 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 	}
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
-	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
+	if err := s.persistSnapshotLocked(s.requests, nextSpends, s.pendingMigration); err != nil {
 		return err
 	}
 	s.spends = nextSpends
@@ -631,7 +792,7 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 	updated = append(updated, existing[idx+1:]...)
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
-	if err := s.persistSnapshotLocked(s.requests, nextSpends); err != nil {
+	if err := s.persistSnapshotLocked(s.requests, nextSpends, s.pendingMigration); err != nil {
 		return err
 	}
 	s.spends = nextSpends
@@ -702,13 +863,14 @@ func (s *StateStore) checkWritableLocked() error {
 	return nil
 }
 
-func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry) (err error) {
+func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry, pm *PendingMigration) (err error) {
 	if s.path == "" && s.persistHook == nil {
 		return nil
 	}
-	// Centralize fail-closed ledger lock-out across ALL six persistence paths
+	// Centralize fail-closed ledger lock-out across ALL persistence paths
 	// (CheckAndRecordVelocity, ReserveDailySpend, MarkDispatched, MarkCommitted,
-	// MarkUnknown, ReleaseSpend) on any real persistence failure (fixes RC-P0-01).
+	// MarkUnknown, ReleaseSpend, MigrateLegacyUnits, ClearPendingMigration) on
+	// any real persistence failure (fixes RC-P0-01).
 	// Ignorable platform dir-sync errors (e.g. ENOTSUP/EINVAL) already return nil
 	// from syncDirectory and do not trip brokenErr.
 	defer func() {
@@ -718,9 +880,10 @@ func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[s
 	}()
 
 	data, err := json.MarshalIndent(persistedState{
-		Version:  2,
-		Requests: reqs,
-		Spends:   spends,
+		Version:          2,
+		Requests:         reqs,
+		Spends:           spends,
+		PendingMigration: pm,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("policy: marshal state: %w", err)

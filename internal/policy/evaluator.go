@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,29 +56,24 @@ type shadowSpendEntry struct {
 }
 
 // shadowServiceWindow maintains bounded, per-service rolling velocity and
-// 24h spend queues with amortized O(1) monotonic head pruning, O(1) running
-// spend sums, and backing-array compaction so shadow dry-run prediction matches
-// Enforce semantics identically without O(n) scans on steady-state checks or
-// unbounded peak memory retention (V020-P2-01-R).
+// 24h spend queues strictly sorted by timestamp. Sampling nowFn inside w.mu
+// prevents goroutine-scheduling inversions under concurrency, and rare
+// backward clock steps insert into sorted position so head pruning and running
+// spend sums remain amortized O(1) permanently with zero post-rewind
+// degradation (V020-P2-01-R).
 type shadowServiceWindow struct {
-	mu             sync.Mutex
-	unit           string
-	reqs           []int64
-	reqHead        int
-	reqLastTS      int64
-	reqMonotonic   bool
-	spends         []shadowSpendEntry
-	spendHead      int
-	spendLastTS    int64
-	spendMonotonic bool
-	spendSum       int64
+	mu        sync.Mutex
+	unit      string
+	reqs      []int64
+	reqHead   int
+	spends    []shadowSpendEntry
+	spendHead int
+	spendSum  int64
 }
 
 func newShadowServiceWindow(unit string) *shadowServiceWindow {
 	return &shadowServiceWindow{
-		unit:           unit,
-		reqMonotonic:   true,
-		spendMonotonic: true,
+		unit: unit,
 	}
 }
 
@@ -113,78 +109,56 @@ func compactSpendQueue(s []shadowSpendEntry, head int) ([]shadowSpendEntry, int)
 	return s, head
 }
 
-func (w *shadowServiceWindow) checkAndRecordVelocity(maxPerMin int, now int64) bool {
+func (w *shadowServiceWindow) checkAndRecordVelocity(maxPerMin int, nowFn func() time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.reqMonotonic && now >= w.reqLastTS {
-		// O(1) fast path when oldest element is still inside the window;
-		// amortized O(1) head pop for expired prefix elements.
-		for w.reqHead < len(w.reqs) && !isWithinRollingWindow(w.reqs[w.reqHead], now, velocityWindow) {
-			w.reqHead++
-		}
-		if w.reqHead > 0 {
-			w.reqs, w.reqHead = compactInt64Queue(w.reqs, w.reqHead)
-		}
-	} else {
-		// Fallback for non-monotonic clocks (e.g., NTP step-back or test clock rewind).
-		w.reqMonotonic = false
-		dst := 0
-		for i := w.reqHead; i < len(w.reqs); i++ {
-			ts := w.reqs[i]
-			if isWithinRollingWindow(ts, now, velocityWindow) {
-				w.reqs[dst] = ts
-				dst++
-			}
-		}
-		w.reqs, w.reqHead = compactInt64Queue(w.reqs[:dst], 0)
+	now := nowFn().UTC().UnixNano()
+	// Because w.reqs[w.reqHead:] is strictly sorted by timestamp, expired
+	// entries always form a contiguous prefix even after backward clock steps.
+	for w.reqHead < len(w.reqs) && !isWithinRollingWindow(w.reqs[w.reqHead], now, velocityWindow) {
+		w.reqHead++
+	}
+	if w.reqHead > 0 {
+		w.reqs, w.reqHead = compactInt64Queue(w.reqs, w.reqHead)
 	}
 
-	if len(w.reqs)-w.reqHead >= maxPerMin {
+	activeLen := len(w.reqs) - w.reqHead
+	if activeLen >= maxPerMin {
 		// Mirror Enforce semantics: rejected requests do NOT consume rate capacity.
 		return false
 	}
-	if len(w.reqs) > w.reqHead && now < w.reqLastTS {
-		w.reqMonotonic = false
+	if activeLen == 0 || now >= w.reqs[len(w.reqs)-1] {
+		w.reqs = append(w.reqs, now)
+	} else {
+		// Rare backward clock step: insert in sorted position so subsequent
+		// calls remain O(1) with zero lasting performance degradation.
+		idx := w.reqHead + sort.Search(activeLen, func(i int) bool {
+			return w.reqs[w.reqHead+i] > now
+		})
+		w.reqs = append(w.reqs, 0)
+		copy(w.reqs[idx+1:], w.reqs[idx:])
+		w.reqs[idx] = now
 	}
-	if now > w.reqLastTS {
-		w.reqLastTS = now
-	}
-	w.reqs = append(w.reqs, now)
 	return true
 }
 
-func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit, now int64) (int64, bool, bool) {
+func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit int64, nowFn func() time.Time) (int64, bool, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.spendMonotonic && now >= w.spendLastTS {
-		// O(1) fast path when oldest entry is still inside the 24h window;
-		// amortized O(1) head pop updating running spendSum incrementally.
-		for w.spendHead < len(w.spends) && !isWithinRollingWindow(w.spends[w.spendHead].ts, now, dailySpendWindow) {
-			w.spendSum -= w.spends[w.spendHead].amount
-			w.spendHead++
+	now := nowFn().UTC().UnixNano()
+	// Because w.spends[w.spendHead:] is strictly sorted by timestamp, expired
+	// entries always form a contiguous prefix even after backward clock steps.
+	for w.spendHead < len(w.spends) && !isWithinRollingWindow(w.spends[w.spendHead].ts, now, dailySpendWindow) {
+		w.spendSum -= w.spends[w.spendHead].amount
+		w.spendHead++
+	}
+	if w.spendHead > 0 {
+		if w.spendHead == len(w.spends) {
+			w.spendSum = 0
 		}
-		if w.spendHead > 0 {
-			if w.spendHead == len(w.spends) {
-				w.spendSum = 0
-			}
-			w.spends, w.spendHead = compactSpendQueue(w.spends, w.spendHead)
-		}
-	} else {
-		w.spendMonotonic = false
-		dst := 0
-		var sum int64
-		for i := w.spendHead; i < len(w.spends); i++ {
-			e := w.spends[i]
-			if isWithinRollingWindow(e.ts, now, dailySpendWindow) {
-				w.spends[dst] = e
-				dst++
-				sum += e.amount
-			}
-		}
-		w.spendSum = sum
-		w.spends, w.spendHead = compactSpendQueue(w.spends[:dst], 0)
+		w.spends, w.spendHead = compactSpendQueue(w.spends, w.spendHead)
 	}
 
 	nextTotal, allowed, overflow := evaluateSpendAddition(w.spendSum, amountMinor, dailyLimit)
@@ -195,13 +169,20 @@ func (w *shadowServiceWindow) checkAndRecordSpend(amountMinor, dailyLimit, now i
 	if amountMinor == 0 {
 		return w.spendSum, true, false
 	}
-	if len(w.spends) > w.spendHead && now < w.spendLastTS {
-		w.spendMonotonic = false
+	activeLen := len(w.spends) - w.spendHead
+	entry := shadowSpendEntry{ts: now, amount: amountMinor}
+	if activeLen == 0 || now >= w.spends[len(w.spends)-1].ts {
+		w.spends = append(w.spends, entry)
+	} else {
+		// Rare backward clock step: insert in sorted position so subsequent
+		// calls remain O(1) with zero lasting performance degradation.
+		idx := w.spendHead + sort.Search(activeLen, func(i int) bool {
+			return w.spends[w.spendHead+i].ts > now
+		})
+		w.spends = append(w.spends, shadowSpendEntry{})
+		copy(w.spends[idx+1:], w.spends[idx:])
+		w.spends[idx] = entry
 	}
-	if now > w.spendLastTS {
-		w.spendLastTS = now
-	}
-	w.spends = append(w.spends, shadowSpendEntry{ts: now, amount: amountMinor})
 	w.spendSum = nextTotal
 	return nextTotal, true, false
 }
@@ -273,12 +254,12 @@ func (st *shadowTracker) windowFor(service string) *shadowServiceWindow {
 	return w
 }
 
-func (st *shadowTracker) checkAndRecordVelocity(service string, maxPerMin int, now int64) bool {
-	return st.windowFor(service).checkAndRecordVelocity(maxPerMin, now)
+func (st *shadowTracker) checkAndRecordVelocity(service string, maxPerMin int, nowFn func() time.Time) bool {
+	return st.windowFor(service).checkAndRecordVelocity(maxPerMin, nowFn)
 }
 
-func (st *shadowTracker) checkAndRecordSpend(service string, amountMinor, dailyLimit, now int64) (int64, bool, bool) {
-	return st.windowFor(service).checkAndRecordSpend(amountMinor, dailyLimit, now)
+func (st *shadowTracker) checkAndRecordSpend(service string, amountMinor, dailyLimit int64, nowFn func() time.Time) (int64, bool, bool) {
+	return st.windowFor(service).checkAndRecordSpend(amountMinor, dailyLimit, nowFn)
 }
 
 // Engine evaluates incoming HTTP requests against a validated Config + StateStore.
@@ -434,11 +415,10 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		return finalize(denyRes)
 	}
 
-	nowNano := e.now().UTC().UnixNano()
 	if svc.Rules.MaxRequestsPerMinute > 0 {
 		var allowed bool
 		if shadow {
-			allowed = e.shadow.checkAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute, nowNano)
+			allowed = e.shadow.checkAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute, e.now)
 		} else {
 			var verr error
 			allowed, verr = e.state.CheckAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute)
@@ -544,7 +524,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	if rules.DailyLimit != nil && intent.AmountMinor != nil {
 		if shadow {
 			var ok, overflow bool
-			dailyAfter, ok, overflow = e.shadow.checkAndRecordSpend(svc.Name, *intent.AmountMinor, *rules.DailyLimit, nowNano)
+			dailyAfter, ok, overflow = e.shadow.checkAndRecordSpend(svc.Name, *intent.AmountMinor, *rules.DailyLimit, e.now)
 			if overflow {
 				return finalize(&EvalResult{
 					Decision:        DecisionDeny,

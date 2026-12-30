@@ -77,15 +77,16 @@ const (
 // ChainLogger appends hash-chained events to a local JSONL file (or memory-only
 // when path is empty).
 type ChainLogger struct {
-	mu        sync.Mutex
-	mode      loggerMode
-	path      string
-	file      *os.File
-	closed    bool
-	brokenErr error
-	lastSeq   uint64
-	lastHash  string
-	mem       []Event
+	mu           sync.Mutex
+	mode         loggerMode
+	path         string
+	file         *os.File
+	closed       bool
+	brokenErr    error
+	lastSeq      uint64
+	lastHash     string
+	mem          []Event
+	migrationIDs map[string]struct{}
 }
 
 // Open opens or creates a tamper-evident JSONL audit log. If an existing log is
@@ -94,8 +95,9 @@ type ChainLogger struct {
 func Open(path string) (*ChainLogger, error) {
 	if path == "" {
 		return &ChainLogger{
-			mode:     modeMemory,
-			lastHash: GenesisHash,
+			mode:         modeMemory,
+			lastHash:     GenesisHash,
+			migrationIDs: make(map[string]struct{}),
 		}, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -104,8 +106,9 @@ func Open(path string) (*ChainLogger, error) {
 
 	var lastSeq uint64
 	lastHash := GenesisHash
+	migIDs := make(map[string]struct{})
 	if info, err := os.Stat(path); err == nil {
-		rep, verr := VerifyFile(path)
+		rep, seenMigIDs, verr := verifyFileCollectMigrations(path)
 		if verr != nil {
 			return nil, fmt.Errorf("audit: existing log failed integrity check: %w", verr)
 		}
@@ -116,6 +119,7 @@ func Open(path string) (*ChainLogger, error) {
 		}
 		lastSeq = rep.Count
 		lastHash = rep.HeadHash
+		migIDs = seenMigIDs
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("audit: stat log: %w", err)
 	}
@@ -125,11 +129,12 @@ func Open(path string) (*ChainLogger, error) {
 		return nil, fmt.Errorf("audit: open log: %w", err)
 	}
 	return &ChainLogger{
-		mode:     modeFile,
-		path:     path,
-		file:     f,
-		lastSeq:  lastSeq,
-		lastHash: lastHash,
+		mode:         modeFile,
+		path:         path,
+		file:         f,
+		lastSeq:      lastSeq,
+		lastHash:     lastHash,
+		migrationIDs: migIDs,
 	}, nil
 }
 
@@ -204,7 +209,26 @@ func (l *ChainLogger) Record(ev Event) (Event, error) {
 
 	l.lastSeq = ev.Seq
 	l.lastHash = ev.Hash
+	if ev.EventType == "STATE_LEGACY_UNITS_MIGRATED" && ev.RequestID != "" {
+		if l.migrationIDs == nil {
+			l.migrationIDs = make(map[string]struct{})
+		}
+		l.migrationIDs[ev.RequestID] = struct{}{}
+	}
 	return ev, nil
+}
+
+// HasMigrationAudit reports whether a STATE_LEGACY_UNITS_MIGRATED audit event
+// carrying migrationID as its RequestID has already been durably recorded in
+// this audit chain (used for idempotent crash-recovery reconciliation).
+func (l *ChainLogger) HasMigrationAudit(migrationID string) bool {
+	if l == nil || migrationID == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.migrationIDs[migrationID]
+	return ok
 }
 
 // Close flushes and closes the underlying audit file. Safe for concurrent and
@@ -276,9 +300,14 @@ type VerifyReport struct {
 // VerifyFile validates every line, sequence number, prev_hash pointer, and
 // SHA-256 digest in a JSONL audit file.
 func VerifyFile(path string) (VerifyReport, error) {
+	rep, _, err := verifyFileCollectMigrations(path)
+	return rep, err
+}
+
+func verifyFileCollectMigrations(path string) (VerifyReport, map[string]struct{}, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return VerifyReport{}, fmt.Errorf("audit: open %s: %w", path, err)
+		return VerifyReport{}, nil, fmt.Errorf("audit: open %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -288,6 +317,7 @@ func VerifyFile(path string) (VerifyReport, error) {
 	var expectedSeq uint64 = 1
 	prevHash := GenesisHash
 	var count uint64
+	migIDs := make(map[string]struct{})
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -296,31 +326,34 @@ func VerifyFile(path string) (VerifyReport, error) {
 		}
 		var ev Event
 		if err := json.Unmarshal(line, &ev); err != nil {
-			return VerifyReport{}, fmt.Errorf("audit: line %d invalid JSON: %w", expectedSeq, err)
+			return VerifyReport{}, nil, fmt.Errorf("audit: line %d invalid JSON: %w", expectedSeq, err)
 		}
 		if ev.Seq != expectedSeq {
-			return VerifyReport{}, fmt.Errorf("audit: sequence mismatch at line %d: got seq=%d", expectedSeq, ev.Seq)
+			return VerifyReport{}, nil, fmt.Errorf("audit: sequence mismatch at line %d: got seq=%d", expectedSeq, ev.Seq)
 		}
 		if ev.PrevHash != prevHash {
-			return VerifyReport{}, fmt.Errorf("audit: broken chain at seq=%d: prev_hash=%s want=%s", ev.Seq, ev.PrevHash, prevHash)
+			return VerifyReport{}, nil, fmt.Errorf("audit: broken chain at seq=%d: prev_hash=%s want=%s", ev.Seq, ev.PrevHash, prevHash)
 		}
 		computed, err := ComputeHash(ev)
 		if err != nil {
-			return VerifyReport{}, err
+			return VerifyReport{}, nil, err
 		}
 		if ev.Hash != computed {
-			return VerifyReport{}, fmt.Errorf("audit: tampered record at seq=%d: stored=%s computed=%s", ev.Seq, ev.Hash, computed)
+			return VerifyReport{}, nil, fmt.Errorf("audit: tampered record at seq=%d: stored=%s computed=%s", ev.Seq, ev.Hash, computed)
+		}
+		if ev.EventType == "STATE_LEGACY_UNITS_MIGRATED" && ev.RequestID != "" {
+			migIDs[ev.RequestID] = struct{}{}
 		}
 		prevHash = ev.Hash
 		count = ev.Seq
 		expectedSeq++
 	}
 	if err := scanner.Err(); err != nil {
-		return VerifyReport{}, fmt.Errorf("audit: scan %s: %w", path, err)
+		return VerifyReport{}, nil, fmt.Errorf("audit: scan %s: %w", path, err)
 	}
 	return VerifyReport{
 		Path:     path,
 		Count:    count,
 		HeadHash: prevHash,
-	}, nil
+	}, migIDs, nil
 }

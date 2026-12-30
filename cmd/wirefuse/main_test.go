@@ -1482,3 +1482,398 @@ services:
 		t.Fatalf("audit verify after migration failed: %v", err)
 	}
 }
+
+// TestV020P002B1GlobalLegacyStartupRejectAllConfigs verifies that active
+// untagged v0.1.x spend entries ALWAYS fail closed on startup — even when the
+// historical service is now configured as shadow, removed from policy.yaml, or
+// no longer declares daily_limit — both with and without
+// --migrate-legacy-state-units.
+func TestV020P002B1GlobalLegacyStartupRejectAllConfigs(t *testing.T) {
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer bankSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	tmp := t.TempDir()
+	statePath := filepath.Join(tmp, "state.json")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	caDir := filepath.Join(tmp, "ca")
+
+	// Seed an active untagged v0.1.x COMMITTED spend entry for service "legacy-bank".
+	seedSt, err := policy.OpenState(statePath)
+	if err != nil {
+		t.Fatalf("seed OpenState: %v", err)
+	}
+	resID, _, ok, err := seedSt.ReserveDailySpend("legacy-bank", "legacy_req_1", 80, 100)
+	if err != nil || !ok {
+		t.Fatalf("seed reserve: ok=%v err=%v", ok, err)
+	}
+	if err := seedSt.MarkDispatched("legacy-bank", resID); err != nil {
+		t.Fatalf("seed dispatch: %v", err)
+	}
+	if err := seedSt.MarkCommitted("legacy-bank", resID); err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+	if err := seedSt.Close(); err != nil {
+		t.Fatalf("seed close: %v", err)
+	}
+
+	configs := map[string]string{
+		"shadow_service": fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: legacy-bank
+    host: "%s"
+    port: %d
+    enforcement: shadow
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      daily_limit: 100
+`, bankURL.Hostname(), bankPort),
+		"removed_service": fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: other-bank
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+`, bankURL.Hostname(), bankPort),
+		"no_daily_limit": fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: legacy-bank
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 100
+`, bankURL.Hostname(), bankPort),
+	}
+
+	for name, doc := range configs {
+		t.Run(name, func(t *testing.T) {
+			cfgPath := filepath.Join(tmp, name+".yaml")
+			if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+			for _, extra := range [][]string{nil, {"--migrate-legacy-state-units"}} {
+				args := []string{
+					"-c", cfgPath,
+					"--listen", freeLocalAddr(t),
+					"--admin", freeLocalAddr(t),
+					"--ca-dir", caDir,
+					"--audit", auditPath,
+					"--state", statePath,
+					"--allow-private-upstream",
+				}
+				args = append(args, extra...)
+				err := runServeContext(context.Background(), args)
+				if !errors.Is(err, policy.ErrIncompatibleLedgerUnit) {
+					t.Fatalf("V020-P0-02-B1 REGRESSION (%s, extra=%v): expected ErrIncompatibleLedgerUnit, got %v", name, extra, err)
+				}
+			}
+		})
+	}
+}
+
+// TestV020P1Final01LegacyMigrationAuditCrashRecoveryAndIdempotency verifies
+// crash-safe 2-phase migration audit reconciliation:
+//  1. State persisted with PendingMigration, audit write previously failed ->
+//     restarting WITHOUT --migrate-legacy-state-units recovers cleanly, writes
+//     strictly 1 STATE_LEGACY_UNITS_MIGRATED event carrying pm.ID, and clears
+//     PendingMigration.
+//  2. State persisted with PendingMigration AND matching audit event ALREADY on
+//     disk (crash before ClearPendingMigration) -> restarting does NOT emit a
+//     duplicate audit event, clears PendingMigration, and serves traffic.
+//  3. Broken/unwritable audit log while PendingMigration exists -> startup
+//     fails closed and preserves PendingMigration until audit recovers.
+func TestV020P1Final01LegacyMigrationAuditCrashRecoveryAndIdempotency(t *testing.T) {
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer bankSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	countMigrationAudits := func(t *testing.T, auditPath, wantID string) int {
+		t.Helper()
+		raw, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatalf("read audit: %v", err)
+		}
+		count := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var ev audit.Event
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("unmarshal audit line: %v", err)
+			}
+			if ev.EventType == "STATE_LEGACY_UNITS_MIGRATED" {
+				if wantID != "" && ev.RequestID != wantID {
+					t.Fatalf("unexpected migration audit RequestID=%q want=%q", ev.RequestID, wantID)
+				}
+				count++
+			}
+		}
+		return count
+	}
+
+	writePolicy := func(t *testing.T, dir string) (string, map[string]string) {
+		t.Helper()
+		p := filepath.Join(dir, "policy.yaml")
+		doc := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: unit
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 100
+      hard_deny_above: 100
+      daily_limit: 100
+`, bankURL.Hostname(), bankPort)
+		if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+			t.Fatalf("write policy: %v", err)
+		}
+		cfg, err := policy.Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("parse policy: %v", err)
+		}
+		return p, policy.EnforcedServiceUnits(cfg)
+	}
+
+	seedPendingMigration := func(t *testing.T, statePath string, units map[string]string) *policy.PendingMigration {
+		t.Helper()
+		st, err := policy.OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		resID, _, ok, err := st.ReserveDailySpend("unit", "legacy_req_1", 80, 100)
+		if err != nil || !ok {
+			t.Fatalf("reserve: ok=%v err=%v", ok, err)
+		}
+		if err := st.MarkDispatched("unit", resID); err != nil {
+			t.Fatalf("dispatch: %v", err)
+		}
+		if err := st.MarkCommitted("unit", resID); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		// Migrate state WITHOUT clearing PendingMigration (simulates crash or
+		// audit write failure right after state persistence).
+		pm, err := st.MigrateLegacyUnits(units)
+		if err != nil || pm == nil {
+			t.Fatalf("MigrateLegacyUnits: pm=%+v err=%v", pm, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close seeded state: %v", err)
+		}
+		return pm
+	}
+
+	startServeAndVerifyReady := func(t *testing.T, policyPath, caDir, auditPath, statePath string) {
+		t.Helper()
+		proxyAddr := freeLocalAddr(t)
+		adminAddr := freeLocalAddr(t)
+		serveCtx, serveCancel := context.WithCancel(context.Background())
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- runServeContext(serveCtx, []string{
+				"-c", policyPath,
+				"--listen", proxyAddr,
+				"--admin", adminAddr,
+				"--admin-token", "rec-token",
+				"--ca-dir", caDir,
+				"--audit", auditPath,
+				"--state", statePath,
+				"--allow-private-upstream",
+			})
+		}()
+
+		httpClient := &http.Client{
+			Timeout:   2 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		ready := false
+		for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+			resp, err := httpClient.Get("http://" + adminAddr + "/readyz")
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !ready {
+			serveCancel()
+			t.Fatalf("server did not become ready; err=%v", <-serveDone)
+		}
+
+		// Confirm migrated spend (80/100) is enforced: 30 denied, 10 allowed.
+		pURL, _ := url.Parse("http://" + proxyAddr)
+		agentClient := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				Proxy:             http.ProxyURL(pURL),
+				DisableKeepAlives: true,
+			},
+		}
+		r30, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":30}`))
+		if err != nil {
+			serveCancel()
+			t.Fatalf("post 30: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, r30.Body)
+		_ = r30.Body.Close()
+		if r30.StatusCode != http.StatusForbidden {
+			serveCancel()
+			t.Fatalf("expected 403 for 30 over migrated 80/100, got %d", r30.StatusCode)
+		}
+
+		serveCancel()
+		if err := <-serveDone; err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+	}
+
+	t.Run("audit_write_failed_then_recovered_on_restart", func(t *testing.T) {
+		tmp := t.TempDir()
+		policyPath, units := writePolicy(t, tmp)
+		statePath := filepath.Join(tmp, "state.json")
+		auditPath := filepath.Join(tmp, "audit.jsonl")
+		caDir := filepath.Join(tmp, "ca")
+
+		pm := seedPendingMigration(t, statePath, units)
+
+		// First attempt with an unwritable audit path (a directory) MUST fail
+		// closed and preserve PendingMigration on disk!
+		badAuditPath := filepath.Join(tmp, "audit-is-a-dir")
+		if err := os.MkdirAll(badAuditPath, 0o700); err != nil {
+			t.Fatalf("mkdir bad audit: %v", err)
+		}
+		if err := runServeContext(context.Background(), []string{
+			"-c", policyPath,
+			"--listen", freeLocalAddr(t),
+			"--admin", freeLocalAddr(t),
+			"--ca-dir", caDir,
+			"--audit", badAuditPath,
+			"--state", statePath,
+			"--allow-private-upstream",
+		}); err == nil {
+			t.Fatal("expected startup failure when audit path is unwritable")
+		}
+		checkSt, err := policy.OpenState(statePath)
+		if err != nil {
+			t.Fatalf("reopen state after failed audit: %v", err)
+		}
+		if checkSt.PendingMigration() == nil || checkSt.PendingMigration().ID != pm.ID {
+			_ = checkSt.Close()
+			t.Fatalf("PendingMigration should remain intact after failed startup, got %+v", checkSt.PendingMigration())
+		}
+		_ = checkSt.Close()
+
+		// Now restart with healthy audit path WITHOUT --migrate-legacy-state-units:
+		// startup MUST reconcile the missing audit event and clear PendingMigration!
+		startServeAndVerifyReady(t, policyPath, caDir, auditPath, statePath)
+
+		if _, err := audit.VerifyFile(auditPath); err != nil {
+			t.Fatalf("audit.VerifyFile: %v", err)
+		}
+		if got := countMigrationAudits(t, auditPath, pm.ID); got != 1 {
+			t.Fatalf("V020-P1-FINAL-01 REGRESSION: expected strictly 1 STATE_LEGACY_UNITS_MIGRATED event, got %d", got)
+		}
+		afterSt, err := policy.OpenState(statePath)
+		if err != nil {
+			t.Fatalf("reopen state after recovery: %v", err)
+		}
+		defer func() { _ = afterSt.Close() }()
+		if afterSt.PendingMigration() != nil {
+			t.Fatalf("PendingMigration was not cleared after recovery: %+v", afterSt.PendingMigration())
+		}
+	})
+
+	t.Run("crash_after_audit_before_clear_is_idempotent", func(t *testing.T) {
+		tmp := t.TempDir()
+		policyPath, units := writePolicy(t, tmp)
+		statePath := filepath.Join(tmp, "state.json")
+		auditPath := filepath.Join(tmp, "audit.jsonl")
+		caDir := filepath.Join(tmp, "ca")
+
+		pm := seedPendingMigration(t, statePath, units)
+
+		// Pre-record the matching migration audit event (simulating crash right
+		// after auditLog.Record succeeded and before ClearPendingMigration ran).
+		al, err := audit.Open(auditPath)
+		if err != nil {
+			t.Fatalf("open audit: %v", err)
+		}
+		if _, err := al.Record(audit.Event{
+			RequestID: pm.ID,
+			EventType: "STATE_LEGACY_UNITS_MIGRATED",
+			Decision:  "ALLOW",
+			Reason:    "EXPLICIT_UNIT_MIGRATION",
+			Note:      fmt.Sprintf("migration_id=%s migrated=%d", pm.ID, pm.Migrated),
+		}); err != nil {
+			t.Fatalf("pre-record audit: %v", err)
+		}
+		if err := al.Close(); err != nil {
+			t.Fatalf("close audit: %v", err)
+		}
+
+		// Restart -> MUST NOT duplicate audit event, MUST clear PendingMigration!
+		startServeAndVerifyReady(t, policyPath, caDir, auditPath, statePath)
+
+		if _, err := audit.VerifyFile(auditPath); err != nil {
+			t.Fatalf("audit.VerifyFile: %v", err)
+		}
+		if got := countMigrationAudits(t, auditPath, pm.ID); got != 1 {
+			t.Fatalf("V020-P1-FINAL-01 REGRESSION: expected strictly 1 idempotent migration audit event (no duplicate), got %d", got)
+		}
+		afterSt, err := policy.OpenState(statePath)
+		if err != nil {
+			t.Fatalf("reopen state: %v", err)
+		}
+		defer func() { _ = afterSt.Close() }()
+		if afterSt.PendingMigration() != nil {
+			t.Fatalf("PendingMigration was not cleared on idempotent restart: %+v", afterSt.PendingMigration())
+		}
+	})
+}

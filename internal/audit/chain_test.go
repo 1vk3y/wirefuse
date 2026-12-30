@@ -155,3 +155,48 @@ func TestAuditHeadTracking(t *testing.T) {
 		t.Fatalf("after 1 record Head() = (%d, %q), want (1, %q)", seq2, hash2, rec.Hash)
 	}
 }
+
+func TestAuditHasMigrationAuditAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l1, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	if l1.HasMigrationAudit("mig_abc123") || l1.HasMigrationAudit("") {
+		t.Fatal("expected false before recording migration audit")
+	}
+	// Non-migration event with same RequestID must NOT satisfy HasMigrationAudit.
+	if _, err := l1.Record(Event{RequestID: "mig_abc123", EventType: "REQUEST_ALLOWED", Decision: "ALLOW"}); err != nil {
+		t.Fatalf("Record non-migration: %v", err)
+	}
+	if l1.HasMigrationAudit("mig_abc123") {
+		t.Fatal("non-migration event must not match HasMigrationAudit")
+	}
+	if _, err := l1.Record(Event{
+		RequestID: "mig_abc123",
+		EventType: "STATE_LEGACY_UNITS_MIGRATED",
+		Decision:  "ALLOW",
+		Reason:    "EXPLICIT_UNIT_MIGRATION",
+	}); err != nil {
+		t.Fatalf("Record migration: %v", err)
+	}
+	if !l1.HasMigrationAudit("mig_abc123") {
+		t.Fatal("expected HasMigrationAudit=true immediately after Record")
+	}
+	if err := l1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Reopen from disk and confirm Open() indexes historical migration IDs.
+	l2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer func() { _ = l2.Close() }()
+	if !l2.HasMigrationAudit("mig_abc123") {
+		t.Fatal("expected HasMigrationAudit=true after reopening from disk")
+	}
+	if l2.HasMigrationAudit("mig_other") {
+		t.Fatal("expected HasMigrationAudit=false for unknown migration ID")
+	}
+}
