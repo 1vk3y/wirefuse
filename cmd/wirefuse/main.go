@@ -147,6 +147,30 @@ func runServeContext(runCtx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Pre-validate agent authentication and per-service mTLS transports BEFORE
+	// opening state/audit handles or starting any background workers (V030-P2-06).
+	agentAuth, err := proxy.NewAgentAuthenticator(cfg, secStore)
+	if err != nil {
+		return err
+	}
+	closeTransports := func(m map[string]*http.Transport) {
+		for _, tr := range m {
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+	}
+	serviceTransports, err := proxy.BuildServiceTransports(cfg, nil, *allowPrivate)
+	if err != nil {
+		return err
+	}
+	transportsOwnedByProxy := false
+	defer func() {
+		if !transportsOwnedByProxy {
+			closeTransports(serviceTransports)
+		}
+	}()
+
 	rootCA, err := ca.LoadOrCreate(*caDir)
 	if err != nil {
 		return err
@@ -165,16 +189,16 @@ func runServeContext(runCtx context.Context, args []string) error {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	// Enforce ledger accounting unit consistency on startup (V020-P0-02-B &
-	// V020-P1-FINAL-01):
+	// Enforce ledger accounting unit & schema consistency on startup
+	// (V020-P0-02-B, V020-P1-FINAL-01, V030-P0-01, V030-P1-02, V030-P1-04):
 	//  1. Recover any crash-interrupted legacy migration (reconciling its
 	//     STATE_LEGACY_UNITS_MIGRATED audit event idempotently before clearing).
-	//  2. If --migrate-legacy-state-units is explicitly set, atomically stamp
-	//     attested units + PendingMigration marker, record the audit event with
-	//     the migration ID, and clear the marker.
+	//  2. If --migrate-legacy-state-units is explicitly set, run a complete
+	//     side-effect-free preflight against enforcedSpecs before atomically
+	//     stamping attested units + PendingMigration, auditing, and clearing.
 	//  3. Globally verify ZERO active untagged legacy entries remain anywhere in
 	//     state.json (including shadow, removed, or no-daily-limit services).
-	//  4. Validate and bind authoritative enforced service units in StateStore.
+	//  4. Validate and bind authoritative enforced service specs in StateStore.
 	completePendingMigration := func(pm *policy.PendingMigration) error {
 		if pm == nil {
 			return nil
@@ -200,9 +224,9 @@ func runServeContext(runCtx context.Context, args []string) error {
 		return err
 	}
 
-	enforcedUnits := policy.EnforcedServiceUnits(cfg)
+	enforcedSpecs := policy.EnforcedLedgerSpecs(cfg)
 	if *migrateLegacyUnits {
-		pm, merr := stateStore.MigrateLegacyUnits(enforcedUnits)
+		pm, merr := stateStore.MigrateLegacyUnitsWithSpecs(enforcedSpecs)
 		if merr != nil {
 			return merr
 		}
@@ -213,7 +237,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	if err := stateStore.ValidateNoActiveLegacyUnits(); err != nil {
 		return err
 	}
-	if err := stateStore.BindEnforcedUnits(enforcedUnits); err != nil {
+	if err := stateStore.BindEnforcedSpecs(enforcedSpecs); err != nil {
 		return err
 	}
 	token := strings.TrimSpace(*adminToken)
@@ -222,6 +246,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}
 
 	gate := hitl.NewGate(cfg.ApprovalTTLDuration(), cfg.Defaults.ApprovalMode, nil)
+	defer gate.Close() // Idempotent guard prevents worker leaks on any early startup error (V030-P2-06).
 	gate.SetAdminToken(token)
 	gate.SetAuditSink(func(eventType string, t hitl.Ticket) error {
 		_, err := auditLog.Record(audit.Event{
@@ -343,15 +368,6 @@ func runServeContext(runCtx context.Context, args []string) error {
 		metricsReg.IncApprovalDecision(string(t.Status))
 	})
 
-	agentAuth, err := proxy.NewAgentAuthenticator(cfg, secStore)
-	if err != nil {
-		return err
-	}
-	serviceTransports, err := proxy.BuildServiceTransports(cfg, nil, *allowPrivate)
-	if err != nil {
-		return err
-	}
-
 	engine := policy.NewEngine(cfg, stateStore)
 	proxySrv := proxy.New(*listenAddr, proxy.Options{
 		CA:                   rootCA,
@@ -365,6 +381,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		Logger:               logger,
 		AllowPrivateUpstream: *allowPrivate,
 	})
+	transportsOwnedByProxy = true
 
 	var (
 		reloadMu     sync.Mutex
@@ -379,13 +396,6 @@ func runServeContext(runCtx context.Context, args []string) error {
 		Secrets        int    `json:"secrets"`
 		ApprovalMode   string `json:"approval_mode"`
 		ApprovalTTL    string `json:"approval_ttl"`
-	}
-	closeTransports := func(m map[string]*http.Transport) {
-		for _, tr := range m {
-			if tr != nil {
-				tr.CloseIdleConnections()
-			}
-		}
 	}
 	reloadPolicy := func(trigger string) (reloadReport, int, error) {
 		reloadMu.Lock()
@@ -473,12 +483,12 @@ func runServeContext(runCtx context.Context, args []string) error {
 			return reloadReport{}, http.StatusServiceUnavailable, errors.New("wirefuse is shutting down; policy reload rejected")
 		}
 
-		// Atomically validate and bind the new authoritative enforced accounting
-		// units inside StateStore BEFORE auditing and swapping runtime snapshots
-		// (closes any TOCTOU window with in-flight reservations, V020-P0-02-A).
-		oldEnforcedUnits := policy.EnforcedServiceUnits(prevCfg)
-		newEnforcedUnits := policy.EnforcedServiceUnits(newCfg)
-		if bindErr := stateStore.BindEnforcedUnits(newEnforcedUnits); bindErr != nil {
+		// Atomically validate and bind the new authoritative enforced ledger specs
+		// inside StateStore BEFORE auditing and swapping runtime snapshots
+		// (closes in-flight TOCTOU splits across mode & unit switches, V030-P0-01).
+		oldEnforcedSpecs := policy.EnforcedLedgerSpecs(prevCfg)
+		newEnforcedSpecs := policy.EnforcedLedgerSpecs(newCfg)
+		if bindErr := stateStore.BindEnforcedSpecs(newEnforcedSpecs); bindErr != nil {
 			closeTransports(newServiceTransports)
 			metricsReg.IncPolicyReload(false)
 			_, _ = auditLog.Record(audit.Event{
@@ -497,9 +507,9 @@ func runServeContext(runCtx context.Context, args []string) error {
 			Reason:    "HOT_RELOAD",
 			Note:      fmt.Sprintf("trigger=%s services=%d shadow=%d agents=%d secrets=%d", trigger, len(newCfg.Services), shadowCount, len(newCfg.Agents), len(newCfg.Secrets)),
 		}); aerr != nil {
-			// Restore previous active unit bindings and release new transports on rollback!
+			// Restore previous active ledger specs and release new transports on rollback!
 			closeTransports(newServiceTransports)
-			_ = stateStore.BindEnforcedUnits(oldEnforcedUnits)
+			_ = stateStore.BindEnforcedSpecs(oldEnforcedSpecs)
 			metricsReg.IncPolicyReload(false)
 			return reloadReport{}, http.StatusServiceUnavailable, fmt.Errorf("audit policy reload failed (keeping previous policy): %w", aerr)
 		}
@@ -604,31 +614,53 @@ func runServeContext(runCtx context.Context, args []string) error {
 		}
 		pending, active, dropped := gate.Stats()
 		auditCount, _ := auditLog.Head()
+		activeSpends := stateStore.ActiveSpendSnapshots()
+		// Aggregate single-currency spend per service across agents so
+		// wirefuse_daily_spend_minor reflects real active spend in multi-agent
+		// mode instead of reading 0 from an unused bare key (fixes V030-P2-08).
+		// Per-currency buckets (cur != "") are never summed across currencies.
+		svcTotalSpend := make(map[string]int64)
+		var agentSpends []metrics.AgentSpendSnapshot
+		for key, spend := range activeSpends {
+			svcName, agentID, cur := policy.ParseLedgerKey(key)
+			if cur == "" {
+				svcTotalSpend[svcName] += spend
+			}
+			if agentID != "" || cur != "" {
+				agentSpends = append(agentSpends, metrics.AgentSpendSnapshot{
+					Agent:      agentID,
+					Service:    svcName,
+					Currency:   cur,
+					SpendMinor: spend,
+				})
+			}
+		}
+
 		var svcSpends []metrics.ServiceSpendSnapshot
+		var curLimits []metrics.CurrencyLimitSnapshot
 		if curEng := proxySrv.Engine(); curEng != nil && curEng.Config() != nil {
 			for i := range curEng.Config().Services {
 				svc := &curEng.Config().Services[i]
+				if len(svc.Rules.CurrencyLimits) > 0 {
+					for cur, cl := range svc.Rules.CurrencyLimits {
+						if cl.DailyLimit != nil {
+							curLimits = append(curLimits, metrics.CurrencyLimitSnapshot{
+								Service:    svc.Name,
+								Currency:   cur,
+								LimitMinor: *cl.DailyLimit,
+							})
+						}
+					}
+					continue
+				}
 				if svc.Rules.DailyLimit != nil || svc.Rules.HasAmountRules() {
 					svcSpends = append(svcSpends, metrics.ServiceSpendSnapshot{
 						Service:    svc.Name,
-						SpendMinor: stateStore.DailySpendSnapshot(svc.Name),
+						SpendMinor: svcTotalSpend[svc.Name],
 						LimitMinor: svc.Rules.DailyLimit,
 					})
 				}
 			}
-		}
-		var agentSpends []metrics.AgentSpendSnapshot
-		for key, spend := range stateStore.ActiveSpendSnapshots() {
-			svcName, agentID, cur := policy.ParseLedgerKey(key)
-			if agentID == "" && cur == "" {
-				continue
-			}
-			agentSpends = append(agentSpends, metrics.AgentSpendSnapshot{
-				Agent:      agentID,
-				Service:    svcName,
-				Currency:   cur,
-				SpendMinor: spend,
-			})
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -643,6 +675,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 				AuditRecordsTotal: auditCount,
 				ServiceSpends:     svcSpends,
 				AgentSpends:       agentSpends,
+				CurrencyLimits:    curLimits,
 			})
 		}
 	})

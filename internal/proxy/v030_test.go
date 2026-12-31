@@ -128,8 +128,8 @@ services:
 		"TOK_A": "secret-token-alpha-v1",
 		"TOK_B": "secret-token-beta-v1",
 	})
-	if err := stateStore.BindEnforcedUnits(policy.EnforcedServiceUnits(cfg)); err != nil {
-		t.Fatalf("BindEnforcedUnits: %v", err)
+	if err := stateStore.BindEnforcedSpecs(policy.EnforcedLedgerSpecs(cfg)); err != nil {
+		t.Fatalf("BindEnforcedSpecs: %v", err)
 	}
 
 	gate := hitl.NewGate(2*time.Minute, "async", nil)
@@ -865,8 +865,8 @@ services:
 		t.Fatalf("OpenState: %v", err)
 	}
 	defer func() { _ = stateStore.Close() }()
-	if err := stateStore.BindEnforcedUnits(policy.EnforcedServiceUnits(cfg)); err != nil {
-		t.Fatalf("BindEnforcedUnits: %v", err)
+	if err := stateStore.BindEnforcedSpecs(policy.EnforcedLedgerSpecs(cfg)); err != nil {
+		t.Fatalf("BindEnforcedSpecs: %v", err)
 	}
 	gate := hitl.NewGate(2*time.Minute, "async", nil)
 	defer gate.Close()
@@ -938,4 +938,365 @@ services:
 
 	// 4. Verify Basic auth encoding helper isn't unused if imported.
 	_ = base64.StdEncoding
+}
+
+func TestV030P101PlainForwardSingleRuntimeSnapshot(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(rw, `{"rev":%q}`, r.Header.Get("X-Rev"))
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+
+	makeRev := func(rev, tok string) (*policy.Engine, *secrets.Store) {
+		cfg, err := policy.Parse([]byte(fmt.Sprintf(`version: 1
+secrets:
+  TOK:
+    from_env: TOK
+  REV:
+    from_env: REV
+agents:
+  - id: "bot-a"
+    token_secret: "TOK"
+services:
+  - name: "svc"
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/op"
+    methods: ["POST"]
+    inject:
+      headers:
+        X-Rev: "{{VAULT:REV}}"
+`, upURL.Hostname(), upPort)))
+		if err != nil {
+			t.Fatalf("Parse rev %s: %v", rev, err)
+		}
+		st, _ := policy.OpenState("")
+		return policy.NewEngine(cfg, st), secrets.NewFromMap(map[string]string{"TOK": tok, "REV": rev})
+	}
+
+	eng1, sec1 := makeRev("v1", "tok-v1")
+	eng2, sec2 := makeRev("v2", "tok-v2")
+
+	srv := New("127.0.0.1:0", Options{
+		Engine:               eng1,
+		Secrets:              sec1,
+		AllowPrivateUpstream: true,
+	})
+
+	// Acquire v1 snapshot, swap server to v2 (different token!), and verify a
+	// plain-forward request bound to rt1 authenticates with tok-v1 AND injects X-Rev=v1!
+	rt1 := srv.acquireRuntime()
+	srv.Reload(eng2, sec2)
+
+	req := httptest.NewRequest(http.MethodPost, upstream.URL+"/v1/op", strings.NewReader(`{}`))
+	req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("bot-a:tok-v1")))
+	rec := httptest.NewRecorder()
+	aid, dig, ok := srv.authenticateProxyRequestWithRuntime(rec, req, upURL.Host, rt1)
+	if !ok || aid != "bot-a" {
+		srv.releaseRuntime(rt1)
+		t.Fatalf("expected auth with rt1 tok-v1 to succeed, ok=%v aid=%q status=%d", ok, aid, rec.Code)
+	}
+	srv.handlePipelineWithRuntime(rec, req, upURL.Host, upURL.Hostname(), upPort, false, aid, dig, false, rt1)
+	srv.releaseRuntime(rt1)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rev":"v1"`) {
+		t.Fatalf("V030-P1-01 REGRESSION: plain-forward mixed auth rev v1 with pipeline rev v2: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestV030P106ShadowQuerySigningNeverSilentlyDropsSemicolonParams(t *testing.T) {
+	var seenQueries []string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenQueries = append(seenQueries, r.URL.RawQuery)
+		mu.Unlock()
+		rw.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(rw, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+
+	cfg, err := policy.Parse([]byte(fmt.Sprintf(`version: 1
+secrets:
+  K:
+    from_env: K
+services:
+  - name: "shadow-qsign"
+    host: "%s"
+    port: %d
+    enforcement: shadow
+    allow_insecure_http: true
+    path_prefix: "/qsign"
+    methods: ["POST"]
+    sign:
+      type: hmac
+      secret: K
+      query_param: signature
+      payload_template: "{{query}}"
+  - name: "shadow-plain"
+    host: "%s"
+    port: %d
+    enforcement: shadow
+    allow_insecure_http: true
+    path_prefix: "/plain"
+    methods: ["POST"]
+`, upURL.Hostname(), upPort, upURL.Hostname(), upPort)))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	st, _ := policy.OpenState("")
+	srv := New("127.0.0.1:0", Options{
+		Engine:               policy.NewEngine(cfg, st),
+		Secrets:              secrets.NewFromMap(map[string]string{"K": "sec"}),
+		AllowPrivateUpstream: true,
+	})
+
+	// 1. Shadow + query signing with raw ';' MUST fail closed (400 INVALID_QUERY) instead of dropping filter=one;two!
+	req1 := httptest.NewRequest(http.MethodPost, upstream.URL+"/qsign?filter=one;two&tag=z", strings.NewReader(`{}`))
+	rec1 := httptest.NewRecorder()
+	srv.handlePlainForward(rec1, req1)
+	if rec1.Code != http.StatusBadRequest || !strings.Contains(rec1.Body.String(), "INVALID_QUERY") {
+		t.Fatalf("V030-P1-06 REGRESSION: expected 400 INVALID_QUERY on semicolon query signing, got %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Shadow WITHOUT query rewrite preserves raw query verbatim!
+	req2 := httptest.NewRequest(http.MethodPost, upstream.URL+"/plain?filter=one;two&tag=z", strings.NewReader(`{}`))
+	rec2 := httptest.NewRecorder()
+	srv.handlePlainForward(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("shadow plain without rewrite expected 200, got %d %s", rec2.Code, rec2.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenQueries) != 1 || seenQueries[0] != "filter=one;two&tag=z" {
+		t.Fatalf("unexpected upstream queries: %v", seenQueries)
+	}
+}
+
+func TestV030P203FXAuditAttributionAndRateChangeReconfirmation(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+
+	makeCfg := func(eurRate string) *policy.Config {
+		cfg, err := policy.Parse([]byte(fmt.Sprintf(`version: 1
+defaults:
+  approval_mode: async
+services:
+  - name: "fx-wire"
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency: "currency"
+    rules:
+      base_currency: "USD"
+      fx_rates_to_base:
+        USD: "1"
+        EUR: %q
+      auto_allow_max: 50
+      hard_deny_above: 500
+      daily_limit: 500
+`, upURL.Hostname(), upPort, eurRate)))
+		if err != nil {
+			t.Fatalf("Parse FX cfg: %v", err)
+		}
+		return cfg
+	}
+
+	tmp := t.TempDir()
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	auditLog, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	defer func() { _ = auditLog.Close() }()
+
+	st, _ := policy.OpenState("")
+	cfg1 := makeCfg("1.10")
+	_ = st.BindEnforcedSpecs(policy.EnforcedLedgerSpecs(cfg1))
+	gate := hitl.NewGate(2*time.Minute, "async", nil)
+	defer gate.Close()
+
+	srv := New("127.0.0.1:0", Options{
+		Engine:               policy.NewEngine(cfg1, st),
+		Secrets:              secrets.NewFromMap(nil),
+		Gate:                 gate,
+		Audit:                auditLog,
+		AllowPrivateUpstream: true,
+	})
+
+	// 1. 40 EUR at 1.10 = 44 USD (<= 50 auto_allow) -> ALLOW, audit MUST record ledger_amount_minor=44, ledger_currency="USD", fx_rate="1.10"!
+	reqAuto := httptest.NewRequest(http.MethodPost, upstream.URL+"/v1/transfer", strings.NewReader(`{"amount":40,"currency":"EUR"}`))
+	recAuto := httptest.NewRecorder()
+	srv.handlePlainForward(recAuto, reqAuto)
+	if recAuto.Code != http.StatusOK {
+		t.Fatalf("40 EUR expected 200, got %d %s", recAuto.Code, recAuto.Body.String())
+	}
+
+	// 2. 80 EUR at 1.10 = 88 USD (> 50) -> 428 ESCALATE! Operator approves at 1.10.
+	reqEsc := httptest.NewRequest(http.MethodPost, upstream.URL+"/v1/transfer", strings.NewReader(`{"amount":80,"currency":"EUR"}`))
+	recEsc := httptest.NewRecorder()
+	srv.handlePlainForward(recEsc, reqEsc)
+	if recEsc.Code != http.StatusPreconditionRequired {
+		t.Fatalf("80 EUR expected 428, got %d %s", recEsc.Code, recEsc.Body.String())
+	}
+	var esc struct {
+		ApprovalID string `json:"approval_id"`
+	}
+	_ = json.Unmarshal(recEsc.Body.Bytes(), &esc)
+	if _, err := gate.Approve(esc.ApprovalID, "approved-at-1.10"); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	// 3. Hot reload updates EUR rate to 1.50 (now 120 USD!) -> retry with old approval MUST fail 403 INTENT_MISMATCH!
+	cfg2 := makeCfg("1.50")
+	srv.Reload(policy.NewEngine(cfg2, st), secrets.NewFromMap(nil))
+	reqRetry := httptest.NewRequest(http.MethodPost, upstream.URL+"/v1/transfer", strings.NewReader(`{"amount":80,"currency":"EUR"}`))
+	reqRetry.Header.Set(hitl.ApprovalHeader, esc.ApprovalID)
+	recRetry := httptest.NewRecorder()
+	srv.handlePlainForward(recRetry, reqRetry)
+	if recRetry.Code != http.StatusForbidden || !strings.Contains(recRetry.Body.String(), "INTENT_MISMATCH") {
+		t.Fatalf("V030-P2-03 REGRESSION: approval granted at FX 1.10 was reused after FX changed to 1.50! status=%d body=%s", recRetry.Code, recRetry.Body.String())
+	}
+
+	_ = auditLog.Close()
+	if _, err := audit.VerifyFile(auditPath); err != nil {
+		t.Fatalf("audit.VerifyFile: %v", err)
+	}
+	rawAudit, _ := os.ReadFile(auditPath)
+	for _, want := range []string{`"ledger_amount_minor":44`, `"ledger_currency":"USD"`, `"fx_rate":"1.10"`} {
+		if !strings.Contains(string(rawAudit), want) {
+			t.Fatalf("V030-P2-03 REGRESSION: audit missing %s:\n%s", want, string(rawAudit))
+		}
+	}
+}
+
+func TestV030P205AndP211RetiredMTLSConnPoolDrainedAndReloadRollback(t *testing.T) {
+	tmp := t.TempDir()
+	serverCA, serverCert, serverKey, clientCA, c1Cert, c1Key, c2Cert, c2Key, expCert, expKey := generateTestPKI(t, tmp)
+
+	srvCert, err := tls.LoadX509KeyPair(serverCert, serverKey)
+	if err != nil {
+		t.Fatalf("load server keypair: %v", err)
+	}
+	clientCAPEM, _ := os.ReadFile(clientCA)
+	clientPool := x509.NewCertPool()
+	clientPool.AppendCertsFromPEM(clientCAPEM)
+
+	var (
+		connMu    sync.Mutex
+		openConns int
+		closedCh  = make(chan struct{}, 8)
+	)
+	mtlsUpstream := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(map[string]string{"cn": r.TLS.PeerCertificates[0].Subject.CommonName})
+	}))
+	mtlsUpstream.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientPool,
+	}
+	mtlsUpstream.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		connMu.Lock()
+		switch st {
+		case http.StateNew:
+			openConns++
+		case http.StateClosed:
+			openConns--
+			select {
+			case closedCh <- struct{}{}:
+			default:
+			}
+		}
+		connMu.Unlock()
+	}
+	mtlsUpstream.StartTLS()
+	defer mtlsUpstream.Close()
+
+	upURL, _ := url.Parse(mtlsUpstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+
+	makeCfg := func(certFile, keyFile string) *policy.Config {
+		doc := fmt.Sprintf(`version: 1
+services:
+  - name: "mtls-svc"
+    host: "%s"
+    port: %d
+    path_prefix: "/v1/wire"
+    methods: ["POST"]
+    tls:
+      client_cert_file: %q
+      client_key_file: %q
+      ca_file: %q
+`, upURL.Hostname(), upPort, certFile, keyFile, serverCA)
+		cfg, err := policy.Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return cfg
+	}
+
+	st, _ := policy.OpenState("")
+	cfg1 := makeCfg(c1Cert, c1Key)
+	cfg2 := makeCfg(c2Cert, c2Key)
+	cfgExpired := makeCfg(expCert, expKey)
+
+	srv := New("127.0.0.1:0", Options{
+		Engine:               policy.NewEngine(cfg1, st),
+		Secrets:              secrets.NewFromMap(nil),
+		AllowPrivateUpstream: true,
+	})
+	defer func() { _ = srv.Shutdown(t.Context()) }()
+
+	// 1. V030-P2-11: Server.Reload / ReloadValidated with expired mTLS MUST fail AND preserve cfg1!
+	if err := srv.ReloadValidated(policy.NewEngine(cfgExpired, st), secrets.NewFromMap(nil)); err == nil {
+		t.Fatal("V030-P2-11 REGRESSION: ReloadValidated accepted expired mTLS cert")
+	}
+	srv.Reload(policy.NewEngine(cfgExpired, st), secrets.NewFromMap(nil))
+	if srv.Engine().Config().Services[0].TLS.ClientCertFile != c1Cert {
+		t.Fatalf("V030-P2-11 REGRESSION: failed Server.Reload overwrote active runtime!")
+	}
+
+	// 2. V030-P2-05: Hold rt1, rotate to rt2 BEFORE rt1 opens its upstream connection,
+	// dispatch rt1 (opens a client-v1 idle conn on retired transport), then release rt1
+	// and verify the retired client-v1 idle connection closes immediately!
+	rt1 := srv.acquireRuntime()
+	if err := srv.ReloadValidated(policy.NewEngine(cfg2, st), secrets.NewFromMap(nil)); err != nil {
+		srv.releaseRuntime(rt1)
+		t.Fatalf("ReloadValidated v2: %v", err)
+	}
+
+	req1 := httptest.NewRequest(http.MethodPost, mtlsUpstream.URL+"/v1/wire", strings.NewReader(`{}`))
+	rec1 := httptest.NewRecorder()
+	var zero [32]byte
+	srv.handlePipelineWithRuntime(rec1, req1, upURL.Host, upURL.Hostname(), upPort, true, "", zero, false, rt1)
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "wirefuse-client-v1") {
+		srv.releaseRuntime(rt1)
+		t.Fatalf("late rt1 request expected client-v1 200, got %d %s", rec1.Code, rec1.Body.String())
+	}
+	// Releasing the last holder of retired rt1 MUST drain rt1's newly created idle connection!
+	srv.releaseRuntime(rt1)
+
+	select {
+	case <-closedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("V030-P2-05 REGRESSION: retired mTLS transport idle connection was not closed after last in-flight holder released")
+	}
 }

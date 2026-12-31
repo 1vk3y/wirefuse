@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -120,5 +121,71 @@ func TestRegistryCardinalityOverflowGuard(t *testing.T) {
 	reg.WritePrometheus(&buf, RuntimeSnapshot{})
 	if !strings.Contains(buf.String(), `service="_overflow"`) {
 		t.Fatal("expected overflow series to aggregate under _overflow")
+	}
+}
+
+func TestV030P207AndP208AgentSpendGaugeCapAndNoDefaultCollision(t *testing.T) {
+	reg := NewRegistry("v0.3.0-test")
+
+	// 1. 5,000 composite spend buckets MUST cap strictly at 4,096 exported series
+	// and report 904 omitted buckets without summing incompatible currencies (V030-P2-07).
+	spends := make([]AgentSpendSnapshot, 0, 5000)
+	for i := 0; i < 5000; i++ {
+		spends = append(spends, AgentSpendSnapshot{
+			Agent:      fmt.Sprintf("bot-%04d", i),
+			Service:    "bank",
+			Currency:   "USD",
+			SpendMinor: int64(i + 1),
+		})
+	}
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf, RuntimeSnapshot{AgentSpends: spends})
+	out := buf.String()
+	exported := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "wirefuse_agent_daily_spend_minor{") {
+			exported++
+		}
+	}
+	if exported != maxCounterSeries {
+		t.Fatalf("V030-P2-07 REGRESSION: expected strictly %d agent spend gauge series, got %d", maxCounterSeries, exported)
+	}
+	if !strings.Contains(out, "wirefuse_agent_daily_spend_omitted_buckets 904") {
+		t.Fatalf("missing omitted bucket gauge in output")
+	}
+
+	// 2. Agent literally named "_default" MUST NOT collide with anonymous agent="" (V030-P2-08).
+	var buf2 bytes.Buffer
+	reg.WritePrometheus(&buf2, RuntimeSnapshot{
+		AgentSpends: []AgentSpendSnapshot{
+			{Agent: "", Service: "fx", Currency: "USD", SpendMinor: 100},
+			{Agent: "_default", Service: "fx", Currency: "USD", SpendMinor: 200},
+		},
+		CurrencyLimits: []CurrencyLimitSnapshot{
+			{Service: "fx", Currency: "USD", LimitMinor: 500},
+		},
+	})
+	out2 := buf2.String()
+	for _, want := range []string{
+		`wirefuse_agent_daily_spend_minor{agent="",service="fx",currency="USD"} 100`,
+		`wirefuse_agent_daily_spend_minor{agent="_default",service="fx",currency="USD"} 200`,
+		`wirefuse_currency_daily_limit_minor{service="fx",currency="USD"} 500`,
+	} {
+		if !strings.Contains(out2, want) {
+			t.Fatalf("V030-P2-08 REGRESSION: missing %q in:\n%s", want, out2)
+		}
+	}
+
+	// Duplicate/whitespace-padded entries with the same normalized label tuple
+	// MUST be deduplicated so Prometheus never sees duplicate samples.
+	var buf3 bytes.Buffer
+	reg.WritePrometheus(&buf3, RuntimeSnapshot{
+		AgentSpends: []AgentSpendSnapshot{
+			{Agent: "", Service: "fx", Currency: "USD", SpendMinor: 100},
+			{Agent: "  ", Service: "fx", Currency: "USD ", SpendMinor: 150},
+		},
+	})
+	if got := strings.Count(buf3.String(), `wirefuse_agent_daily_spend_minor{agent="",service="fx",currency="USD"}`); got != 1 {
+		t.Fatalf("V030-P2-08 REGRESSION: expected 1 deduplicated sample, got %d:\n%s", got, buf3.String())
 	}
 }

@@ -266,3 +266,134 @@ func TestSignRequestFailClosedOnMissingSecrets(t *testing.T) {
 		t.Fatal("expected fail-closed error on missing AWS SigV4 secrets")
 	}
 }
+
+func TestV030P201HMACPathAndRequestURIEncodingMatchesWire(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{"K": "wire-secret"})
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name   string
+		rawURL string
+	}{
+		{"space", "https://api.example.com/v1/pay%20now?a=1"},
+		{"utf8_chinese", "https://api.example.com/v1/%E8%BD%AC%E8%B4%A6?a=1"},
+		{"escaped_question", "https://api.example.com/v1/item%3F1?a=1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, tc.rawURL, strings.NewReader(`{"ok":true}`))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Host = "api.example.com"
+			cfg := &policy.SignConfig{
+				Type:            "hmac",
+				Secret:          "K",
+				Algorithm:       "sha256",
+				Encoding:        "hex",
+				Header:          "X-Signature",
+				PayloadTemplate: "{{method}} {{request_uri}} {{escaped_path}} {{path_and_query}}",
+			}
+			if _, err := SignRequest(req, []byte(`{"ok":true}`), cfg, store, now); err != nil {
+				t.Fatalf("SignRequest: %v", err)
+			}
+			// Verify wire request-line target matches req.URL.RequestURI()!
+			wireTarget := req.URL.RequestURI()
+			wantPayload := "POST " + wireTarget + " " + req.URL.EscapedPath() + " " + wireTarget
+			mac := hmac.New(sha256.New, []byte("wire-secret"))
+			mac.Write([]byte(wantPayload))
+			wantSig := hex.EncodeToString(mac.Sum(nil))
+			if got := req.Header.Get("X-Signature"); got != wantSig {
+				t.Fatalf("V030-P2-01 REGRESSION (%s): sig=%q want=%q (wireTarget=%q)", tc.name, got, wantSig, wireTarget)
+			}
+		})
+	}
+}
+
+func TestV030P202AndP106HMACWhitespaceNonceAndMalformedQueryFailClosed(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{"K": "secret"})
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	// 1. {{ nonce }} with whitespace + nonce_header MUST generate a non-empty nonce.
+	req1, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/pay", nil)
+	cfg1 := &policy.SignConfig{
+		Type:            "hmac",
+		Secret:          "K",
+		Header:          "X-Sig",
+		NonceHeader:     "X-Nonce",
+		PayloadTemplate: "{{ nonce }}:{{method}}",
+	}
+	if _, err := SignRequest(req1, nil, cfg1, store, now); err != nil {
+		t.Fatalf("SignRequest with {{ nonce }}: %v", err)
+	}
+	nonce := req1.Header.Get("X-Nonce")
+	if len(nonce) != 32 {
+		t.Fatalf("V030-P2-02 REGRESSION: expected 32-char nonce for {{ nonce }}, got %q", nonce)
+	}
+	mac := hmac.New(sha256.New, []byte("secret"))
+	mac.Write([]byte(nonce + ":POST"))
+	if got := req1.Header.Get("X-Sig"); got != hex.EncodeToString(mac.Sum(nil)) {
+		t.Fatalf("HMAC mismatch for {{ nonce }}: got=%q", got)
+	}
+
+	// 2. {{ nonce }} WITHOUT nonce_header MUST fail closed!
+	req2, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/pay", nil)
+	cfg2 := &policy.SignConfig{
+		Type:            "hmac",
+		Secret:          "K",
+		Header:          "X-Sig",
+		PayloadTemplate: "{{ nonce }}:{{method}}",
+	}
+	if _, err := SignRequest(req2, nil, cfg2, store, now); err == nil {
+		t.Fatal("V030-P2-02 REGRESSION: {{ nonce }} without nonce_header must fail closed")
+	}
+
+	// 3. Raw semicolon query with query-param HMAC MUST fail closed instead of silently dropping params (V030-P1-06)!
+	req3, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/pay?filter=one;two&tag=z", nil)
+	cfg3 := &policy.SignConfig{
+		Type:                "hmac",
+		Secret:              "K",
+		QueryParam:          "signature",
+		TimestampQueryParam: "timestamp",
+		PayloadTemplate:     "{{query}}",
+	}
+	if _, err := SignRequest(req3, nil, cfg3, store, now); err == nil {
+		t.Fatal("V030-P1-06 REGRESSION: query signing silently dropped semicolon query parameters")
+	}
+	if req3.URL.RawQuery != "filter=one;two&tag=z" {
+		t.Fatalf("failed query signing mutated RawQuery: got %q", req3.URL.RawQuery)
+	}
+}
+
+func TestV030P304AWSSigV4PreservesBusinessAmzMetadataHeaders(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{"AK": "AKIA123", "SK": "SECRET456"})
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	req, _ := http.NewRequest(http.MethodPut, "https://bucket.s3.us-east-1.amazonaws.com/doc.txt", strings.NewReader("abc"))
+	req.Host = "bucket.s3.us-east-1.amazonaws.com"
+	// Spoofed auth headers -> MUST be stripped/rebuilt.
+	req.Header.Set("Authorization", "SPOOF")
+	req.Header.Set("X-Amz-Date", "19990101T000000Z")
+	// Business metadata headers -> MUST be preserved and signed!
+	req.Header.Set("X-Amz-Meta-Invoice", "INV-2026-01")
+	req.Header.Set("X-Amz-Acl", "bucket-owner-full-control")
+
+	cfg := &policy.SignConfig{
+		Type:            "aws_sigv4",
+		AccessKeySecret: "AK",
+		SecretKeySecret: "SK",
+		Region:          "us-east-1",
+		Service:         "s3",
+	}
+	if _, err := SignRequest(req, []byte("abc"), cfg, store, now); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	if req.Header.Get("X-Amz-Meta-Invoice") != "INV-2026-01" || req.Header.Get("X-Amz-Acl") != "bucket-owner-full-control" {
+		t.Fatalf("business X-Amz-* headers were dropped")
+	}
+	auth := req.Header.Get("Authorization")
+	if !strings.Contains(auth, "SignedHeaders=host;x-amz-acl;x-amz-content-sha256;x-amz-date;x-amz-meta-invoice") {
+		t.Fatalf("business X-Amz-* headers missing from SignedHeaders: %s", auth)
+	}
+}

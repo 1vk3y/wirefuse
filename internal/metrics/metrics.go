@@ -56,6 +56,13 @@ type AgentSpendSnapshot struct {
 	SpendMinor int64
 }
 
+// CurrencyLimitSnapshot reports a configured per-currency rolling 24h limit.
+type CurrencyLimitSnapshot struct {
+	Service    string
+	Currency   string
+	LimitMinor int64
+}
+
 // RuntimeSnapshot supplies live point-in-time gauges pulled during a /metrics
 // scrape without introducing background polling goroutines.
 type RuntimeSnapshot struct {
@@ -68,6 +75,7 @@ type RuntimeSnapshot struct {
 	AuditRecordsTotal uint64
 	ServiceSpends     []ServiceSpendSnapshot
 	AgentSpends       []AgentSpendSnapshot
+	CurrencyLimits    []CurrencyLimitSnapshot
 }
 
 // Registry collects zero-dependency Prometheus metrics for WireFuse.
@@ -445,7 +453,7 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 		fmt.Fprintf(&b, "wirefuse_daily_spend_minor{service=\"%s\"} %d\n", escapeLabel(s.Service), s.SpendMinor)
 	}
 
-	b.WriteString("# HELP wirefuse_daily_limit_minor Configured rolling 24h spend limit per service in minor currency units.\n")
+	b.WriteString("# HELP wirefuse_daily_limit_minor Configured rolling 24h spend limit per service (or per-agent bucket in multi-agent mode) in minor currency units.\n")
 	b.WriteString("# TYPE wirefuse_daily_limit_minor gauge\n")
 	for _, s := range spends {
 		if s.LimitMinor != nil {
@@ -453,8 +461,54 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 		}
 	}
 
+	if len(snap.CurrencyLimits) > 0 {
+		curLims := append([]CurrencyLimitSnapshot(nil), snap.CurrencyLimits...)
+		sort.Slice(curLims, func(i, j int) bool {
+			if curLims[i].Service != curLims[j].Service {
+				return curLims[i].Service < curLims[j].Service
+			}
+			return curLims[i].Currency < curLims[j].Currency
+		})
+		b.WriteString("# HELP wirefuse_currency_daily_limit_minor Configured rolling 24h per-currency spend limit in minor units.\n")
+		b.WriteString("# TYPE wirefuse_currency_daily_limit_minor gauge\n")
+		for _, cl := range curLims {
+			fmt.Fprintf(&b, "wirefuse_currency_daily_limit_minor{service=\"%s\",currency=\"%s\"} %d\n",
+				escapeLabel(cl.Service), escapeLabel(cl.Currency), cl.LimitMinor)
+		}
+	}
+
 	if len(snap.AgentSpends) > 0 {
-		agSpends := append([]AgentSpendSnapshot(nil), snap.AgentSpends...)
+		// Normalize, deduplicate, and sort deterministically using raw empty
+		// string ("") for anonymous agent or default currency so no valid agent
+		// ID (such as "_default") can ever collide with an anonymous bucket and
+		// every (agent, service, currency) label tuple is emitted at most once
+		// (fixes V030-P2-08). Cap total exported series strictly at
+		// maxCounterSeries (4096) without summing incompatible currencies into
+		// a synthetic overflow bucket, and report omitted bucket count
+		// explicitly (fixes V030-P2-07).
+		type agSpendKey struct {
+			agent    string
+			service  string
+			currency string
+		}
+		dedup := make(map[agSpendKey]int64, len(snap.AgentSpends))
+		for _, s := range snap.AgentSpends {
+			k := agSpendKey{
+				agent:    strings.TrimSpace(s.Agent),
+				service:  s.Service,
+				currency: strings.TrimSpace(s.Currency),
+			}
+			dedup[k] = s.SpendMinor
+		}
+		agSpends := make([]AgentSpendSnapshot, 0, len(dedup))
+		for k, spend := range dedup {
+			agSpends = append(agSpends, AgentSpendSnapshot{
+				Agent:      k.agent,
+				Service:    k.service,
+				Currency:   k.currency,
+				SpendMinor: spend,
+			})
+		}
 		sort.Slice(agSpends, func(i, j int) bool {
 			if agSpends[i].Agent != agSpends[j].Agent {
 				return agSpends[i].Agent < agSpends[j].Agent
@@ -464,14 +518,24 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 			}
 			return agSpends[i].Currency < agSpends[j].Currency
 		})
-		b.WriteString("# HELP wirefuse_agent_daily_spend_minor Current rolling 24h spend per (agent, service, currency) bucket in minor units.\n")
+		omitted := 0
+		if len(agSpends) > maxCounterSeries {
+			omitted = len(agSpends) - maxCounterSeries
+			agSpends = agSpends[:maxCounterSeries]
+		}
+		b.WriteString("# HELP wirefuse_agent_daily_spend_minor Current rolling 24h spend per (agent, service, currency) bucket in minor units (capped at 4096 series).\n")
 		b.WriteString("# TYPE wirefuse_agent_daily_spend_minor gauge\n")
 		for _, s := range agSpends {
 			fmt.Fprintf(&b, "wirefuse_agent_daily_spend_minor{agent=\"%s\",service=\"%s\",currency=\"%s\"} %d\n",
-				escapeLabel(normalizeLabel(s.Agent, "_default")),
+				escapeLabel(s.Agent),
 				escapeLabel(s.Service),
-				escapeLabel(normalizeLabel(s.Currency, "_default")),
+				escapeLabel(s.Currency),
 				s.SpendMinor)
+		}
+		if omitted > 0 {
+			b.WriteString("# HELP wirefuse_agent_daily_spend_omitted_buckets Number of composite daily spend buckets omitted due to the 4096 gauge series cap.\n")
+			b.WriteString("# TYPE wirefuse_agent_daily_spend_omitted_buckets gauge\n")
+			fmt.Fprintf(&b, "wirefuse_agent_daily_spend_omitted_buckets %d\n", omitted)
 		}
 	}
 

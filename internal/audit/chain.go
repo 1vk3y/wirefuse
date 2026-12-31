@@ -44,6 +44,9 @@ type Event struct {
 	AmountMinor         *int64 `json:"amount_minor,omitempty"`
 	Payee               string `json:"payee,omitempty"`
 	Currency            string `json:"currency,omitempty"`
+	LedgerAmountMinor   *int64 `json:"ledger_amount_minor,omitempty"`
+	LedgerCurrency      string `json:"ledger_currency,omitempty"`
+	FXRate              string `json:"fx_rate,omitempty"`
 	Decision            string `json:"decision"`
 	Reason              string `json:"reason,omitempty"`
 	HTTPStatus          int    `json:"http_status,omitempty"`

@@ -2,7 +2,9 @@ package policy
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -519,4 +521,546 @@ services:
 
 	// Suppress unused time import check if needed.
 	_ = time.UTC
+}
+
+func TestV030P001WriteBoundaryRejectsStaleLedgerModeSwitch(t *testing.T) {
+	const unitSingle = "fmt=json|amt=amount|scale=1|cur=currency|curdef="
+	const unitUSD = unitSingle + "|curval=USD"
+
+	singleSpec := map[string]ServiceLedgerSpec{
+		"orders": {
+			HasDailyLimit:    true,
+			PerCurrency:      false,
+			PerAgent:         false,
+			EnforceAgentMode: true,
+			ScopeUnits:       map[string]string{"orders": unitSingle},
+		},
+	}
+	perCurSpec := map[string]ServiceLedgerSpec{
+		"orders": {
+			HasDailyLimit:    true,
+			PerCurrency:      true,
+			PerAgent:         false,
+			EnforceAgentMode: true,
+			ScopeUnits:       map[string]string{"orders|cur=USD": unitUSD},
+		},
+	}
+
+	// Direction 1: single -> currency_limits on empty ledger; stale single write MUST fail!
+	st1, err := OpenState(filepath.Join(t.TempDir(), "s1.json"))
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	defer func() { _ = st1.Close() }()
+	if err := st1.BindEnforcedSpecs(singleSpec); err != nil {
+		t.Fatalf("bind single: %v", err)
+	}
+	if err := st1.BindEnforcedSpecs(perCurSpec); err != nil {
+		t.Fatalf("reload empty ledger to per-currency: %v", err)
+	}
+	if _, _, ok, err := st1.ReserveDailySpendWithUnit("orders", "stale-single", unitSingle, 80, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
+		t.Fatalf("V030-P0-01 REGRESSION (single->perCur): stale single write succeeded: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err := st1.ReserveDailySpendWithUnit("orders|cur=USD", "new-usd", unitUSD, 30, 100); err != nil || !ok {
+		t.Fatalf("new USD reserve failed: ok=%v err=%v", ok, err)
+	}
+
+	// Direction 2: currency_limits -> single on empty ledger; stale USD write MUST fail!
+	st2, err := OpenState(filepath.Join(t.TempDir(), "s2.json"))
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	if err := st2.BindEnforcedSpecs(perCurSpec); err != nil {
+		t.Fatalf("bind perCur: %v", err)
+	}
+	if err := st2.BindEnforcedSpecs(singleSpec); err != nil {
+		t.Fatalf("reload empty ledger to single: %v", err)
+	}
+	if _, _, ok, err := st2.ReserveDailySpendWithUnit("orders|cur=USD", "stale-usd", unitUSD, 80, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) || ok {
+		t.Fatalf("V030-P0-01 REGRESSION (perCur->single): stale USD write succeeded: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err := st2.ReserveDailySpendWithUnit("orders", "new-single", unitSingle, 30, 100); err != nil || !ok {
+		t.Fatalf("new single reserve failed: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestV030P102AgentModeTransitionFailClosed(t *testing.T) {
+	cfgAnon, err := Parse([]byte(`version: 1
+services:
+  - name: "bank"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      daily_limit: 100
+      max_requests_per_minute: 2
+`))
+	if err != nil {
+		t.Fatalf("Parse anon: %v", err)
+	}
+	cfgMulti, err := Parse([]byte(`version: 1
+secrets:
+  T1:
+    from_env: T1
+agents:
+  - id: "bot-a"
+    token_secret: "T1"
+services:
+  - name: "bank"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      daily_limit: 100
+      max_requests_per_minute: 2
+`))
+	if err != nil {
+		t.Fatalf("Parse multi: %v", err)
+	}
+
+	// 1. Active anonymous spend blocks switching to multi-agent mode!
+	st1, _ := OpenState("")
+	_ = st1.BindEnforcedSpecs(EnforcedLedgerSpecs(cfgAnon))
+	eng1 := NewEngine(cfgAnon, st1)
+	if r := eng1.EvaluateRequest(EvalInput{RequestID: "a1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":80}`)}); r.Decision != DecisionAllow {
+		t.Fatalf("anon 80 failed: %+v", r)
+	}
+	if err := CheckReloadLedgerCompatibility(cfgAnon, cfgMulti, st1); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V030-P1-02 REGRESSION: anon->multi with active spend should fail closed, got %v", err)
+	}
+
+	// 2. Active multi-agent spend blocks switching back to anonymous mode!
+	st2, _ := OpenState("")
+	_ = st2.BindEnforcedSpecs(EnforcedLedgerSpecs(cfgMulti))
+	eng2 := NewEngine(cfgMulti, st2)
+	if r := eng2.EvaluateRequest(EvalInput{RequestID: "m1", AgentID: "bot-a", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":80}`)}); r.Decision != DecisionAllow {
+		t.Fatalf("multi 80 failed: %+v", r)
+	}
+	if err := CheckReloadLedgerCompatibility(cfgMulti, cfgAnon, st2); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V030-P1-02 REGRESSION: multi->anon with active spend should fail closed, got %v", err)
+	}
+
+	// 3. Active velocity window (without spend) also blocks principal mode switch!
+	st3, _ := OpenState("")
+	_ = st3.BindEnforcedSpecs(EnforcedLedgerSpecs(cfgAnon))
+	if ok, err := st3.CheckAndRecordVelocity("bank", 2); err != nil || !ok {
+		t.Fatalf("vel: ok=%v err=%v", ok, err)
+	}
+	if err := CheckReloadLedgerCompatibility(cfgAnon, cfgMulti, st3); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V030-P1-02 REGRESSION: anon->multi with active RPM window should fail closed, got %v", err)
+	}
+}
+
+func TestV030P103MultiCurrencySharedLimitRejectedAndSingleAllowCurTracked(t *testing.T) {
+	// 1. Multiple allowed_currencies + shared daily_limit WITHOUT currency_limits/FX MUST fail Parse!
+	if _, err := Parse([]byte(`version: 1
+services:
+  - name: "mixed"
+    host: "api.bank.example.com"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      currency: "currency"
+    rules:
+      allowed_currencies: ["USD", "EUR"]
+      daily_limit: 100
+`)); err == nil {
+		t.Fatal("V030-P1-03 REGRESSION: multiple allowed_currencies with shared daily_limit passed Parse")
+	}
+
+	// 2. Single allowed_currencies ["USD"] -> ["EUR"] reload with active USD spend MUST fail closed!
+	makeSingle := func(cur string) *Config {
+		c, err := Parse([]byte(`version: 1
+services:
+  - name: "onecur"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency: "currency"
+    rules:
+      allowed_currencies: ["` + cur + `"]
+      daily_limit: 100
+`))
+		if err != nil {
+			t.Fatalf("Parse %s: %v", cur, err)
+		}
+		return c
+	}
+	cfgUSD := makeSingle("USD")
+	cfgEUR := makeSingle("EUR")
+	st, _ := OpenState("")
+	_ = st.BindEnforcedSpecs(EnforcedLedgerSpecs(cfgUSD))
+	eng := NewEngine(cfgUSD, st)
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":80,"currency":"USD"}`)}); r.Decision != DecisionAllow {
+		t.Fatalf("USD 80: %+v", r)
+	}
+	if err := CheckReloadLedgerCompatibility(cfgUSD, cfgEUR, st); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V030-P1-03 REGRESSION: changing single allowed_currencies USD->EUR bypassed unit check: %v", err)
+	}
+}
+
+func TestV030P104MixedMigrationPreflightZeroSideEffects(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	// Seed 1 untagged legacy entry on "svc-legacy" AND 1 tagged entry on "svc-tagged" under single-currency.
+	id1, _, ok, err := st.ReserveDailySpend("svc-legacy", "r1", 50, 100)
+	if err != nil || !ok {
+		t.Fatalf("seed legacy: %v", err)
+	}
+	_ = st.MarkDispatched("svc-legacy", id1)
+	_ = st.MarkCommitted("svc-legacy", id1)
+
+	const unit1 = "fmt=json|amt=amount|scale=1|cur=currency|curdef=USD"
+	id2, _, ok, err := st.ReserveDailySpendWithUnit("svc-tagged", "r2", unit1, 40, 100)
+	if err != nil || !ok {
+		t.Fatalf("seed tagged: %v", err)
+	}
+	_ = st.MarkDispatched("svc-tagged", id2)
+	_ = st.MarkCommitted("svc-tagged", id2)
+	_ = st.Close()
+
+	beforeBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read before: %v", err)
+	}
+
+	// Target config: svc-legacy matches unit1, BUT svc-tagged switched to per-currency (incompatible!).
+	reopened, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	mixedSpecs := map[string]ServiceLedgerSpec{
+		"svc-legacy": {
+			HasDailyLimit:    true,
+			PerCurrency:      false,
+			PerAgent:         false,
+			EnforceAgentMode: true,
+			ScopeUnits:       map[string]string{"svc-legacy": unit1},
+		},
+		"svc-tagged": {
+			HasDailyLimit:    true,
+			PerCurrency:      true, // incompatible with bare "svc-tagged"!
+			PerAgent:         false,
+			EnforceAgentMode: true,
+			ScopeUnits:       map[string]string{"svc-tagged|cur=USD": unit1 + "|curval=USD"},
+		},
+	}
+	pm, err := reopened.MigrateLegacyUnitsWithSpecs(mixedSpecs)
+	if !errors.Is(err, ErrIncompatibleLedgerUnit) || pm != nil {
+		t.Fatalf("V030-P1-04 REGRESSION: mixed incompatible migration should fail preflight, got pm=%+v err=%v", pm, err)
+	}
+	if reopened.PendingMigration() != nil {
+		t.Fatalf("PendingMigration should remain nil after preflight rejection")
+	}
+	afterBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read after: %v", err)
+	}
+	if string(beforeBytes) != string(afterBytes) {
+		t.Fatalf("V030-P1-04 REGRESSION: failed migration modified state.json on disk!")
+	}
+}
+
+func TestV030P105AndP209GraphQLVariableBindingDirectivesAndVariablesObject(t *testing.T) {
+	cfg, err := Parse([]byte(`version: 1
+services:
+  - name: "gql-strict"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/graphql"
+    methods: ["POST"]
+    extract:
+      format: graphql
+      graphql_operations: ["TransferFunds"]
+      graphql_root_fields: ["transfer"]
+      amount: "variables.input.amount"
+      amount_scale: 100
+      payee: "variables.input.to"
+      currency: "variables.input.currency"
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 10000
+      hard_deny_above: 100000
+  - name: "gql-ro"
+    host: "ro.bank.example.com"
+    port: 443
+    path_prefix: "/graphql"
+    methods: ["POST"]
+    extract:
+      format: graphql
+      graphql_deny_mutations: true
+`))
+	if err != nil {
+		t.Fatalf("Parse strict GraphQL: %v", err)
+	}
+	st, _ := OpenState("")
+	eng := NewEngine(cfg, st)
+
+	// 1. Variable definition directive with string argument (@meta(tag: "v2")) + extra client variable ($idem) -> ALLOWED (V030-P2-09)!
+	withDirective := `{"operationName":"TransferFunds","query":"mutation TransferFunds($input: TransferInput! @meta(tag: \"v2\"), $idem: String) { aliasTx: transfer(input: $input, idempotencyKey: $idem) { id } }","variables":{"input":{"amount":50,"to":"vendor_ok","currency":"USD"},"idem":"k1"}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "d1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(withDirective)}); r.Decision != DecisionAllow {
+		t.Fatalf("V030-P2-09 REGRESSION: variable directive with string arg rejected valid mutation: %+v", r)
+	}
+
+	// 2. Unbound decoy variable ($other passed to transfer while variables.input holds decoy 50) -> GRAPHQL_VARIABLE_UNBOUND (V030-P1-05)!
+	unbound := `{"operationName":"TransferFunds","query":"mutation TransferFunds($input: TransferInput!, $other: TransferInput!) { transfer(input: $other) { id } }","variables":{"input":{"amount":50,"to":"vendor_ok"},"other":{"amount":9999999,"to":"attacker"}}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "d2", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(unbound)}); r.Decision != DecisionDeny || r.ReasonCode != "GRAPHQL_VARIABLE_UNBOUND" {
+		t.Fatalf("V030-P1-05 REGRESSION: unbound decoy variable was not rejected: %+v", r)
+	}
+
+	// 3. Aliased wrong root field (transfer: drainAll(...)) rejected by graphql_root_fields!
+	wrongRoot := `{"operationName":"TransferFunds","query":"mutation TransferFunds($input: TransferInput!) { transfer: drainAll(input: $input) { id } }","variables":{"input":{"amount":50,"to":"vendor_ok"}}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "d3", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(wrongRoot)}); r.Decision != DecisionDeny || r.ReasonCode != "GRAPHQL_OPERATION_DENIED" {
+		t.Fatalf("wrong root field should be rejected by graphql_root_fields: %+v", r)
+	}
+
+	// 4. Non-object "variables" on read-only GraphQL endpoint -> PAYLOAD_INVALID (V030-P2-09)!
+	for _, badVars := range []string{`"variables":"oops"`, `"variables":123`, `"variables":[1,2]`} {
+		body := `{"query":"{ balance }",` + badVars + `}`
+		if r := eng.EvaluateRequest(EvalInput{RequestID: "d4", Method: "POST", Host: "ro.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(body)}); r.Decision != DecisionDeny || r.ReasonCode != "PAYLOAD_INVALID" {
+			t.Fatalf("V030-P2-09 REGRESSION: non-object %s accepted: %+v", badVars, r)
+		}
+	}
+
+	// 5. Duplicate argument names / duplicate input-object fields rejected fail-closed!
+	dupArg := `{"operationName":"TransferFunds","query":"mutation TransferFunds($a: TransferInput!, $b: TransferInput!) { transfer(input: $a, input: $b) { id } }","variables":{"a":{"amount":10,"to":"vendor_ok"},"b":{"amount":999999,"to":"attacker"}}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "d5", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(dupArg)}); r.Decision != DecisionDeny {
+		t.Fatalf("duplicate GraphQL argument should be denied: %+v", r)
+	}
+}
+
+func TestV030P105GraphQLArgContractClientUpgradeCompatibility(t *testing.T) {
+	// Schema-bound args.<path> contract survives client codegen variable renaming
+	// ($input -> $v0) and input-object refactoring ({ amount: $a, to: $p }) while
+	// defeating decoy variables and rejecting schema drift (V030-P1-05).
+	cfg, err := Parse([]byte(`version: 1
+services:
+  - name: "gql-args"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/graphql"
+    methods: ["POST"]
+    extract:
+      format: graphql
+      graphql_root_fields: ["transfer"]
+      amount: "args.input.amount"
+      amount_scale: 100
+      payee: "args.input.to"
+      currency: "args.input.currency"
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 10000
+      hard_deny_above: 100000
+      payee_denylist: ["attacker_*"]
+`))
+	if err != nil {
+		t.Fatalf("Parse args.<path> GraphQL policy: %v", err)
+	}
+	st, _ := OpenState("")
+	eng := NewEngine(cfg, st)
+
+	// Client v1: standard $input variable
+	v1 := `{"operationName":"PayV1","query":"mutation PayV1($input: TransferInput!) { transfer(input: $input) { id } }","variables":{"input":{"amount":50,"to":"vendor_1","currency":"USD"}}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(v1)}); r.Decision != DecisionAllow {
+		t.Fatalf("client v1 expected ALLOW: %+v", r)
+	}
+
+	// Client v2: codegen renamed $input -> $v0 (must keep working seamlessly!)
+	v2 := `{"operationName":"PayV2","query":"mutation PayV2($v0: TransferInput!) { transfer(input: $v0) { id } }","variables":{"v0":{"amount":50,"to":"vendor_1","currency":"USD"}}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u2", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(v2)}); r.Decision != DecisionAllow {
+		t.Fatalf("client v2 codegen variable rename expected ALLOW: %+v", r)
+	}
+
+	// Client v3: expanded input object literal { amount: $a, to: $p, currency: $c }
+	v3 := `{"operationName":"PayV3","query":"mutation PayV3($a: Int!, $p: String!, $c: String!) { transfer(input: { amount: $a, to: $p, currency: $c }) { id } }","variables":{"a":50,"p":"vendor_1","c":"USD"}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u3", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(v3)}); r.Decision != DecisionAllow {
+		t.Fatalf("client v3 expanded input object expected ALLOW: %+v", r)
+	}
+
+	// Decoy variable in memo:$decoy while real input.amount=$real (9999 > hard_deny_above) -> HARD_AMOUNT_LIMIT_EXCEEDED!
+	decoy := `{"operationName":"PayDecoy","query":"mutation PayDecoy($decoy: Int!, $real: Int!, $p: String!) { transfer(memo: $decoy, input: { amount: $real, to: $p }) { id } }","variables":{"decoy":10,"real":9999,"p":"vendor_1"}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u4", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(decoy)}); r.Decision != DecisionDeny || r.ReasonCode != "HARD_AMOUNT_LIMIT_EXCEEDED" {
+		t.Fatalf("V030-P1-05 REGRESSION: decoy variable fooled args.<path> resolution: %+v", r)
+	}
+
+	// Schema drift: input.amount renamed to input.valueMinor -> GRAPHQL_VARIABLE_UNBOUND (fail-closed!)
+	drift := `{"operationName":"PayDrift","query":"mutation PayDrift($a: Int!, $p: String!) { transfer(input: { valueMinor: $a, to: $p }) { id } }","variables":{"a":50,"p":"vendor_1"}}`
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u5", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(drift)}); r.Decision != DecisionDeny || r.ReasonCode != "GRAPHQL_VARIABLE_UNBOUND" {
+		t.Fatalf("V030-P1-05 REGRESSION: schema drift did not fail closed with GRAPHQL_VARIABLE_UNBOUND: %+v", r)
+	}
+}
+
+func TestV030P001StaleWriteRejectedWhenServiceUnboundOrRemoved(t *testing.T) {
+	st, _ := OpenState("")
+	unit := "fmt=json|amt=amount|scale=1|cur=|curdef=USD"
+	if err := st.BindEnforcedSpecs(map[string]ServiceLedgerSpec{
+		"orders": {
+			HasDailyLimit:    true,
+			HasVelocity:      true,
+			EnforceAgentMode: true,
+			ScopeUnits:       map[string]string{"orders": unit},
+		},
+	}); err != nil {
+		t.Fatalf("BindEnforcedSpecs v1: %v", err)
+	}
+	// Reload removes "orders" (or switches it to shadow) while empty.
+	if err := st.BindEnforcedSpecs(map[string]ServiceLedgerSpec{}); err != nil {
+		t.Fatalf("BindEnforcedSpecs empty: %v", err)
+	}
+	if _, _, _, err := st.ReserveDailySpendWithUnit("orders", "stale-r", unit, 50, 100); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("expected ErrIncompatibleLedgerUnit for stale spend reservation after service unbound, got %v", err)
+	}
+	if _, err := st.CheckAndRecordVelocity("orders", 5); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("expected ErrIncompatibleLedgerUnit for stale velocity write after service unbound, got %v", err)
+	}
+}
+
+func TestV030P202HMACConfigCollisionValidation(t *testing.T) {
+	badConfigs := []string{
+		// Case-insensitive header vs nonce_header collision
+		`version: 1
+secrets:
+  S:
+    from_env: S
+services:
+  - name: s
+    host: api.example.com
+    methods: ["POST"]
+    sign:
+      type: hmac
+      secret: S
+      header: X-Signature
+      nonce_header: x-signature
+      payload_template: "{{nonce}}{{method}}"`,
+		// Query param vs timestamp_query_param collision
+		`version: 1
+secrets:
+  S:
+    from_env: S
+services:
+  - name: s
+    host: api.example.com
+    methods: ["POST"]
+    sign:
+      type: hmac
+      secret: S
+      query_param: sig
+      timestamp_query_param: sig
+      payload_template: "{{query}}"`,
+		// {{ nonce }} without nonce_header
+		`version: 1
+secrets:
+  S:
+    from_env: S
+services:
+  - name: s
+    host: api.example.com
+    methods: ["POST"]
+    sign:
+      type: hmac
+      secret: S
+      header: X-Signature
+      payload_template: "{{ nonce }}{{method}}"`,
+	}
+	for i, doc := range badConfigs {
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Fatalf("V030-P2-02 REGRESSION: invalid HMAC config #%d passed Parse", i)
+		}
+	}
+}
+
+func TestV030P204ShadowFirstCreationAcrossCompatibleReload(t *testing.T) {
+	// Test all 4 shapes: service, agent, currency, agent+currency!
+	cfgAgentCur, err := Parse([]byte(`version: 1
+secrets:
+  T1:
+    from_env: T1
+agents:
+  - id: "bot-a"
+    token_secret: "T1"
+services:
+  - name: "sh-svc"
+    host: "api.bank.example.com"
+    port: 443
+    enforcement: shadow
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency: "currency"
+    rules:
+      currency_limits:
+        USD:
+          daily_limit: 100
+`))
+	if err != nil {
+		t.Fatalf("Parse shadow: %v", err)
+	}
+	st, _ := OpenState("")
+	eng1 := NewEngine(cfgAgentCur, st)
+	// Reload BEFORE any request has ever created the composite shadow bucket!
+	eng2 := NewEngineWithCarryover(cfgAgentCur, st, eng1)
+
+	// Old engine lazily creates bucket and records 80 -> ALLOW!
+	r1 := eng1.EvaluateRequest(EvalInput{RequestID: "r1", AgentID: "bot-a", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":80,"currency":"USD"}`)})
+	if r1.ShadowWouldDecision != DecisionAllow {
+		t.Fatalf("r1 expected would ALLOW: %+v", r1)
+	}
+	// New engine records 30 -> MUST share the same window (80+30 > 100 -> would DENY)!
+	r2 := eng2.EvaluateRequest(EvalInput{RequestID: "r2", AgentID: "bot-a", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":30,"currency":"USD"}`)})
+	if r2.ShadowWouldDecision != DecisionDeny || r2.ShadowWouldReason != "DAILY_LIMIT_EXCEEDED" {
+		t.Fatalf("V030-P2-04 REGRESSION: shadow first creation split across compatible reload: %+v", r2)
+	}
+}
+
+func TestV030P210CompositeLedgerBindingLinearPerformance(t *testing.T) {
+	st, _ := OpenState("")
+	specs := make(map[string]ServiceLedgerSpec, 1024)
+	for i := 0; i < 1024; i++ {
+		svc := fmt.Sprintf("svc-%04d", i)
+		unit := "fmt=json|amt=amount|scale=1|cur=|curdef=USD"
+		specs[svc] = ServiceLedgerSpec{
+			HasDailyLimit:    true,
+			PerAgent:         true,
+			EnforceAgentMode: true,
+			ScopeUnits:       map[string]string{svc: unit},
+		}
+		if _, _, ok, err := st.ReserveDailySpendWithUnit(FormatLedgerKey(svc, "bot-1", ""), "r", unit, 10, 1000); err != nil || !ok {
+			t.Fatalf("seed %s: ok=%v err=%v", svc, ok, err)
+		}
+	}
+	start := time.Now()
+	if err := st.BindEnforcedSpecs(specs); err != nil {
+		t.Fatalf("BindEnforcedSpecs(1024): %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("V030-P2-10 REGRESSION: O(K) BindEnforcedSpecs(1024) took %v (expected < 200ms)", elapsed)
+	}
 }

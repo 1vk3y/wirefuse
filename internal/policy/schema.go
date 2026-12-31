@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"sort"
@@ -151,6 +152,7 @@ type ExtractConfig struct {
 	CurrencyDefault      string   `yaml:"currency_default,omitempty"`
 	RequireAmount        *bool    `yaml:"require_amount,omitempty"`
 	GraphQLOperations    []string `yaml:"graphql_operations,omitempty"`     // optional allowlist of GraphQL operation names
+	GraphQLRootFields    []string `yaml:"graphql_root_fields,omitempty"`    // optional allowlist of GraphQL root mutation/query field names
 	GraphQLDenyMutations bool     `yaml:"graphql_deny_mutations,omitempty"` // optional read-only enforcement for GraphQL
 }
 
@@ -410,7 +412,7 @@ func (c *Config) NormalizeAndValidate() error {
 			if svc.Extract.Format != "json" && svc.Extract.Format != "form" && svc.Extract.Format != "graphql" {
 				return fmt.Errorf("policy: service %q extract.format must be 'json', 'form', or 'graphql', got %q", svc.Name, svc.Extract.Format)
 			}
-			if svc.Extract.Format != "graphql" && (len(svc.Extract.GraphQLOperations) > 0 || svc.Extract.GraphQLDenyMutations) {
+			if svc.Extract.Format != "graphql" && (len(svc.Extract.GraphQLOperations) > 0 || len(svc.Extract.GraphQLRootFields) > 0 || svc.Extract.GraphQLDenyMutations) {
 				return fmt.Errorf("policy: service %q graphql_* extraction options require extract.format='graphql'", svc.Name)
 			}
 			for j, op := range svc.Extract.GraphQLOperations {
@@ -419,6 +421,28 @@ func (c *Config) NormalizeAndValidate() error {
 					return fmt.Errorf("policy: service %q extract.graphql_operations contains empty operation name", svc.Name)
 				}
 				svc.Extract.GraphQLOperations[j] = op
+			}
+			for j, rf := range svc.Extract.GraphQLRootFields {
+				rf = strings.TrimSpace(rf)
+				if rf == "" {
+					return fmt.Errorf("policy: service %q extract.graphql_root_fields contains empty field name", svc.Name)
+				}
+				svc.Extract.GraphQLRootFields[j] = rf
+			}
+			if svc.Extract.Format == "graphql" {
+				for _, pair := range []struct{ label, path string }{
+					{"amount", svc.Extract.Amount},
+					{"payee", svc.Extract.Payee},
+					{"currency", svc.Extract.Currency},
+				} {
+					if pair.path == "" {
+						continue
+					}
+					validPrefix := strings.HasPrefix(pair.path, "variables.") || strings.HasPrefix(pair.path, "args.")
+					if !validPrefix || strings.HasSuffix(pair.path, ".") {
+						return fmt.Errorf("policy: service %q GraphQL extract.%s (%q) must reference 'variables.<name>' or 'args.<arg_path>' so operation parameter binding can be verified", svc.Name, pair.label, pair.path)
+					}
+				}
 			}
 			if svc.Extract.AmountScale == 0 {
 				svc.Extract.AmountScale = 1
@@ -562,6 +586,10 @@ func ServiceAccountingUnit(svc *ServiceRule) string {
 	)
 	if svc.Rules.BaseCurrency != "" {
 		base += "|base=" + svc.Rules.BaseCurrency
+	} else if len(svc.Rules.AllowedCurrencies) > 0 && len(svc.Rules.CurrencyLimits) == 0 {
+		allowed := append([]string(nil), svc.Rules.AllowedCurrencies...)
+		sort.Strings(allowed)
+		base += "|allowcur=" + strings.Join(allowed, ",")
 	}
 	return base
 }
@@ -614,15 +642,64 @@ func EnforcedServiceUnits(cfg *Config) map[string]string {
 	return units
 }
 
-// CheckReloadLedgerCompatibility verifies that hot-reloading from oldCfg to
-// newCfg will not mix incompatible monetary accounting units or silently switch
-// between single-currency and per-currency ledger schemas while active 24h
-// spend entries exist.
+// EnforcedLedgerSpecs builds the full per-service authoritative ledger schema
+// (daily-limit mode, per-currency vs single-currency, per-agent vs anonymous,
+// velocity mode, and allowed unit scopes) for every enforced service in cfg
+// (V030-P0-01, V030-P1-02, V030-P2-10).
+func EnforcedLedgerSpecs(cfg *Config) map[string]ServiceLedgerSpec {
+	specs := make(map[string]ServiceLedgerSpec)
+	if cfg == nil {
+		return specs
+	}
+	perAgent := len(cfg.Agents) > 0
+	for i := range cfg.Services {
+		svc := &cfg.Services[i]
+		if svc.IsShadow() {
+			continue
+		}
+		hasVel := svc.Rules.MaxRequestsPerMinute > 0
+		hasDaily := svc.Rules.HasDailyLimit()
+		if !hasDaily && !hasVel {
+			continue
+		}
+		spec := ServiceLedgerSpec{
+			HasDailyLimit:    hasDaily,
+			PerCurrency:      len(svc.Rules.CurrencyLimits) > 0,
+			PerAgent:         perAgent,
+			EnforceAgentMode: true,
+			HasVelocity:      hasVel,
+			ScopeUnits:       make(map[string]string),
+		}
+		if spec.PerCurrency {
+			for cur, cl := range svc.Rules.CurrencyLimits {
+				if cl.DailyLimit == nil {
+					continue
+				}
+				if u := ServiceCurrencyAccountingUnit(svc, cur); u != "" {
+					spec.ScopeUnits[FormatLedgerKey(svc.Name, "", cur)] = u
+				}
+			}
+		} else if svc.Rules.DailyLimit != nil {
+			if u := ServiceAccountingUnit(svc); u != "" {
+				spec.ScopeUnits[svc.Name] = u
+			}
+		}
+		specs[svc.Name] = spec
+	}
+	return specs
+}
+
+// CheckReloadLedgerCompatibility verifies in a single O(K) pass that
+// hot-reloading from oldCfg to newCfg will not mix incompatible monetary
+// accounting units, silently switch between single-currency and per-currency
+// ledger schemas, or silently orphan active spend/velocity buckets across
+// anonymous <-> multi-agent transitions (V030-P0-01, V030-P1-02, V030-P2-10).
 func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state *StateStore) error {
 	if newCfg == nil {
 		return errors.New("policy: new config is nil")
 	}
 	oldUnits := EnforcedServiceUnits(oldCfg)
+	newSpecs := EnforcedLedgerSpecs(newCfg)
 	newUnits := EnforcedServiceUnits(newCfg)
 
 	scopes := make([]string, 0, len(newUnits))
@@ -638,23 +715,10 @@ func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state *StateStore) e
 			return fmt.Errorf("%w: ledger scope %q changed accounting unit (%s -> %s); use a new service name or drain and reset state before changing units",
 				ErrIncompatibleLedgerUnit, scope, oldUnit, newUnit)
 		}
-		if state != nil {
-			if err := state.CheckServiceUnitCompatibility(scope, newUnit, oldUnit); err != nil {
-				return err
-			}
-		}
 	}
 
-	// Prevent silently resetting active 24h caps by switching a service between
-	// bare single-currency daily_limit ("svc") and per-currency currency_limits
-	// ("svc|cur=XXX") while active spend entries exist in state.json.
 	if state != nil {
-		enforcedSvcNames := make(map[string]struct{})
-		for scope := range newUnits {
-			svcName, _, _ := ParseLedgerKey(scope)
-			enforcedSvcNames[svcName] = struct{}{}
-		}
-		if err := state.CheckActiveLedgerScopesMatch(enforcedSvcNames, newUnits); err != nil {
+		if err := state.CheckSpecsCompatibility(newSpecs, oldUnits); err != nil {
 			return err
 		}
 	}
@@ -750,6 +814,13 @@ func validateMultiCurrencyRules(svc *ServiceRule) error {
 		return fmt.Errorf("policy: service %q cannot combine rules.currency_limits with rules.base_currency / rules.fx_rates_to_base", svc.Name)
 	}
 
+	// Fail closed if multiple currencies share numeric amount limits without
+	// explicit per-currency limits or base_currency + fx_rates_to_base conversion (V030-P1-03).
+	if len(r.AllowedCurrencies) > 1 && r.HasAmountRules() && len(r.CurrencyLimits) == 0 && r.BaseCurrency == "" {
+		return fmt.Errorf("policy: service %q allows multiple currencies (%s) with amount rules without rules.currency_limits or rules.base_currency + rules.fx_rates_to_base (fail-closed)",
+			svc.Name, strings.Join(r.AllowedCurrencies, ","))
+	}
+
 	if len(r.CurrencyLimits) > 0 {
 		if r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil {
 			return fmt.Errorf("policy: service %q cannot combine top-level amount limits with rules.currency_limits", svc.Name)
@@ -835,37 +906,45 @@ var validSignTemplateTokens = map[string]struct{}{
 	"method":         {},
 	"host":           {},
 	"path":           {},
+	"escaped_path":   {},
 	"query":          {},
 	"path_and_query": {},
+	"request_uri":    {},
 	"body":           {},
 	"body_sha256":    {},
 }
 
-func validateSignTemplate(tmpl string) error {
+// ParseSignTemplateTokens validates tmpl and returns the set of normalized
+// token names referenced inside {{...}} placeholders (shared by schema
+// validation and runtime HMAC signing to eliminate whitespace discrepancies,
+// V030-P2-02).
+func ParseSignTemplateTokens(tmpl string) (map[string]bool, error) {
 	if tmpl == "" {
-		return errors.New("payload_template is required")
+		return nil, errors.New("payload_template is required")
 	}
+	used := make(map[string]bool)
 	rest := tmpl
 	for {
 		start := strings.Index(rest, "{{")
 		if start < 0 {
 			if strings.Contains(rest, "}}") {
-				return errors.New("unmatched '}}' in payload_template")
+				return nil, errors.New("unmatched '}}' in payload_template")
 			}
-			return nil
+			return used, nil
 		}
 		if strings.Contains(rest[:start], "}}") {
-			return errors.New("unmatched '}}' in payload_template")
+			return nil, errors.New("unmatched '}}' in payload_template")
 		}
 		rest = rest[start+2:]
 		end := strings.Index(rest, "}}")
 		if end < 0 {
-			return errors.New("unclosed '{{' in payload_template")
+			return nil, errors.New("unclosed '{{' in payload_template")
 		}
 		tok := strings.TrimSpace(rest[:end])
 		if _, ok := validSignTemplateTokens[tok]; !ok {
-			return fmt.Errorf("unknown payload_template token {{%s}}", tok)
+			return nil, fmt.Errorf("unknown payload_template token {{%s}}", tok)
 		}
+		used[tok] = true
 		rest = rest[end+2:]
 	}
 }
@@ -924,8 +1003,60 @@ func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, str
 			return fmt.Errorf("policy: service %q sign.timestamp_format must be 'unix', 'unix_ms', or 'rfc3339', got %q", svc.Name, sc.TimestampFormat)
 		}
 		sc.NonceHeader = strings.TrimSpace(sc.NonceHeader)
-		if err := validateSignTemplate(sc.PayloadTemplate); err != nil {
+
+		// Detect header & query parameter collisions (case-insensitive for HTTP headers, V030-P2-02).
+		usedHeaders := make(map[string]string)
+		addHeader := func(field, name string) error {
+			if name == "" {
+				return nil
+			}
+			canon := http.CanonicalHeaderKey(name)
+			if prev, dup := usedHeaders[canon]; dup {
+				return fmt.Errorf("policy: service %q sign.%s (%q) conflicts with %s (canonical header %q)", svc.Name, field, name, prev, canon)
+			}
+			usedHeaders[canon] = "sign." + field
+			return nil
+		}
+		for hk := range svc.Inject.Headers {
+			usedHeaders[http.CanonicalHeaderKey(hk)] = fmt.Sprintf("inject.headers[%q]", hk)
+		}
+		if err := addHeader("header", sc.Header); err != nil {
+			return err
+		}
+		if err := addHeader("timestamp_header", sc.TimestampHeader); err != nil {
+			return err
+		}
+		if err := addHeader("nonce_header", sc.NonceHeader); err != nil {
+			return err
+		}
+
+		usedQuery := make(map[string]string)
+		for qk := range svc.Inject.Query {
+			usedQuery[qk] = fmt.Sprintf("inject.query[%q]", qk)
+		}
+		addQuery := func(field, name string) error {
+			if name == "" {
+				return nil
+			}
+			if prev, dup := usedQuery[name]; dup {
+				return fmt.Errorf("policy: service %q sign.%s (%q) conflicts with %s", svc.Name, field, name, prev)
+			}
+			usedQuery[name] = "sign." + field
+			return nil
+		}
+		if err := addQuery("query_param", sc.QueryParam); err != nil {
+			return err
+		}
+		if err := addQuery("timestamp_query_param", sc.TimestampQueryParam); err != nil {
+			return err
+		}
+
+		usedTokens, err := ParseSignTemplateTokens(sc.PayloadTemplate)
+		if err != nil {
 			return fmt.Errorf("policy: service %q sign: %w", svc.Name, err)
+		}
+		if usedTokens["nonce"] && sc.NonceHeader == "" {
+			return fmt.Errorf("policy: service %q sign.payload_template references {{nonce}} without setting sign.nonce_header", svc.Name)
 		}
 	case "aws_sigv4":
 		if sc.Secret != "" || sc.Algorithm != "" || sc.Encoding != "" || sc.Header != "" || sc.QueryParam != "" || sc.HeaderPrefix != "" || sc.TimestampHeader != "" || sc.TimestampQueryParam != "" || sc.TimestampFormat != "" || sc.NonceHeader != "" || sc.PayloadTemplate != "" {

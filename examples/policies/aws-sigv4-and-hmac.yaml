@@ -24,7 +24,10 @@ secrets:
     from_env: WIREFUSE_AWS_SECRET_ACCESS_KEY
 
 services:
-  # Exchange withdrawal signed via trailing query HMAC (Binance-style ?...&timestamp=...&signature=...)
+  # Exchange withdrawal signed via trailing query HMAC (Binance-style ?...&timestamp=...&signature=...).
+  # Note: payload_template "{{query}}" signs URL query parameters only; for
+  # exchanges that sign URL query + form body together, use "{{query}}{{body}}"
+  # (or "{{request_uri}}{{body}}").
   - name: "exchange-withdraw-query-hmac"
     host: "api.exchange.example.com"
     port: 443
@@ -50,6 +53,11 @@ services:
       currency: "coin"
     rules:
       allowed_currencies: ["USDC", "USDT"]
+      base_currency: "USD"
+      fx_rates_to_base:
+        USD: "1"
+        USDC: "1"
+        USDT: "1"
       payee_allowlist: ["0xWHITELIST_*"]
       unlisted_payee_action: deny
       auto_allow_max: 50000

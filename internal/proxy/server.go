@@ -52,6 +52,9 @@ type runtimeState struct {
 	authErr           error
 	serviceTransports map[string]*http.Transport
 	mtlsErr           error
+
+	refs    atomic.Int64
+	retired atomic.Bool
 }
 
 type activeTunnel struct {
@@ -74,6 +77,9 @@ func (at *activeTunnel) markShutdownDone() {
 type Server struct {
 	ca                   *ca.CA
 	runtime              atomic.Pointer[runtimeState]
+	rtMu                 sync.RWMutex
+	retiredMu            sync.Mutex
+	retiredRuntimes      map[*runtimeState]struct{}
 	gate                 *hitl.Gate
 	audit                *audit.ChainLogger
 	metrics              *metrics.Registry
@@ -142,6 +148,7 @@ func New(addr string, opts Options) *Server {
 
 	s := &Server{
 		ca:                   opts.CA,
+		retiredRuntimes:      make(map[*runtimeState]struct{}),
 		gate:                 opts.Gate,
 		audit:                opts.Audit,
 		metrics:              opts.Metrics,
@@ -207,51 +214,109 @@ func (s *Server) Engine() *policy.Engine {
 	return rt.engine
 }
 
-// Reload atomically swaps the active policy engine and secret store (and
-// rebuilds agent auth + per-service mTLS transports) for all subsequent
-// requests. In-flight requests retain their initial snapshot so zero torn
-// reads occur across concurrent reloads.
-func (s *Server) Reload(engine *policy.Engine, store *secrets.Store) {
+// ReloadValidated builds and validates all runtime components (agent auth and
+// per-service mTLS transports) BEFORE atomically swapping the active runtime.
+// On any error, the previous runtime remains active untouched and any newly
+// created transports are closed cleanly (fixes V030-P2-11).
+func (s *Server) ReloadValidated(engine *policy.Engine, store *secrets.Store) error {
 	if engine == nil {
-		return
+		return errors.New("proxy: reload engine is nil")
 	}
 	var agentAuth *AgentAuthenticator
-	var authErr error
 	var svcTransports map[string]*http.Transport
-	var mtlsErr error
 	if engine.Config() != nil {
 		if len(engine.Config().Agents) > 0 {
-			agentAuth, authErr = NewAgentAuthenticator(engine.Config(), store)
+			var err error
+			agentAuth, err = NewAgentAuthenticator(engine.Config(), store)
+			if err != nil {
+				return err
+			}
 		}
 		if !s.useCustomRT {
-			svcTransports, mtlsErr = BuildServiceTransports(engine.Config(), s.upstreamTLSConfig, s.allowPrivateUpstream)
+			var err error
+			svcTransports, err = BuildServiceTransports(engine.Config(), s.upstreamTLSConfig, s.allowPrivateUpstream)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	prev := s.runtime.Swap(&runtimeState{
-		engine:            engine,
-		secrets:           store,
-		agentAuth:         agentAuth,
-		authErr:           authErr,
-		serviceTransports: svcTransports,
-		mtlsErr:           mtlsErr,
-	})
-	closeServiceTransports(prev)
+	s.ReloadRuntime(engine, store, agentAuth, svcTransports)
+	return nil
+}
+
+// Reload atomically swaps the active policy engine and secret store when all
+// derived runtime components (agent auth & mTLS transports) validate cleanly.
+// On failure, the previous runtime stays active untouched (fixes V030-P2-11).
+func (s *Server) Reload(engine *policy.Engine, store *secrets.Store) {
+	if err := s.ReloadValidated(engine, store); err != nil && s.logger != nil {
+		s.logger.Error("proxy reload failed; keeping previous runtime", "err", err)
+	}
 }
 
 // ReloadRuntime atomically swaps pre-validated runtime components (engine,
-// secrets, agent authenticator, and per-service mTLS transports) and drains
-// idle connections on any replaced per-service transports.
+// secrets, agent authenticator, and per-service mTLS transports) and ensures
+// retired per-service transport pools are drained both immediately and again
+// once the last in-flight request holding the previous snapshot finishes
+// (fixes V030-P2-05).
 func (s *Server) ReloadRuntime(engine *policy.Engine, store *secrets.Store, agentAuth *AgentAuthenticator, serviceTransports map[string]*http.Transport) {
 	if engine == nil {
 		return
 	}
-	prev := s.runtime.Swap(&runtimeState{
+	next := &runtimeState{
 		engine:            engine,
 		secrets:           store,
 		agentAuth:         agentAuth,
 		serviceTransports: serviceTransports,
-	})
-	closeServiceTransports(prev)
+	}
+
+	s.rtMu.Lock()
+	prev := s.runtime.Swap(next)
+	if prev != nil {
+		prev.retired.Store(true)
+		if prev.refs.Load() > 0 {
+			s.retiredMu.Lock()
+			s.retiredRuntimes[prev] = struct{}{}
+			s.retiredMu.Unlock()
+		}
+	}
+	s.rtMu.Unlock()
+
+	if prev != nil {
+		closeServiceTransports(prev)
+		// Re-check after closing in case last in-flight holder exited concurrently.
+		if prev.refs.Load() == 0 {
+			s.retiredMu.Lock()
+			delete(s.retiredRuntimes, prev)
+			s.retiredMu.Unlock()
+			closeServiceTransports(prev)
+		}
+	}
+}
+
+func (s *Server) acquireRuntime() *runtimeState {
+	s.rtMu.RLock()
+	rt := s.runtime.Load()
+	if rt != nil {
+		rt.refs.Add(1)
+	}
+	s.rtMu.RUnlock()
+	if rt == nil {
+		return &runtimeState{}
+	}
+	return rt
+}
+
+func (s *Server) releaseRuntime(rt *runtimeState) {
+	if rt == nil {
+		return
+	}
+	remaining := rt.refs.Add(-1)
+	if remaining == 0 && rt.retired.Load() {
+		closeServiceTransports(rt)
+		s.retiredMu.Lock()
+		delete(s.retiredRuntimes, rt)
+		s.retiredMu.Unlock()
+	}
 }
 
 func closeServiceTransports(rt *runtimeState) {
@@ -262,6 +327,19 @@ func closeServiceTransports(rt *runtimeState) {
 		if tr != nil {
 			tr.CloseIdleConnections()
 		}
+	}
+}
+
+func (s *Server) drainAllServiceTransports() {
+	closeServiceTransports(s.loadRuntime())
+	s.retiredMu.Lock()
+	retired := make([]*runtimeState, 0, len(s.retiredRuntimes))
+	for rt := range s.retiredRuntimes {
+		retired = append(retired, rt)
+	}
+	s.retiredMu.Unlock()
+	for _, rt := range retired {
+		closeServiceTransports(rt)
 	}
 }
 
@@ -334,13 +412,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 
 	s.closeIdleFn()
-	closeServiceTransports(s.loadRuntime())
+	s.drainAllServiceTransports()
 	return errors.Join(errs...)
 }
 
-func (s *Server) authenticateProxyRequest(w http.ResponseWriter, r *http.Request, target string) (string, [32]byte, bool) {
+func (s *Server) authenticateProxyRequestWithRuntime(w http.ResponseWriter, r *http.Request, target string, rt *runtimeState) (string, [32]byte, bool) {
 	var zero [32]byte
-	rt := s.loadRuntime()
+	if rt == nil {
+		rt = s.loadRuntime()
+	}
 	if rt.authErr != nil {
 		s.writeJSONError(w, http.StatusServiceUnavailable, "PROXY_CONFIG_ERROR", "multi-agent proxy authentication configuration failed (fail-closed)", "", nil)
 		return "", zero, false
@@ -402,11 +482,17 @@ func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := net.JoinHostPort(host, portStr)
-	agentID, digest, ok := s.authenticateProxyRequest(w, r, target)
+	// Acquire ONE runtime snapshot for the entire plain-HTTP request lifecycle
+	// (Proxy-Authorization + policy evaluation + secret/mTLS dispatch) so auth
+	// and policy never observe mismatched revisions across reloads (V030-P1-01).
+	rt := s.acquireRuntime()
+	defer s.releaseRuntime(rt)
+
+	agentID, digest, ok := s.authenticateProxyRequestWithRuntime(w, r, target, rt)
 	if !ok {
 		return
 	}
-	s.handlePipelineWithAgent(w, r, target, host, port, false, agentID, digest, false)
+	s.handlePipelineWithRuntime(w, r, target, host, port, false, agentID, digest, false, rt)
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -426,7 +512,9 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Authenticate Proxy-Authorization BEFORE hijacking the TCP connection or
 	// minting a TLS leaf certificate (fail-closed multi-agent isolation).
-	tunnelAgentID, tunnelDigest, ok := s.authenticateProxyRequest(w, r, canonicalTarget)
+	connectRT := s.acquireRuntime()
+	tunnelAgentID, tunnelDigest, ok := s.authenticateProxyRequestWithRuntime(w, r, canonicalTarget, connectRT)
+	s.releaseRuntime(connectRT)
 	if !ok {
 		return
 	}

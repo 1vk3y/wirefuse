@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,14 +104,23 @@ func TestRunPolicyCheckAllTemplates(t *testing.T) {
 		t.Fatal("expected error for missing -c flag")
 	}
 
-	policies := []string{
-		filepath.Join("..", "..", "examples", "policy.bank-and-stripe.yaml"),
-		filepath.Join("..", "..", "examples", "openai-agent", "policy.openai-agent.yaml"),
-		filepath.Join("..", "..", "examples", "policies", "stripe.yaml"),
-		filepath.Join("..", "..", "examples", "policies", "openai-anthropic.yaml"),
-		filepath.Join("..", "..", "examples", "policies", "github.yaml"),
-		filepath.Join("..", "..", "examples", "policies", "cloudflare.yaml"),
-		filepath.Join("..", "..", "examples", "policies", "exchange-withdraw.yaml"),
+	// Auto-discover ALL example YAML policies so newly added templates are always
+	// verified automatically in CI (fixes V030-P3-02).
+	var policies []string
+	examplesRoot := filepath.Join("..", "..", "examples")
+	if err := filepath.WalkDir(examplesRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && (strings.HasSuffix(p, ".yaml") || strings.HasSuffix(p, ".yml")) {
+			policies = append(policies, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk examples: %v", err)
+	}
+	if len(policies) < 9 {
+		t.Fatalf("expected at least 9 example policies under examples/, found %d: %v", len(policies), policies)
 	}
 	for _, p := range policies {
 		out, err := captureStdout(t, func() error {
@@ -1183,7 +1193,11 @@ services:
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 					if resp.StatusCode == http.StatusOK {
-						break
+						// Also verify proxyAddr listener is accepting connections before streaming R1 (fixes V030-P3-01).
+						if conn, derr := net.DialTimeout("tcp", proxyAddr, 100*time.Millisecond); derr == nil {
+							_ = conn.Close()
+							break
+						}
 					}
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -1205,15 +1219,17 @@ services:
 				}
 			}
 
-			// Start R1 streaming its body slowly so handlePipeline captures the scale=1
-			// snapshot BEFORE Reload #1 & Reload #2 execute!
+			// Start R1 streaming its body slowly with Expect: 100-continue so
+			// handlePipeline deterministically captures the scale=1 snapshot
+			// and begins reading r.Body BEFORE Reload #1 & Reload #2 execute (V030-P3-01).
 			pr, pw := io.Pipe()
 			pURL, _ := url.Parse("http://" + proxyAddr)
 			agentClient := &http.Client{
 				Timeout: 5 * time.Second,
 				Transport: &http.Transport{
-					Proxy:             http.ProxyURL(pURL),
-					DisableKeepAlives: true,
+					Proxy:                 http.ProxyURL(pURL),
+					DisableKeepAlives:     true,
+					ExpectContinueTimeout: 2 * time.Second,
 				},
 			}
 
@@ -1222,6 +1238,7 @@ services:
 			go func() {
 				req, _ := http.NewRequest(http.MethodPost, bankSrv.URL+"/v1/transfer", pr)
 				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Expect", "100-continue")
 				resp, err := agentClient.Do(req)
 				if err != nil {
 					r1StatusCh <- -1
@@ -1234,13 +1251,11 @@ services:
 				r1BodyCh <- string(b)
 			}()
 
-			// Write first chunk so proxy receives request headers and captures scale=1 runtime snapshot.
+			// Write first chunk once 100-continue confirms proxy entered Stage 1 body read.
 			if _, err := pw.Write([]byte(`{"amount":`)); err != nil {
 				serveCancel()
-				t.Fatalf("pipe write 1: %v", err)
+				t.Fatalf("pipe write 1: %v (client err=%q)", err, <-r1BodyCh)
 			}
-			// Wait briefly for proxy handlePipeline to enter Stage 1 body read.
-			time.Sleep(40 * time.Millisecond)
 
 			// Reload #1: transition via shadow or service removal (ledger still empty -> 200).
 			if midMode == "shadow" {
@@ -2023,7 +2038,52 @@ services:
 		t.Fatal("expected hot reload to fail on nonexistent mTLS key/cert")
 	}
 
-	// 4. Verify /metrics exposes multi-agent requests, proxy auth failures, and per-agent daily spend!
+	// 3b. Hot reload with duplicate agent tokens MUST fail (400) and keep previous policy alive (V030-P3-02)!
+	dupTokYAML := fmt.Sprintf(`version: 1
+secrets:
+  TOK_A:
+    from_env: WF_V030_TOK_A
+agents:
+  - id: "bot-a"
+    token_secret: "TOK_A"
+  - id: "bot-dup"
+    token_secret: "TOK_A"
+services:
+  - name: "bank"
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+`, bankURL.Hostname(), bankPort)
+	if err := os.WriteFile(policyPath, []byte(dupTokYAML), 0o600); err != nil {
+		serveCancel()
+		t.Fatalf("write dup token policy: %v", err)
+	}
+	if err := runPolicy([]string{"reload", "--admin", adminBase, "--token", adminTok}); err == nil {
+		serveCancel()
+		t.Fatal("expected hot reload to fail on duplicate agent tokens")
+	}
+
+	// Verify previous policy is STILL active: bot-a can spend 60 more (40+60=100), then 1 fails 403!
+	r60, err := clientA.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":60}`))
+	if err != nil || r60.StatusCode != http.StatusOK {
+		serveCancel()
+		t.Fatalf("previous policy did not survive failed reloads: resp=%v err=%v", r60, err)
+	}
+	_, _ = io.Copy(io.Discard, r60.Body)
+	_ = r60.Body.Close()
+
+	r1Over, err := clientA.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":1}`))
+	if err != nil || r1Over.StatusCode != http.StatusForbidden {
+		serveCancel()
+		t.Fatalf("expected 403 DAILY_LIMIT_EXCEEDED after 100/100, resp=%v err=%v", r1Over, err)
+	}
+	_, _ = io.Copy(io.Discard, r1Over.Body)
+	_ = r1Over.Body.Close()
+
+	// 4. Verify /metrics exposes accurate service total (100, NOT 0!), multi-agent
+	// requests, proxy auth failures, and per-agent daily spend (currency="")!
 	mResp, err := httpClient.Get(adminBase + "/metrics")
 	if err != nil {
 		serveCancel()
@@ -2034,9 +2094,10 @@ services:
 	mStr := string(mBody)
 	for _, want := range []string{
 		`wirefuse_proxy_auth_failures_total{reason="PROXY_AUTH_REQUIRED"} 1`,
-		`wirefuse_agent_requests_total{agent="bot-a",service="bank",decision="allow",reason="POLICY_AUTO_ALLOW"} 1`,
-		`wirefuse_agent_daily_spend_minor{agent="bot-a",service="bank",currency="_default"} 40`,
-		`wirefuse_policy_reloads_total{result="error"} 1`,
+		`wirefuse_agent_requests_total{agent="bot-a",service="bank",decision="allow",reason="POLICY_AUTO_ALLOW"} 2`,
+		`wirefuse_daily_spend_minor{service="bank"} 100`,
+		`wirefuse_agent_daily_spend_minor{agent="bot-a",service="bank",currency=""} 100`,
+		`wirefuse_policy_reloads_total{result="error"} 2`,
 	} {
 		if !strings.Contains(mStr, want) {
 			serveCancel()
@@ -2050,5 +2111,342 @@ services:
 	}
 	if _, err := audit.VerifyFile(auditPath); err != nil {
 		t.Fatalf("audit.VerifyFile: %v", err)
+	}
+}
+
+// TestV030P001EndToEndInFlightCurrencySchemaHotReload reproduces Codex's Round 1
+// P0 across BOTH directions (single->currency_limits AND currency_limits->single)
+// over real runServeContext + HTTP proxy + Admin reload API, asserting that the
+// stale in-flight request returns 503 INCOMPATIBLE_LEDGER_UNIT (0 upstream calls),
+// total upstream spend stays <= 100, and the persisted ledger cleanly reopens!
+func TestV030P001EndToEndInFlightCurrencySchemaHotReload(t *testing.T) {
+	directions := []struct {
+		name      string
+		startMode string
+		endMode   string
+	}{
+		{"single_to_currency_limits", "single", "per_currency"},
+		{"currency_limits_to_single", "per_currency", "single"},
+	}
+
+	for _, dir := range directions {
+		t.Run(dir.name, func(t *testing.T) {
+			var upstreamCalls int
+			var callsMu sync.Mutex
+			bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				callsMu.Lock()
+				upstreamCalls++
+				callsMu.Unlock()
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, `{"status":"OK"}`)
+			}))
+			defer bankSrv.Close()
+			bankURL, _ := url.Parse(bankSrv.URL)
+			bankPort, _ := strconv.Atoi(bankURL.Port())
+
+			tmp := t.TempDir()
+			policyPath := filepath.Join(tmp, "policy.yaml")
+			statePath := filepath.Join(tmp, "state.json")
+			auditPath := filepath.Join(tmp, "audit.jsonl")
+			caDir := filepath.Join(tmp, "ca")
+
+			writeMode := func(mode string) {
+				var rulesBlock string
+				if mode == "single" {
+					rulesBlock = `      daily_limit: 100
+      auto_allow_max: 100
+      hard_deny_above: 100`
+				} else {
+					rulesBlock = `      currency_limits:
+        USD:
+          daily_limit: 100
+          auto_allow_max: 100
+          hard_deny_above: 100`
+				}
+				doc := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: orders
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/orders"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency: "currency"
+    rules:
+%s
+`, bankURL.Hostname(), bankPort, rulesBlock)
+				if err := os.WriteFile(policyPath, []byte(doc), 0o600); err != nil {
+					t.Fatalf("write policy: %v", err)
+				}
+			}
+
+			writeMode(dir.startMode)
+			proxyAddr := freeLocalAddr(t)
+			adminAddr := freeLocalAddr(t)
+			adminBase := "http://" + adminAddr
+			const adminTok = "p001-token"
+
+			serveCtx, serveCancel := context.WithCancel(context.Background())
+			serveDone := make(chan error, 1)
+			go func() {
+				serveDone <- runServeContext(serveCtx, []string{
+					"-c", policyPath,
+					"--listen", proxyAddr,
+					"--admin", adminAddr,
+					"--admin-token", adminTok,
+					"--ca-dir", caDir,
+					"--audit", auditPath,
+					"--state", statePath,
+					"--allow-private-upstream",
+				})
+			}()
+
+			httpClient := &http.Client{
+				Timeout:   3 * time.Second,
+				Transport: &http.Transport{DisableKeepAlives: true},
+			}
+			for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+				resp, err := httpClient.Get(adminBase + "/healthz")
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						if conn, derr := net.DialTimeout("tcp", proxyAddr, 100*time.Millisecond); derr == nil {
+							_ = conn.Close()
+							break
+						}
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			// Start stale in-flight request R1 with Expect: 100-continue so it
+			// captures startMode snapshot before reload executes.
+			pr, pw := io.Pipe()
+			pURL, _ := url.Parse("http://" + proxyAddr)
+			agentClient := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: &http.Transport{
+					Proxy:                 http.ProxyURL(pURL),
+					DisableKeepAlives:     true,
+					ExpectContinueTimeout: 2 * time.Second,
+				},
+			}
+			r1Status := make(chan int, 1)
+			r1Body := make(chan string, 1)
+			go func() {
+				req, _ := http.NewRequest(http.MethodPost, bankSrv.URL+"/v1/orders", pr)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Expect", "100-continue")
+				resp, err := agentClient.Do(req)
+				if err != nil {
+					r1Status <- -1
+					r1Body <- err.Error()
+					return
+				}
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				r1Status <- resp.StatusCode
+				r1Body <- string(b)
+			}()
+
+			if _, err := pw.Write([]byte(`{"amount":80,`)); err != nil {
+				serveCancel()
+				t.Fatalf("pipe write 1: %v (client err=%q)", err, <-r1Body)
+			}
+
+			// Reload to endMode while ledger is empty -> succeeds (200) and binds new mode!
+			writeMode(dir.endMode)
+			reloadReq, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/policy/reload", nil)
+			reloadReq.Header.Set("Authorization", "Bearer "+adminTok)
+			reloadResp, err := httpClient.Do(reloadReq)
+			if err != nil || reloadResp.StatusCode != http.StatusOK {
+				serveCancel()
+				t.Fatalf("reload failed: resp=%v err=%v", reloadResp, err)
+			}
+			_, _ = io.Copy(io.Discard, reloadResp.Body)
+			_ = reloadResp.Body.Close()
+
+			// Finish R1's body -> MUST be rejected with 503 INCOMPATIBLE_LEDGER_UNIT!
+			_, _ = pw.Write([]byte(`"currency":"USD"}`))
+			_ = pw.Close()
+
+			st1 := <-r1Status
+			b1 := <-r1Body
+			if st1 != http.StatusServiceUnavailable || !strings.Contains(b1, "INCOMPATIBLE_LEDGER_UNIT") {
+				serveCancel()
+				t.Fatalf("V030-P0-01 REGRESSION (%s): stale request was NOT rejected! status=%d body=%s", dir.name, st1, b1)
+			}
+
+			// New request R2 (30 USD under endMode) succeeds!
+			r2, err := agentClient.Post(bankSrv.URL+"/v1/orders", "application/json", strings.NewReader(`{"amount":30,"currency":"USD"}`))
+			if err != nil || r2.StatusCode != http.StatusOK {
+				serveCancel()
+				t.Fatalf("R2 failed: resp=%v err=%v", r2, err)
+			}
+			_, _ = io.Copy(io.Discard, r2.Body)
+			_ = r2.Body.Close()
+
+			serveCancel()
+			if err := <-serveDone; err != nil {
+				t.Fatalf("shutdown: %v", err)
+			}
+
+			callsMu.Lock()
+			gotCalls := upstreamCalls
+			callsMu.Unlock()
+			if gotCalls != 1 {
+				t.Fatalf("V030-P0-01 REGRESSION (%s): expected exactly 1 upstream call (R2 only), got %d", dir.name, gotCalls)
+			}
+
+			// Verify persisted ledger cleanly rebinds under endMode on restart!
+			finalCfg, err := policy.LoadFile(policyPath)
+			if err != nil {
+				t.Fatalf("reload final policy: %v", err)
+			}
+			reopened, err := policy.OpenState(statePath)
+			if err != nil {
+				t.Fatalf("reopen state: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			if err := reopened.BindEnforcedSpecs(policy.EnforcedLedgerSpecs(finalCfg)); err != nil {
+				t.Fatalf("V030-P0-01 REGRESSION (%s): persisted state cannot rebind endMode on restart: %v", dir.name, err)
+			}
+		})
+	}
+}
+
+// TestV030P206RepeatedFailedStartupNoWorkerLeak verifies that repeated failed
+// runServeContext startups (e.g. invalid mTLS config) leak zero background
+// HITL notification worker goroutines.
+func TestV030P206RepeatedFailedStartupNoWorkerLeak(t *testing.T) {
+	tmp := t.TempDir()
+	badPolicy := filepath.Join(tmp, "bad-mtls.yaml")
+	doc := `version: 1
+services:
+  - name: "bad-mtls"
+    host: "api.bank.example.com"
+    port: 443
+    methods: ["POST"]
+    tls:
+      client_cert_file: "/nonexistent/client.crt"
+      client_key_file: "/nonexistent/client.key"
+`
+	if err := os.WriteFile(badPolicy, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write bad policy: %v", err)
+	}
+
+	countNotifyWorkers := func() int {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		return strings.Count(string(buf[:n]), "notifyWorker(")
+	}
+
+	before := countNotifyWorkers()
+	for i := 0; i < 4; i++ {
+		err := runServeContext(context.Background(), []string{
+			"-c", badPolicy,
+			"--listen", freeLocalAddr(t),
+			"--admin", freeLocalAddr(t),
+			"--ca-dir", filepath.Join(tmp, "ca"),
+			"--audit", filepath.Join(tmp, "audit.jsonl"),
+			"--state", filepath.Join(tmp, "state.json"),
+		})
+		if err == nil {
+			t.Fatal("expected failed startup for nonexistent mTLS cert/key")
+		}
+	}
+	after := countNotifyWorkers()
+	if after > before {
+		t.Fatalf("V030-P2-06 REGRESSION: leaked %d HITL notifyWorker goroutines across failed startups (before=%d after=%d)", after-before, before, after)
+	}
+}
+
+// TestV030P104RunServeMixedMigrationPreflightZeroSideEffects verifies at the
+// real CLI startup layer that --migrate-legacy-state-units leaves state.json
+// byte-for-byte unchanged and emits zero STATE_LEGACY_UNITS_MIGRATED audit
+// records when another service in the ledger has an incompatible tagged scope.
+func TestV030P104RunServeMixedMigrationPreflightZeroSideEffects(t *testing.T) {
+	tmp := t.TempDir()
+	statePath := filepath.Join(tmp, "state.json")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	caDir := filepath.Join(tmp, "ca")
+	policyPath := filepath.Join(tmp, "policy.yaml")
+
+	now := time.Now().UnixNano()
+	rawState := fmt.Sprintf(`{
+  "version": 2,
+  "spends": {
+    "legacy-svc": [{"id":"l1","status":"committed","ts":%d,"committed_at":%d,"amount_minor":50}],
+    "cur-svc": [{"id":"c1","status":"committed","ts":%d,"committed_at":%d,"amount_minor":80,"unit":"fmt=json|amt=amount|scale=1|cur=currency|curdef=USD"}]
+  }
+}`, now, now, now, now)
+	if err := os.WriteFile(statePath, []byte(rawState), 0o600); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	beforeBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read before state: %v", err)
+	}
+
+	polDoc := `version: 1
+services:
+  - name: "legacy-svc"
+    host: "legacy.example.com"
+    port: 443
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      daily_limit: 100
+  - name: "cur-svc"
+    host: "cur.example.com"
+    port: 443
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency: "currency"
+    rules:
+      currency_limits:
+        USD:
+          daily_limit: 100
+`
+	if err := os.WriteFile(policyPath, []byte(polDoc), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	err = runServeContext(context.Background(), []string{
+		"-c", policyPath,
+		"--listen", freeLocalAddr(t),
+		"--admin", freeLocalAddr(t),
+		"--ca-dir", caDir,
+		"--audit", auditPath,
+		"--state", statePath,
+		"--migrate-legacy-state-units",
+	})
+	if !errors.Is(err, policy.ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V030-P1-04 REGRESSION: expected ErrIncompatibleLedgerUnit, got %v", err)
+	}
+
+	afterBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read after state: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("V030-P1-04 REGRESSION: failed CLI migration modified state.json!\nbefore:\n%s\nafter:\n%s", beforeBytes, afterBytes)
+	}
+	if auditBytes, err := os.ReadFile(auditPath); err == nil && strings.Contains(string(auditBytes), "STATE_LEGACY_UNITS_MIGRATED") {
+		t.Fatalf("V030-P1-04 REGRESSION: failed CLI migration emitted audit event:\n%s", auditBytes)
 	}
 }

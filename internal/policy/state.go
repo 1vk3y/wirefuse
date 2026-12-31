@@ -177,6 +177,55 @@ type persistedState struct {
 	PendingMigration *PendingMigration       `json:"pending_migration,omitempty"`
 }
 
+// ServiceLedgerSpec captures the authoritative enforced accounting schema for
+// one service inside StateStore so write-boundary, startup, hot-reload, and
+// legacy migration checks enforce identical currency-mode, agent-mode, scope,
+// and unit invariants in a single O(K) pass (V030-P0-01, V030-P1-02, V030-P1-04, V030-P2-10).
+type ServiceLedgerSpec struct {
+	HasDailyLimit    bool
+	PerCurrency      bool
+	PerAgent         bool
+	EnforceAgentMode bool
+	HasVelocity      bool
+	ScopeUnits       map[string]string // allowed unitScope ("svc" or "svc|cur=XXX") -> canonical unit
+}
+
+func cloneServiceLedgerSpecs(src map[string]ServiceLedgerSpec) map[string]ServiceLedgerSpec {
+	dst := make(map[string]ServiceLedgerSpec, len(src))
+	for k, v := range src {
+		cp := v
+		if len(v.ScopeUnits) > 0 {
+			cp.ScopeUnits = make(map[string]string, len(v.ScopeUnits))
+			for sk, sv := range v.ScopeUnits {
+				cp.ScopeUnits[sk] = sv
+			}
+		}
+		dst[k] = cp
+	}
+	return dst
+}
+
+func deriveSpecsFromUnits(units map[string]string) map[string]ServiceLedgerSpec {
+	specs := make(map[string]ServiceLedgerSpec)
+	for scope, unit := range units {
+		baseSvc, _, cur := ParseLedgerKey(scope)
+		spec, ok := specs[baseSvc]
+		if !ok {
+			spec = ServiceLedgerSpec{
+				HasDailyLimit: true,
+				PerCurrency:   cur != "",
+				ScopeUnits:    make(map[string]string),
+			}
+		}
+		if cur != "" {
+			spec.PerCurrency = true
+		}
+		spec.ScopeUnits[scope] = unit
+		specs[baseSvc] = spec
+	}
+	return specs
+}
+
 // StateStore tracks rolling per-minute request counts and rolling 24h
 // cumulative spend per service. Enforces single-writer file locking and atomic
 // durable persistence (CreateTemp + Sync + Close + Rename + dir Sync) BEFORE
@@ -188,10 +237,12 @@ type StateStore struct {
 	closed           bool
 	brokenErr        error
 	now              func() time.Time
-	requests         map[string][]int64      // service -> unix nano timestamps (1m window)
-	spends           map[string][]spendEntry // service -> spend entries (24h window)
-	activeUnits      map[string]string       // service -> authoritative enforced accounting unit
-	pendingMigration *PendingMigration       // non-nil until STATE_LEGACY_UNITS_MIGRATED is durably audited
+	requests         map[string][]int64           // ledgerKey -> unix nano timestamps (1m window)
+	spends           map[string][]spendEntry      // ledgerKey -> spend entries (24h window)
+	activeUnits      map[string]string            // unitScope -> authoritative enforced accounting unit
+	activeSpecs      map[string]ServiceLedgerSpec // baseService -> authoritative enforced mode & allowed scopes
+	specsBound       bool                         // true once BindEnforcedSpecs pins full enforced service set
+	pendingMigration *PendingMigration            // non-nil until STATE_LEGACY_UNITS_MIGRATED is durably audited
 	seq              uint64
 
 	// Optional fault-injection hook for tests (runs inside persistSnapshotLocked).
@@ -211,6 +262,7 @@ func OpenState(path string) (*StateStore, error) {
 		requests:    make(map[string][]int64),
 		spends:      make(map[string][]spendEntry),
 		activeUnits: make(map[string]string),
+		activeSpecs: make(map[string]ServiceLedgerSpec),
 	}
 	if path == "" {
 		return st, nil
@@ -357,6 +409,20 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 	if err := s.checkWritableLocked(); err != nil {
 		return false, err
 	}
+	if s.pendingMigration != nil {
+		return false, fmt.Errorf("%w: pending legacy migration %s has not completed audit reconciliation",
+			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
+	}
+	baseSvc, agentID, _ := ParseLedgerKey(service)
+	if spec, bound := s.activeSpecs[baseSvc]; bound && spec.HasVelocity {
+		if spec.EnforceAgentMode && (agentID != "") != spec.PerAgent {
+			return false, fmt.Errorf("%w: velocity ledger key %q conflicts with active principal mode (per_agent=%v) for service %q",
+				ErrIncompatibleLedgerUnit, service, spec.PerAgent, baseSvc)
+		}
+	} else if s.specsBound {
+		return false, fmt.Errorf("%w: service %q is no longer bound for enforced velocity tracking",
+			ErrIncompatibleLedgerUnit, baseSvc)
+	}
 
 	now := s.now().UnixNano()
 	existing := s.requests[service]
@@ -412,12 +478,36 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 
 	now := s.now().UnixNano()
 
-	// Write-boundary unit invariant #1 (V020-P0-02-A): if an authoritative unit
-	// is currently bound for this ledger unit scope (service or service|cur=XXX),
-	// refuse stale reservations captured under a different unit as well as
-	// untagged (empty-unit) reservations before touching the ledger.
-	unitScope := LedgerUnitScope(service)
-	if pinned, ok := s.activeUnits[unitScope]; ok && pinned != "" && pinned != unit {
+	// Write-boundary unit & schema invariant #1 (V020-P0-02-A, V030-P0-01, V030-P1-02):
+	// Under s.mu, validate the target ledger key against BOTH the service-level
+	// authoritative ledger spec (single-currency vs per-currency, anonymous vs
+	// per-agent, allowed scope set) AND the scope's exact accounting unit. This
+	// closes in-flight TOCTOU splits across mode switches even when the ledger
+	// was empty at reload time.
+	baseSvc, agentID, cur := ParseLedgerKey(service)
+	unitScope := FormatLedgerKey(baseSvc, "", cur)
+	if spec, bound := s.activeSpecs[baseSvc]; bound && spec.HasDailyLimit {
+		if (cur != "") != spec.PerCurrency {
+			return "", 0, false, fmt.Errorf("%w: stale ledger key %q conflicts with active currency mode (per_currency=%v) for service %q",
+				ErrIncompatibleLedgerUnit, service, spec.PerCurrency, baseSvc)
+		}
+		if spec.EnforceAgentMode && (agentID != "") != spec.PerAgent {
+			return "", 0, false, fmt.Errorf("%w: stale ledger key %q conflicts with active principal mode (per_agent=%v) for service %q",
+				ErrIncompatibleLedgerUnit, service, spec.PerAgent, baseSvc)
+		}
+		expectedUnit, allowedScope := spec.ScopeUnits[unitScope]
+		if !allowedScope {
+			return "", 0, false, fmt.Errorf("%w: ledger scope %q is not active for service %q",
+				ErrIncompatibleLedgerUnit, unitScope, baseSvc)
+		}
+		if unit == "" || unit != expectedUnit {
+			return "", 0, false, fmt.Errorf("%w: reservation unit %q conflicts with active ledger unit %s for scope %q",
+				ErrIncompatibleLedgerUnit, unit, expectedUnit, unitScope)
+		}
+	} else if s.specsBound {
+		return "", 0, false, fmt.Errorf("%w: service %q is no longer bound for enforced daily_limit reservations",
+			ErrIncompatibleLedgerUnit, baseSvc)
+	} else if pinned, ok := s.activeUnits[unitScope]; ok && pinned != "" && pinned != unit {
 		return "", 0, false, fmt.Errorf("%w: reservation unit %q conflicts with active ledger unit %s for scope %q",
 			ErrIncompatibleLedgerUnit, unit, pinned, unitScope)
 	}
@@ -647,11 +737,120 @@ func (s *StateStore) ValidateNoActiveLegacyUnits() error {
 	return nil
 }
 
+// CheckSpecsCompatibility validates all active persisted spend and velocity
+// keys against specs in a single O(K) pass (V030-P0-01, V030-P1-02, V030-P2-10).
+func (s *StateStore) CheckSpecsCompatibility(specs map[string]ServiceLedgerSpec, legacyKnownUnits map[string]string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return validateSpecsAgainstStateLocked(s.spends, s.requests, specs, legacyKnownUnits, s.now().UnixNano())
+}
+
+// validateSpecsAgainstStateLocked validates every active spend entry and
+// velocity window against specs in a single O(K) pass over persisted keys
+// (eliminating the O(S * K) nested scan, V030-P2-10).
+func validateSpecsAgainstStateLocked(
+	spends map[string][]spendEntry,
+	reqs map[string][]int64,
+	specs map[string]ServiceLedgerSpec,
+	legacyKnownUnits map[string]string,
+	now int64,
+) error {
+	if len(specs) == 0 {
+		return nil
+	}
+
+	spendKeys := make([]string, 0, len(spends))
+	for k := range spends {
+		spendKeys = append(spendKeys, k)
+	}
+	sort.Strings(spendKeys)
+	for _, k := range spendKeys {
+		baseSvc, agentID, cur := ParseLedgerKey(k)
+		spec, enforced := specs[baseSvc]
+		if !enforced || !spec.HasDailyLimit {
+			continue
+		}
+		scope := FormatLedgerKey(baseSvc, "", cur)
+		expectedUnit, allowedScope := spec.ScopeUnits[scope]
+		for _, e := range spends[k] {
+			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
+				e.Status == SpendReserved || e.Status == SpendDispatching
+			if !active {
+				continue
+			}
+			if (cur != "") != spec.PerCurrency {
+				return fmt.Errorf("%w: active ledger key %q (scope %q) is incompatible with currency mode (per_currency=%v) for service %q; drain or wait for 24h expiry before switching currency_limits mode",
+					ErrIncompatibleLedgerUnit, k, scope, spec.PerCurrency, baseSvc)
+			}
+			if spec.EnforceAgentMode && (agentID != "") != spec.PerAgent {
+				return fmt.Errorf("%w: active ledger key %q is incompatible with principal mode (per_agent=%v) for service %q; drain or wait for 24h expiry before switching between anonymous and multi-agent modes",
+					ErrIncompatibleLedgerUnit, k, spec.PerAgent, baseSvc)
+			}
+			if !allowedScope {
+				return fmt.Errorf("%w: active ledger key %q (scope %q) is not permitted by reloaded currency_limits for service %q",
+					ErrIncompatibleLedgerUnit, k, scope, baseSvc)
+			}
+			if e.Unit != "" {
+				if e.Unit != expectedUnit {
+					return fmt.Errorf("%w: ledger key %q has active ledger entries recorded under %s, cannot load with %s",
+						ErrIncompatibleLedgerUnit, k, e.Unit, expectedUnit)
+				}
+				continue
+			}
+			known := ""
+			if legacyKnownUnits != nil {
+				known = legacyKnownUnits[scope]
+			}
+			if known == "" || known != expectedUnit {
+				return fmt.Errorf("%w: ledger key %q has active legacy (v0.1.x) ledger entries without a stored accounting unit; confirm your policy matches the historical unit and run once with --migrate-legacy-state-units (or wait for the 24h rolling window to expire)",
+					ErrIncompatibleLedgerUnit, k)
+			}
+		}
+	}
+
+	reqKeys := make([]string, 0, len(reqs))
+	for k := range reqs {
+		reqKeys = append(reqKeys, k)
+	}
+	sort.Strings(reqKeys)
+	for _, k := range reqKeys {
+		baseSvc, agentID, _ := ParseLedgerKey(k)
+		spec, enforced := specs[baseSvc]
+		if !enforced || !spec.HasVelocity || !spec.EnforceAgentMode {
+			continue
+		}
+		if (agentID != "") == spec.PerAgent {
+			continue
+		}
+		for _, ts := range reqs[k] {
+			if isWithinRollingWindow(ts, now, velocityWindow) {
+				return fmt.Errorf("%w: active velocity window %q is incompatible with principal mode (per_agent=%v) for service %q; wait 1m for velocity window expiry before switching between anonymous and multi-agent modes",
+					ErrIncompatibleLedgerUnit, k, spec.PerAgent, baseSvc)
+			}
+		}
+	}
+	return nil
+}
+
+// BindEnforcedSpecs atomically validates all active spend and velocity buckets
+// against specs in a single O(K) pass and pins those specs as authoritative
+// inside StateStore so stale in-flight requests from prior snapshots cannot
+// write conflicting modes, scopes, or units (V030-P0-01, V030-P1-02, V030-P2-10).
+func (s *StateStore) BindEnforcedSpecs(specs map[string]ServiceLedgerSpec) error {
+	return s.bindEnforcedSpecs(specs, true)
+}
+
 // BindEnforcedUnits atomically validates all active ledger entries against the
-// enforced service accounting units (with zero implicit trust for untagged
-// legacy entries) and pins those units as authoritative inside StateStore so
-// stale in-flight requests from prior snapshots cannot write conflicting units.
+// enforced service accounting units (deriving currency-mode specs automatically)
+// and pins them as authoritative inside StateStore.
 func (s *StateStore) BindEnforcedUnits(units map[string]string) error {
+	return s.bindEnforcedSpecs(deriveSpecsFromUnits(units), false)
+}
+
+func (s *StateStore) bindEnforcedSpecs(specs map[string]ServiceLedgerSpec, strictAuthoritative bool) error {
 	if s == nil {
 		return nil
 	}
@@ -665,38 +864,37 @@ func (s *StateStore) BindEnforcedUnits(units map[string]string) error {
 			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
 	}
 	now := s.now().UnixNano()
-	svcs := make([]string, 0, len(units))
-	enforcedSvcNames := make(map[string]struct{}, len(units))
-	for svc := range units {
-		svcs = append(svcs, svc)
-		baseSvc, _, _ := ParseLedgerKey(svc)
-		enforcedSvcNames[baseSvc] = struct{}{}
-	}
-	sort.Strings(svcs)
-	for _, svc := range svcs {
-		if err := s.checkServiceUnitCompatibilityLocked(svc, units[svc], "", now); err != nil {
-			return err
-		}
-	}
-	if err := s.checkActiveLedgerScopesMatchLocked(enforcedSvcNames, units, now); err != nil {
+	if err := validateSpecsAgainstStateLocked(s.spends, s.requests, specs, nil, now); err != nil {
 		return err
 	}
-	next := make(map[string]string, len(units))
-	for k, v := range units {
-		next[k] = v
+	nextSpecs := cloneServiceLedgerSpecs(specs)
+	nextUnits := make(map[string]string)
+	for _, spec := range nextSpecs {
+		for scope, unit := range spec.ScopeUnits {
+			nextUnits[scope] = unit
+		}
 	}
-	s.activeUnits = next
+	s.activeSpecs = nextSpecs
+	s.activeUnits = nextUnits
+	if strictAuthoritative {
+		s.specsBound = true
+	}
 	return nil
 }
 
 // MigrateLegacyUnits explicitly stamps the operator-attested accounting unit
-// onto active untagged (v0.1.x) spend entries and atomically persists BOTH the
-// upgraded ledger and a PendingMigration crash-recovery marker under the
-// exclusive file lock before returning (V020-P0-02-B & V020-P1-FINAL-01).
-// Already-tagged entries are never overwritten and fail closed if they conflict.
-// Callers MUST record STATE_LEGACY_UNITS_MIGRATED (using pm.ID as RequestID)
-// and then call ClearPendingMigration(pm.ID).
+// onto active untagged (v0.1.x) spend entries using derived specs.
 func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigration, error) {
+	return s.MigrateLegacyUnitsWithSpecs(deriveSpecsFromUnits(units))
+}
+
+// MigrateLegacyUnitsWithSpecs explicitly stamps operator-attested accounting
+// units onto active untagged (v0.1.x) spend entries AFTER running a complete
+// side-effect-free preflight against specs covering every active legacy entry,
+// already-tagged entry, currency schema, and principal mode (V030-P1-04).
+// If ANY service in the ledger is incompatible with specs, ZERO bytes are
+// written to disk and the store remains untouched.
+func (s *StateStore) MigrateLegacyUnitsWithSpecs(specs map[string]ServiceLedgerSpec) (*PendingMigration, error) {
 	if s == nil {
 		return nil, nil
 	}
@@ -708,6 +906,13 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 	if s.pendingMigration != nil {
 		return nil, fmt.Errorf("%w: pending legacy migration %s must complete audit reconciliation before starting another migration",
 			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
+	}
+
+	units := make(map[string]string)
+	for _, spec := range specs {
+		for scope, u := range spec.ScopeUnits {
+			units[scope] = u
+		}
 	}
 
 	now := s.now().UnixNano()
@@ -723,7 +928,9 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 
 	for _, svc := range svcs {
 		entries := s.spends[svc]
-		unitScope := LedgerUnitScope(svc)
+		baseSvc, agentID, cur := ParseLedgerKey(svc)
+		unitScope := FormatLedgerKey(baseSvc, "", cur)
+		spec, hasSpec := specs[baseSvc]
 		kept := make([]spendEntry, 0, len(entries))
 		for _, e := range entries {
 			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
@@ -732,6 +939,18 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 				continue
 			}
 			if e.Unit == "" {
+				if !hasSpec || !spec.HasDailyLimit {
+					return nil, fmt.Errorf("%w: cannot migrate active legacy ledger entries for service %q without an enforced daily_limit policy declaring its accounting unit",
+						ErrIncompatibleLedgerUnit, svc)
+				}
+				if (cur != "") != spec.PerCurrency {
+					return nil, fmt.Errorf("%w: cannot migrate active legacy ledger key %q into incompatible currency mode (per_currency=%v) for service %q",
+						ErrIncompatibleLedgerUnit, svc, spec.PerCurrency, baseSvc)
+				}
+				if spec.EnforceAgentMode && (agentID != "") != spec.PerAgent {
+					return nil, fmt.Errorf("%w: cannot migrate active legacy ledger key %q into incompatible principal mode (per_agent=%v) for service %q; migrate in matching principal mode or wait for 24h expiry",
+						ErrIncompatibleLedgerUnit, svc, spec.PerAgent, baseSvc)
+				}
 				targetUnit := units[unitScope]
 				if targetUnit == "" {
 					return nil, fmt.Errorf("%w: cannot migrate active legacy ledger entries for service %q without an enforced daily_limit policy declaring its accounting unit",
@@ -749,6 +968,12 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 		if len(kept) > 0 {
 			nextSpends[svc] = kept
 		}
+	}
+
+	// Side-effect-free full preflight on candidate state BEFORE persisting any
+	// migration or emitting any audit record (fixes V030-P1-04).
+	if err := validateSpecsAgainstStateLocked(nextSpends, s.requests, specs, nil, now); err != nil {
+		return nil, err
 	}
 
 	if migrated == 0 {

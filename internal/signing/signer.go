@@ -59,29 +59,44 @@ func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, sto
 		return nil, fmt.Errorf("signing: missing HMAC signing secret %q", cfg.Secret)
 	}
 
-	// Strip any agent-supplied signature header/query parameter before signing
-	// so callers cannot smuggle or duplicate signature values.
-	if cfg.Header != "" {
-		req.Header.Del(cfg.Header)
+	usedTokens, err := policy.ParseSignTemplateTokens(cfg.PayloadTemplate)
+	if err != nil {
+		return nil, fmt.Errorf("signing: %w", err)
 	}
-	if cfg.QueryParam != "" {
-		q := req.URL.Query()
-		q.Del(cfg.QueryParam)
-		req.URL.RawQuery = q.Encode()
+	if usedTokens["nonce"] && cfg.NonceHeader == "" {
+		return nil, errors.New("signing: payload_template references {{nonce}} without sign.nonce_header")
 	}
 
 	tsStr := formatTimestamp(now, cfg.TimestampFormat)
 	if cfg.TimestampHeader != "" {
 		req.Header.Set(cfg.TimestampHeader, tsStr)
 	}
-	if cfg.TimestampQueryParam != "" {
-		q := req.URL.Query()
-		q.Set(cfg.TimestampQueryParam, tsStr)
+
+	// Strip any agent-supplied signature header before signing.
+	if cfg.Header != "" {
+		req.Header.Del(cfg.Header)
+	}
+
+	// Only parse and rebuild URL query parameters when signing actually modifies
+	// query parameters (query_param or timestamp_query_param). Always check
+	// url.ParseQuery errors explicitly instead of calling URL.Query() so raw
+	// semicolons or malformed escapes are NEVER silently dropped (fixes V030-P1-06).
+	if cfg.QueryParam != "" || cfg.TimestampQueryParam != "" {
+		q, qerr := url.ParseQuery(req.URL.RawQuery)
+		if qerr != nil {
+			return nil, fmt.Errorf("signing: cannot safely rewrite query string for HMAC signing: %w", qerr)
+		}
+		if cfg.QueryParam != "" {
+			q.Del(cfg.QueryParam)
+		}
+		if cfg.TimestampQueryParam != "" {
+			q.Set(cfg.TimestampQueryParam, tsStr)
+		}
 		req.URL.RawQuery = q.Encode()
 	}
 
 	nonceStr := ""
-	if cfg.NonceHeader != "" || strings.Contains(cfg.PayloadTemplate, "{{nonce}}") {
+	if cfg.NonceHeader != "" || usedTokens["nonce"] {
 		var buf [16]byte
 		if _, err := rand.Read(buf[:]); err != nil {
 			return nil, fmt.Errorf("signing: generate nonce: %w", err)
@@ -96,24 +111,35 @@ func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, sto
 	if reqPath == "" {
 		reqPath = "/"
 	}
+	escapedPath := req.URL.EscapedPath()
+	if escapedPath == "" {
+		escapedPath = "/"
+	}
 	rawQuery := req.URL.RawQuery
-	pathAndQuery := reqPath
+	requestURI := escapedPath
 	if rawQuery != "" {
-		pathAndQuery = reqPath + "?" + rawQuery
+		requestURI = escapedPath + "?" + rawQuery
 	}
 	host := req.Host
 	if host == "" {
 		host = req.URL.Host
 	}
 
+	// Distinct path template semantics (fixes V030-P2-01):
+	//   - {{path}}         : decoded URL path
+	//   - {{escaped_path}} : wire-encoded EscapedPath()
+	//   - {{request_uri}}  : exact HTTP request-line target (EscapedPath + optional ?RawQuery)
+	//   - {{path_and_query}}: wire-encoded request target matching http.Request.Write
 	tokens := map[string]string{
 		"timestamp":      tsStr,
 		"nonce":          nonceStr,
 		"method":         strings.ToUpper(req.Method),
 		"host":           host,
 		"path":           reqPath,
+		"escaped_path":   escapedPath,
 		"query":          rawQuery,
-		"path_and_query": pathAndQuery,
+		"path_and_query": requestURI,
+		"request_uri":    requestURI,
 		"body":           string(body),
 		"body_sha256":    sha256Hex(body),
 	}
@@ -226,8 +252,11 @@ func signAWSSigV4(req *http.Request, body []byte, cfg *policy.SignConfig, store 
 		usedSecrets = append(usedSecrets, sessionToken)
 	}
 
-	// Strip any agent-supplied SigV4 auth headers so agents cannot forge or
-	// smuggle stale credentials or timestamps.
+	// Strip and reconstruct ONLY the SigV4 authentication/timing headers owned
+	// by WireFuse (Authorization, X-Amz-Date, X-Amz-Content-Sha256,
+	// X-Amz-Security-Token). Application-level X-Amz-* metadata headers (such as
+	// X-Amz-Meta-*, X-Amz-Acl, X-Amz-Target, X-Amz-Storage-Class) are preserved
+	// and included in SignedHeaders (V030-P3-04).
 	req.Header.Del("Authorization")
 	req.Header.Del("X-Amz-Date")
 	req.Header.Del("X-Amz-Content-Sha256")

@@ -1,10 +1,13 @@
 package policy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +46,8 @@ type EvalResult struct {
 	AgentID             string
 	LedgerKey           string
 	LedgerAmountMinor   *int64
+	LedgerCurrency      string
+	FXRate              string
 	Passthrough         bool
 	StateError          bool
 	Shadow              bool
@@ -197,98 +202,151 @@ func (w *shadowServiceWindow) stats() (reqLen, reqCap, spendLen, spendCap int, s
 	return len(w.reqs) - w.reqHead, cap(w.reqs), len(w.spends) - w.spendHead, cap(w.spends), w.spendSum
 }
 
-// shadowTracker holds per-service dry-run rolling windows keyed by service name.
+// shadowServiceGroup shares a single mutex-guarded lazy window map across
+// compatible hot reloads so first-time creation of composite (agent, currency)
+// shadow buckets by an in-flight old-snapshot request stays unified with the
+// newly loaded engine (fixes V030-P2-04).
+type shadowServiceGroup struct {
+	mu      sync.Mutex
+	unit    string
+	windows map[string]*shadowServiceWindow
+}
+
+func newShadowServiceGroup(unit string) *shadowServiceGroup {
+	return &shadowServiceGroup{
+		unit:    unit,
+		windows: make(map[string]*shadowServiceWindow),
+	}
+}
+
+func (g *shadowServiceGroup) windowFor(subKey string) *shadowServiceWindow {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w := g.windows[subKey]
+	if w == nil {
+		w = newShadowServiceWindow(g.unit)
+		g.windows[subKey] = w
+	}
+	return w
+}
+
+func (g *shadowServiceGroup) getExisting(subKey string) *shadowServiceWindow {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.windows[subKey]
+}
+
+// shadowTracker holds per-scope shared dry-run rolling window groups.
 type shadowTracker struct {
-	mu       sync.RWMutex
-	services map[string]*shadowServiceWindow
+	mu     sync.RWMutex
+	groups map[string]*shadowServiceGroup // unitScope ("svc" or "svc|cur=XXX") -> shared group
 }
 
 func newShadowTracker(cfg *Config, prev *Engine) *shadowTracker {
 	st := &shadowTracker{
-		services: make(map[string]*shadowServiceWindow),
+		groups: make(map[string]*shadowServiceGroup),
 	}
 	if cfg == nil {
 		return st
 	}
-	newByName := make(map[string]*ServiceRule, len(cfg.Services))
+	var prevByName map[string]*ServiceRule
+	prevPerAgent := false
+	if prev != nil && prev.cfg != nil && prev.shadow != nil {
+		prevPerAgent = len(prev.cfg.Agents) > 0
+		prevByName = make(map[string]*ServiceRule, len(prev.cfg.Services))
+		for i := range prev.cfg.Services {
+			s := &prev.cfg.Services[i]
+			prevByName[s.Name] = s
+		}
+	}
+	curPerAgent := len(cfg.Agents) > 0
+
 	for i := range cfg.Services {
 		svc := &cfg.Services[i]
 		if !svc.IsShadow() {
 			continue
 		}
-		newByName[svc.Name] = svc
-		st.services[svc.Name] = newShadowServiceWindow(ServiceAccountingUnit(svc))
-	}
-	if prev == nil || prev.cfg == nil || prev.shadow == nil {
-		return st
-	}
-	prevByName := make(map[string]*ServiceRule, len(prev.cfg.Services))
-	for i := range prev.cfg.Services {
-		s := &prev.cfg.Services[i]
-		prevByName[s.Name] = s
-	}
+		oldSvc := prevByName[svc.Name]
+		sameAgentMode := prevByName != nil && oldSvc != nil && oldSvc.IsShadow() && prevPerAgent == curPerAgent
 
-	prev.shadow.mu.RLock()
-	for key, existing := range prev.shadow.services {
-		baseSvc, _, cur := ParseLedgerKey(key)
-		newSvc, okNew := newByName[baseSvc]
-		oldSvc, okOld := prevByName[baseSvc]
-		if !okNew || !okOld || !oldSvc.IsShadow() {
-			continue
+		// Always prepare the base service group (used for velocity and single-currency spend).
+		baseUnit := ServiceAccountingUnit(svc)
+		var baseGroup *shadowServiceGroup
+		if sameAgentMode && (len(svc.Rules.CurrencyLimits) > 0) == (len(oldSvc.Rules.CurrencyLimits) > 0) && ServiceAccountingUnit(oldSvc) == baseUnit {
+			baseGroup = prev.shadow.getExistingGroup(svc.Name)
 		}
-		if cur != "" {
-			if len(newSvc.Rules.CurrencyLimits) == 0 || len(oldSvc.Rules.CurrencyLimits) == 0 {
-				continue
-			}
-			if _, ok := newSvc.Rules.CurrencyLimits[cur]; !ok {
-				continue
-			}
-			if ServiceCurrencyAccountingUnit(newSvc, cur) != ServiceCurrencyAccountingUnit(oldSvc, cur) {
-				continue
-			}
-			st.services[key] = existing
-			continue
+		if baseGroup == nil {
+			baseGroup = newShadowServiceGroup(baseUnit)
 		}
-		if (len(newSvc.Rules.CurrencyLimits) > 0) != (len(oldSvc.Rules.CurrencyLimits) > 0) {
-			continue
-		}
-		if ServiceAccountingUnit(newSvc) == ServiceAccountingUnit(oldSvc) {
-			st.services[key] = existing
+		st.groups[svc.Name] = baseGroup
+
+		// For currency_limits services, prepare one shared group per currency scope
+		// so compatible currencies carry over even if first created mid-reload.
+		if len(svc.Rules.CurrencyLimits) > 0 {
+			for cur := range svc.Rules.CurrencyLimits {
+				scope := FormatLedgerKey(svc.Name, "", cur)
+				curUnit := ServiceCurrencyAccountingUnit(svc, cur)
+				var curGroup *shadowServiceGroup
+				if sameAgentMode && len(oldSvc.Rules.CurrencyLimits) > 0 {
+					if _, existed := oldSvc.Rules.CurrencyLimits[cur]; existed && ServiceCurrencyAccountingUnit(oldSvc, cur) == curUnit {
+						curGroup = prev.shadow.getExistingGroup(scope)
+					}
+				}
+				if curGroup == nil {
+					curGroup = newShadowServiceGroup(curUnit)
+				}
+				st.groups[scope] = curGroup
+			}
 		}
 	}
-	prev.shadow.mu.RUnlock()
 	return st
 }
 
-func (st *shadowTracker) getExisting(service string) *shadowServiceWindow {
+func (st *shadowTracker) getExistingGroup(scope string) *shadowServiceGroup {
 	st.mu.RLock()
-	w := st.services[service]
+	g := st.groups[scope]
 	st.mu.RUnlock()
-	return w
+	return g
 }
 
-func (st *shadowTracker) windowFor(service string) *shadowServiceWindow {
+func (st *shadowTracker) groupFor(scope string) *shadowServiceGroup {
 	st.mu.RLock()
-	w := st.services[service]
+	g := st.groups[scope]
 	st.mu.RUnlock()
-	if w != nil {
-		return w
+	if g != nil {
+		return g
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if w = st.services[service]; w == nil {
-		w = newShadowServiceWindow("")
-		st.services[service] = w
+	if g = st.groups[scope]; g == nil {
+		g = newShadowServiceGroup("")
+		st.groups[scope] = g
 	}
-	return w
+	return g
 }
 
-func (st *shadowTracker) checkAndRecordVelocity(service string, maxPerMin int, nowFn func() time.Time) bool {
-	return st.windowFor(service).checkAndRecordVelocity(maxPerMin, nowFn)
+func (st *shadowTracker) getExisting(ledgerKey string) *shadowServiceWindow {
+	svc, agentID, cur := ParseLedgerKey(ledgerKey)
+	scope := FormatLedgerKey(svc, "", cur)
+	g := st.getExistingGroup(scope)
+	if g == nil {
+		return nil
+	}
+	return g.getExisting(agentID)
 }
 
-func (st *shadowTracker) checkAndRecordSpend(service string, amountMinor, dailyLimit int64, nowFn func() time.Time) (int64, bool, bool) {
-	return st.windowFor(service).checkAndRecordSpend(amountMinor, dailyLimit, nowFn)
+func (st *shadowTracker) windowFor(ledgerKey string) *shadowServiceWindow {
+	svc, agentID, cur := ParseLedgerKey(ledgerKey)
+	scope := FormatLedgerKey(svc, "", cur)
+	return st.groupFor(scope).windowFor(agentID)
+}
+
+func (st *shadowTracker) checkAndRecordVelocity(ledgerKey string, maxPerMin int, nowFn func() time.Time) bool {
+	return st.windowFor(ledgerKey).checkAndRecordVelocity(maxPerMin, nowFn)
+}
+
+func (st *shadowTracker) checkAndRecordSpend(ledgerKey string, amountMinor, dailyLimit int64, nowFn func() time.Time) (int64, bool, bool) {
+	return st.windowFor(ledgerKey).checkAndRecordSpend(amountMinor, dailyLimit, nowFn)
 }
 
 // Engine evaluates incoming HTTP requests against a validated Config + StateStore.
@@ -470,9 +528,13 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			var verr error
 			allowed, verr = e.state.CheckAndRecordVelocity(velKey, svc.Rules.MaxRequestsPerMinute)
 			if verr != nil {
+				reason := "STATE_PERSISTENCE_ERROR"
+				if errors.Is(verr, ErrIncompatibleLedgerUnit) {
+					reason = "INCOMPATIBLE_LEDGER_UNIT"
+				}
 				return &EvalResult{
 					Decision:       DecisionDeny,
-					ReasonCode:     "STATE_PERSISTENCE_ERROR",
+					ReasonCode:     reason,
 					Message:        fmt.Sprintf("velocity state persistence failed (fail-closed): %v", verr),
 					Service:        svc,
 					AgentID:        in.AgentID,
@@ -502,6 +564,8 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			reason = "GRAPHQL_BATCH_MUTATION_DENIED"
 		case errors.Is(err, ErrGraphQLInlineLiteralDenied):
 			reason = "GRAPHQL_INLINE_LITERAL_DENIED"
+		case errors.Is(err, ErrGraphQLVariableUnbound):
+			reason = "GRAPHQL_VARIABLE_UNBOUND"
 		}
 		return finalize(&EvalResult{
 			Decision:       DecisionDeny,
@@ -560,6 +624,8 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		v := *intent.AmountMinor
 		effAmountMinor = &v
 	}
+	ledgerCurrency := intent.Currency
+	fxRateUsed := ""
 	fxSuffix := ""
 
 	if len(rules.CurrencyLimits) > 0 {
@@ -580,6 +646,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		effDailyLimit = cl.DailyLimit
 		spendLedgerKey = FormatLedgerKey(svc.Name, in.AgentID, intent.Currency)
 		spendUnit = ServiceCurrencyAccountingUnit(svc, intent.Currency)
+		ledgerCurrency = intent.Currency
 	} else if rules.BaseCurrency != "" {
 		fx, ok := rules.FXRateFor(intent.Currency)
 		if !ok {
@@ -592,6 +659,8 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 				Intent:         intent,
 			})
 		}
+		ledgerCurrency = rules.BaseCurrency
+		fxRateUsed = fx.Raw
 		if effAmountMinor != nil {
 			converted, cerr := fx.ConvertToBaseMinorCeil(*effAmountMinor)
 			if cerr != nil {
@@ -608,12 +677,35 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 					Intent:         intent,
 				})
 			}
+			origMinor := *effAmountMinor
 			effAmountMinor = &converted
-			if intent.Currency != rules.BaseCurrency {
+			if intent.Currency != rules.BaseCurrency || converted != origMinor {
 				scale, minorDigits := extractDisplaySpec(svc.Extract)
 				fxSuffix = fmt.Sprintf(" (~%s %s at FX %s)", FormatAmountDisplay(converted, scale, minorDigits), rules.BaseCurrency, fx.Raw)
+				// Bind the converted base-currency exposure & active FX rate into
+				// IntentHash so a hot-reloaded FX rate change requires human
+				// re-confirmation rather than silently reusing an approval
+				// granted at a lower base-currency risk value (V030-P2-03).
+				intent.IntentHash = bindFXToIntentHash(intent.IntentHash, intent.Currency, rules.BaseCurrency, fx.Raw, converted)
 			}
 		}
+	}
+
+	attachLedgerMeta := func(res *EvalResult) *EvalResult {
+		if res.LedgerKey == "" {
+			res.LedgerKey = spendLedgerKey
+		}
+		if res.LedgerAmountMinor == nil && effAmountMinor != nil {
+			v := *effAmountMinor
+			res.LedgerAmountMinor = &v
+		}
+		if res.LedgerCurrency == "" && (fxRateUsed != "" || len(rules.CurrencyLimits) > 0) {
+			res.LedgerCurrency = ledgerCurrency
+		}
+		if res.FXRate == "" && fxRateUsed != "" {
+			res.FXRate = fxRateUsed
+		}
+		return finalize(res)
 	}
 
 	// 1. Payee denylist (hard deny, overrides everything)
@@ -748,7 +840,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 
 	// 5. Escalation checks (single-use per-intent HITL required)
 	if rules.AlwaysEscalate {
-		return finalize(&EvalResult{
+		return attachLedgerMeta(&EvalResult{
 			Decision:          DecisionEscalate,
 			ReasonCode:        "ALWAYS_ESCALATE",
 			Message:           fmt.Sprintf("service %q requires human approval for every request", svc.Name),
@@ -772,7 +864,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		if payeeUnlisted {
 			reason += fmt.Sprintf(" and payee %q is not in allowlist", intent.Payee)
 		}
-		return finalize(&EvalResult{
+		return attachLedgerMeta(&EvalResult{
 			Decision:          DecisionEscalate,
 			ReasonCode:        "AMOUNT_REQUIRES_APPROVAL",
 			Message:           reason,
@@ -787,7 +879,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	}
 
 	if payeeUnlisted {
-		return finalize(&EvalResult{
+		return attachLedgerMeta(&EvalResult{
 			Decision:          DecisionEscalate,
 			ReasonCode:        "PAYEE_REQUIRES_APPROVAL",
 			Message:           fmt.Sprintf("payee %q is not in allowlist for service %q", intent.Payee, svc.Name),
@@ -801,7 +893,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		})
 	}
 
-	return finalize(&EvalResult{
+	return attachLedgerMeta(&EvalResult{
 		Decision:          DecisionAllow,
 		ReasonCode:        "POLICY_AUTO_ALLOW",
 		Message:           "request satisfied all policy guardrails",
@@ -813,6 +905,22 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		SpendReserveID:    reserveID,
 		DailySpendAfter:   dailyAfter,
 	})
+}
+
+func bindFXToIntentHash(baseIntentHash, origCur, baseCur, rateRaw string, convertedMinor int64) string {
+	h := sha256.New()
+	h.Write([]byte(baseIntentHash))
+	h.Write([]byte{0})
+	h.Write([]byte("fx"))
+	h.Write([]byte{0})
+	h.Write([]byte(origCur))
+	h.Write([]byte{0})
+	h.Write([]byte(baseCur))
+	h.Write([]byte{0})
+	h.Write([]byte(rateRaw))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.FormatInt(convertedMinor, 10)))
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func isSensitiveService(svc *ServiceRule) bool {

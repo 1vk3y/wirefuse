@@ -84,7 +84,15 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 }
 
 func (s *Server) handlePipelineWithAgent(w http.ResponseWriter, r *http.Request, target, host string, port int, useTLS bool, agentID string, agentDigest [32]byte, isTunnel bool) {
-	rt := s.loadRuntime()
+	rt := s.acquireRuntime()
+	defer s.releaseRuntime(rt)
+	s.handlePipelineWithRuntime(w, r, target, host, port, useTLS, agentID, agentDigest, isTunnel, rt)
+}
+
+func (s *Server) handlePipelineWithRuntime(w http.ResponseWriter, r *http.Request, target, host string, port int, useTLS bool, agentID string, agentDigest [32]byte, isTunnel bool, rt *runtimeState) {
+	if rt == nil {
+		rt = s.loadRuntime()
+	}
 	if rt.authErr != nil {
 		s.writeJSONError(w, http.StatusServiceUnavailable, "PROXY_CONFIG_ERROR", "multi-agent proxy authentication configuration failed (fail-closed)", "", nil)
 		return
@@ -391,7 +399,13 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 	var extraInjected []string
 	if tx.eval.Service != nil {
 		if len(tx.eval.Service.Inject.Query) > 0 {
-			q := outURL.Query()
+			// Explicitly parse query parameters instead of outURL.Query() so raw
+			// semicolons or malformed escapes are NEVER silently dropped (V030-P1-06).
+			q, qerr := url.ParseQuery(outURL.RawQuery)
+			if qerr != nil {
+				tx.rejectPreDispatch("REQUEST_DENIED", http.StatusBadRequest, "INVALID_QUERY", "cannot safely inject query parameters into malformed query string: "+qerr.Error(), qerr.Error(), nil)
+				return nil, nil, false
+			}
 			for k, tmpl := range tx.eval.Service.Inject.Query {
 				val, used, serr := tx.secrets.RenderTemplate(tmpl)
 				if serr != nil {
@@ -451,7 +465,11 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 		if tx.eval.Service.Sign != nil {
 			signUsed, serr := signing.SignRequest(outReq, outBody, tx.eval.Service.Sign, tx.secrets, time.Now().UTC())
 			if serr != nil {
-				tx.failSecretError(serr)
+				if strings.Contains(serr.Error(), "cannot safely rewrite query string") {
+					tx.rejectPreDispatch("REQUEST_DENIED", http.StatusBadRequest, "INVALID_QUERY", serr.Error(), serr.Error(), nil)
+				} else {
+					tx.failSecretError(serr)
+				}
 				return nil, nil, false
 			}
 			extraInjected = append(extraInjected, signUsed...)
@@ -931,10 +949,17 @@ func (tx *txContext) recordAudit(evType, decision, reason string, httpStatus int
 		Note:           note,
 		SecretRedacted: redacted,
 	}
-	if tx.eval != nil && tx.eval.Shadow {
-		ev.Shadow = true
-		ev.ShadowWouldDecision = string(tx.eval.ShadowWouldDecision)
-		ev.ShadowWouldReason = tx.eval.ShadowWouldReason
+	if tx.eval != nil {
+		if tx.eval.Shadow {
+			ev.Shadow = true
+			ev.ShadowWouldDecision = string(tx.eval.ShadowWouldDecision)
+			ev.ShadowWouldReason = tx.eval.ShadowWouldReason
+		}
+		if tx.eval.FXRate != "" {
+			ev.LedgerAmountMinor = tx.eval.LedgerAmountMinor
+			ev.LedgerCurrency = tx.eval.LedgerCurrency
+			ev.FXRate = tx.eval.FXRate
+		}
 	}
 	_, err := tx.srv.audit.Record(ev)
 	if err != nil {
