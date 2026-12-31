@@ -81,6 +81,9 @@ type Ticket struct {
 	AmountDisplay       string     `json:"amount_display,omitempty"`
 	Payee               string     `json:"payee,omitempty"`
 	Currency            string     `json:"currency,omitempty"`
+	LedgerAmountMinor   *int64     `json:"ledger_amount_minor,omitempty"`
+	LedgerCurrency      string     `json:"ledger_currency,omitempty"`
+	FXRate              string     `json:"fx_rate,omitempty"`
 	Reason              string     `json:"reason"`
 	Status              Status     `json:"status"`
 	DecisionNote        string     `json:"decision_note,omitempty"`
@@ -248,21 +251,24 @@ type DecisionListener func(ticket Ticket)
 
 // Request describes an escalated call entering the HITL gate.
 type Request struct {
-	RequestID     string
-	AgentID       string
-	Service       string
-	Method        string
-	Host          string
-	Path          string
-	IntentHash    string
-	AmountMinor   *int64
-	AmountDisplay string
-	Payee         string
-	Currency      string
-	Reason        string
-	ApprovalID    string        // optional X-WireFuse-Approval-ID header from agent
-	Mode          string        // optional per-request runtime snapshot override ("hold" | "async")
-	TTL           time.Duration // optional per-request runtime snapshot TTL override
+	RequestID         string
+	AgentID           string
+	Service           string
+	Method            string
+	Host              string
+	Path              string
+	IntentHash        string
+	AmountMinor       *int64
+	AmountDisplay     string
+	Payee             string
+	Currency          string
+	LedgerAmountMinor *int64
+	LedgerCurrency    string
+	FXRate            string
+	Reason            string
+	ApprovalID        string        // optional X-WireFuse-Approval-ID header from agent
+	Mode              string        // optional per-request runtime snapshot override ("hold" | "async")
+	TTL               time.Duration // optional per-request runtime snapshot TTL override
 }
 
 // Outcome describes the result of Gate.Authorize.
@@ -369,27 +375,29 @@ func (g *Gate) EnableAsyncNotify(workers, queueSize int) {
 	g.mu.Unlock()
 
 	for i := 0; i < workers; i++ {
-		go func() {
-			defer g.notifyWG.Done()
-			for {
-				select {
-				case tk, ok := <-ch:
-					if !ok {
-						return
-					}
-					g.mu.Lock()
-					n := g.notifier
-					g.mu.Unlock()
-					if n != nil {
-						callCtx, cancel := context.WithTimeout(nCtx, 10*time.Second)
-						_ = n.Notify(callCtx, tk)
-						cancel()
-					}
-				case <-stop:
-					return
-				}
+		go g.notifyWorker(ch, stop, nCtx)
+	}
+}
+
+func (g *Gate) notifyWorker(ch <-chan Ticket, stop <-chan struct{}, nCtx context.Context) {
+	defer g.notifyWG.Done()
+	for {
+		select {
+		case tk, ok := <-ch:
+			if !ok {
+				return
 			}
-		}()
+			g.mu.Lock()
+			n := g.notifier
+			g.mu.Unlock()
+			if n != nil {
+				callCtx, cancel := context.WithTimeout(nCtx, 10*time.Second)
+				_ = n.Notify(callCtx, tk)
+				cancel()
+			}
+		case <-stop:
+			return
+		}
 	}
 }
 
@@ -781,26 +789,29 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			createTTL = req.TTL
 		}
 		ticket := &Ticket{
-			ID:            newTicketID(),
-			RequestID:     req.RequestID,
-			AgentID:       req.AgentID,
-			Service:       req.Service,
-			Method:        req.Method,
-			Host:          req.Host,
-			Path:          req.Path,
-			IntentHash:    req.IntentHash,
-			AmountMinor:   req.AmountMinor,
-			AmountDisplay: req.AmountDisplay,
-			Payee:         req.Payee,
-			Currency:      req.Currency,
-			Reason:        req.Reason,
-			Status:        StatusPending,
-			CreatedAt:     now,
-			ExpiresAt:     now.Add(createTTL),
-			Version:       1,
-			mode:          createMode,
-			done:          make(chan struct{}),
-			creating:      true,
+			ID:                newTicketID(),
+			RequestID:         req.RequestID,
+			AgentID:           req.AgentID,
+			Service:           req.Service,
+			Method:            req.Method,
+			Host:              req.Host,
+			Path:              req.Path,
+			IntentHash:        req.IntentHash,
+			AmountMinor:       cloneInt64Ptr(req.AmountMinor),
+			AmountDisplay:     req.AmountDisplay,
+			Payee:             req.Payee,
+			Currency:          req.Currency,
+			LedgerAmountMinor: cloneInt64Ptr(req.LedgerAmountMinor),
+			LedgerCurrency:    req.LedgerCurrency,
+			FXRate:            req.FXRate,
+			Reason:            req.Reason,
+			Status:            StatusPending,
+			CreatedAt:         now,
+			ExpiresAt:         now.Add(createTTL),
+			Version:           1,
+			mode:              createMode,
+			done:              make(chan struct{}),
+			creating:          true,
 		}
 		var primaryWaiterID uint64
 		if createMode == "hold" {
@@ -1651,6 +1662,14 @@ func (wn *WebhookNotifier) Notify(ctx context.Context, ticket Ticket) error {
 		return fmt.Errorf("hitl: webhook returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func newTicketID() string {

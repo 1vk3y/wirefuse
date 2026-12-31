@@ -323,6 +323,7 @@ services:
       payee: "to"
       currency: "currency"
     rules:
+      allowed_currencies: ["USD"]
       payee_allowlist: ["vendor_*"]
       unlisted_payee_action: escalate
       auto_allow_max: 10000
@@ -2153,7 +2154,8 @@ func TestV030P001EndToEndInFlightCurrencySchemaHotReload(t *testing.T) {
 			writeMode := func(mode string) {
 				var rulesBlock string
 				if mode == "single" {
-					rulesBlock = `      daily_limit: 100
+					rulesBlock = `      allowed_currencies: ["USD"]
+      daily_limit: 100
       auto_allow_max: 100
       hard_deny_above: 100`
 				} else {
@@ -2323,12 +2325,16 @@ services:
 }
 
 // TestV030P206RepeatedFailedStartupNoWorkerLeak verifies that repeated failed
-// runServeContext startups (e.g. invalid mTLS config) leak zero background
-// HITL notification worker goroutines.
+// runServeContext startups across all four early-exit failure points (missing
+// mTLS files, duplicate agent tokens, Slack-only invalid config, and
+// Telegram-initialized followed by Slack-failed) leak zero Gate notification
+// or Telegram/Slack Bot background goroutines.
 func TestV030P206RepeatedFailedStartupNoWorkerLeak(t *testing.T) {
 	tmp := t.TempDir()
-	badPolicy := filepath.Join(tmp, "bad-mtls.yaml")
-	doc := `version: 1
+	caDir := filepath.Join(tmp, "ca")
+
+	badMTLS := filepath.Join(tmp, "bad-mtls.yaml")
+	if err := os.WriteFile(badMTLS, []byte(`version: 1
 services:
   - name: "bad-mtls"
     host: "api.bank.example.com"
@@ -2337,34 +2343,109 @@ services:
     tls:
       client_cert_file: "/nonexistent/client.crt"
       client_key_file: "/nonexistent/client.key"
-`
-	if err := os.WriteFile(badPolicy, []byte(doc), 0o600); err != nil {
-		t.Fatalf("write bad policy: %v", err)
+`), 0o600); err != nil {
+		t.Fatalf("write bad-mtls: %v", err)
 	}
 
-	countNotifyWorkers := func() int {
-		buf := make([]byte, 1<<20)
+	dupAgents := filepath.Join(tmp, "dup-agents.yaml")
+	t.Setenv("WF_P206_DUP_TOK", "shared-duplicate-token")
+	if err := os.WriteFile(dupAgents, []byte(`version: 1
+secrets:
+  T1:
+    from_env: WF_P206_DUP_TOK
+  T2:
+    from_env: WF_P206_DUP_TOK
+agents:
+  - id: "bot-1"
+    token_secret: "T1"
+  - id: "bot-2"
+    token_secret: "T2"
+services:
+  - name: "svc"
+    host: "api.bank.example.com"
+    port: 443
+    methods: ["POST"]
+`), 0o600); err != nil {
+		t.Fatalf("write dup-agents: %v", err)
+	}
+
+	validPolicy := filepath.Join(tmp, "valid.yaml")
+	if err := os.WriteFile(validPolicy, []byte(`version: 1
+services:
+  - name: "svc"
+    host: "api.bank.example.com"
+    port: 443
+    methods: ["POST"]
+`), 0o600); err != nil {
+		t.Fatalf("write valid: %v", err)
+	}
+
+	countFrames := func() (notify, tgSync, tgFlush int) {
+		buf := make([]byte, 2<<20)
 		n := runtime.Stack(buf, true)
-		return strings.Count(string(buf[:n]), "notifyWorker(")
+		stack := string(buf[:n])
+		return strings.Count(stack, "notifyWorker("),
+			strings.Count(stack, "cardSyncLoop("),
+			strings.Count(stack, "deferredFlushLoop(")
 	}
 
-	before := countNotifyWorkers()
-	for i := 0; i < 4; i++ {
-		err := runServeContext(context.Background(), []string{
-			"-c", badPolicy,
-			"--listen", freeLocalAddr(t),
-			"--admin", freeLocalAddr(t),
-			"--ca-dir", filepath.Join(tmp, "ca"),
-			"--audit", filepath.Join(tmp, "audit.jsonl"),
-			"--state", filepath.Join(tmp, "state.json"),
-		})
-		if err == nil {
-			t.Fatal("expected failed startup for nonexistent mTLS cert/key")
-		}
+	scenarios := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "missing_mtls",
+			args: []string{"-c", badMTLS},
+		},
+		{
+			name: "duplicate_agent_token",
+			args: []string{"-c", dupAgents},
+		},
+		{
+			name: "slack_only_invalid",
+			args: []string{"-c", validPolicy, "--slack-bot-token", "xoxb-incomplete"},
+		},
+		{
+			name: "telegram_ok_then_slack_invalid",
+			args: []string{
+				"-c", validPolicy,
+				"--telegram-token", "123456:TESTTOKEN",
+				"--telegram-chat-ids", "11111",
+				"--slack-bot-token", "xoxb-incomplete",
+			},
+		},
 	}
-	after := countNotifyWorkers()
-	if after > before {
-		t.Fatalf("V030-P2-06 REGRESSION: leaked %d HITL notifyWorker goroutines across failed startups (before=%d after=%d)", after-before, before, after)
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			bNotify, bSync, bFlush := countFrames()
+			for i := 0; i < 20; i++ {
+				runArgs := append([]string(nil), sc.args...)
+				runArgs = append(runArgs,
+					"--listen", freeLocalAddr(t),
+					"--admin", freeLocalAddr(t),
+					"--ca-dir", caDir,
+					"--audit", filepath.Join(tmp, sc.name+"-audit.jsonl"),
+					"--state", filepath.Join(tmp, sc.name+"-state.json"),
+				)
+				if err := runServeContext(context.Background(), runArgs); err == nil {
+					t.Fatalf("scenario %s iteration %d unexpectedly succeeded", sc.name, i)
+				}
+			}
+			// Allow brief scheduler yield for closed workers to unwind stacks.
+			var aNotify, aSync, aFlush int
+			for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+				aNotify, aSync, aFlush = countFrames()
+				if aNotify <= bNotify && aSync <= bSync && aFlush <= bFlush {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if aNotify > bNotify || aSync > bSync || aFlush > bFlush {
+				t.Fatalf("V030-P2-06 REGRESSION (%s): leaked goroutines after 20 failed startups: notify %d->%d, tgCardSync %d->%d, tgDeferredFlush %d->%d",
+					sc.name, bNotify, aNotify, bSync, aSync, bFlush, aFlush)
+			}
+		})
 	}
 }
 
@@ -2448,5 +2529,379 @@ services:
 	}
 	if auditBytes, err := os.ReadFile(auditPath); err == nil && strings.Contains(string(auditBytes), "STATE_LEGACY_UNITS_MIGRATED") {
 		t.Fatalf("V030-P1-04 REGRESSION: failed CLI migration emitted audit event:\n%s", auditBytes)
+	}
+}
+
+// TestV030P203RunServeFXFullLifecycleAuditAttribution verifies end-to-end across
+// real runServeContext + proxy + admin API + hot reload that EVERY amount-bearing
+// FX audit event (APPROVAL_CREATED, APPROVAL_APPROVED, APPROVAL_CANCELLED,
+// REQUEST_ESCALATED, REQUEST_DENIED, REQUEST_ALLOWED) records its exact
+// point-in-time ledger_amount_minor, ledger_currency, and fx_rate snapshot.
+func TestV030P203RunServeFXFullLifecycleAuditAttribution(t *testing.T) {
+	var (
+		upMu    sync.Mutex
+		upCalls int
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		upMu.Lock()
+		upCalls++
+		upMu.Unlock()
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"SETTLED"}`)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "fx-policy.yaml")
+	statePath := filepath.Join(tmp, "state.json")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	caDir := filepath.Join(tmp, "ca")
+
+	writeFXPolicy := func(eurRate string) {
+		doc := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+  approval_mode: async
+  approval_ttl: 5m
+services:
+  - name: "fx-pay"
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/pay"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency: "currency"
+    rules:
+      allowed_currencies: ["USD", "EUR"]
+      base_currency: "USD"
+      fx_rates_to_base:
+        USD: "1"
+        EUR: %q
+      auto_allow_max: 50
+      escalate_above: 50
+      hard_deny_above: 200
+      daily_limit: 300
+`, upURL.Hostname(), upPort, eurRate)
+		if err := os.WriteFile(policyPath, []byte(doc), 0o600); err != nil {
+			t.Fatalf("write fx policy: %v", err)
+		}
+	}
+	writeFXPolicy("1.10")
+
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminTok = "fx-e2e-token"
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", adminTok,
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+			"--allow-private-upstream",
+		})
+	}()
+
+	httpClient := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		if resp, err := httpClient.Get(adminBase + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		if conn, err := net.DialTimeout("tcp", proxyAddr, 100*time.Millisecond); err == nil {
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	pURL, _ := url.Parse("http://" + proxyAddr)
+	agentClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+	}
+
+	postPay := func(body, approvalID string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/pay", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if approvalID != "" {
+			req.Header.Set(hitl.ApprovalHeader, approvalID)
+		}
+		resp, err := agentClient.Do(req)
+		if err != nil {
+			t.Fatalf("postPay: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	approveTicket := func(id string) {
+		req, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/approvals/"+id+"/approve", strings.NewReader(`{"note":"ok"}`))
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		resp, err := httpClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("approve %s: resp=%v err=%v", id, resp, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// 1. 80 EUR @ 1.10 -> 428 (88 USD) -> approve at 1.10
+	st1, out1 := postPay(`{"amount":80,"currency":"EUR"}`, "")
+	if st1 != http.StatusPreconditionRequired {
+		t.Fatalf("80 EUR @ 1.10 expected 428, got %d %v", st1, out1)
+	}
+	oldTicketID, _ := out1["approval_id"].(string)
+	approveTicket(oldTicketID)
+
+	// 2. Hot reload EUR -> 1.50; retry with old ticket -> 403 INTENT_MISMATCH (120 USD)
+	writeFXPolicy("1.50")
+	relReq, _ := http.NewRequest(http.MethodPost, adminBase+"/v1/policy/reload", nil)
+	relReq.Header.Set("Authorization", "Bearer "+adminTok)
+	relResp, err := httpClient.Do(relReq)
+	if err != nil || relResp.StatusCode != http.StatusOK {
+		t.Fatalf("reload 1.50: resp=%v err=%v", relResp, err)
+	}
+	_ = relResp.Body.Close()
+
+	stMismatch, outMismatch := postPay(`{"amount":80,"currency":"EUR"}`, oldTicketID)
+	if stMismatch != http.StatusForbidden || outMismatch["error"] != "INTENT_MISMATCH" {
+		t.Fatalf("old ticket after FX change expected 403 INTENT_MISMATCH, got %d %v", stMismatch, outMismatch)
+	}
+
+	// 3. Re-submit 80 EUR @ 1.50 -> 428 -> approve -> retry -> 200 (120 USD settled)
+	st2, out2 := postPay(`{"amount":80,"currency":"EUR"}`, "")
+	if st2 != http.StatusPreconditionRequired {
+		t.Fatalf("80 EUR @ 1.50 expected 428, got %d %v", st2, out2)
+	}
+	newTicketID, _ := out2["approval_id"].(string)
+	approveTicket(newTicketID)
+	st2OK, _ := postPay(`{"amount":80,"currency":"EUR"}`, newTicketID)
+	if st2OK != http.StatusOK {
+		t.Fatalf("80 EUR @ 1.50 approved retry expected 200, got %d", st2OK)
+	}
+
+	// 4. 40 EUR @ 1.50 (60 USD) -> 428 left pending (cancelled on shutdown), 20 EUR @ 1.50 (30 USD) -> 200 auto-allow
+	if st40, _ := postPay(`{"amount":40,"currency":"EUR"}`, ""); st40 != http.StatusPreconditionRequired {
+		t.Fatalf("40 EUR @ 1.50 expected 428, got %d", st40)
+	}
+	if st20, _ := postPay(`{"amount":20,"currency":"EUR"}`, ""); st20 != http.StatusOK {
+		t.Fatalf("20 EUR @ 1.50 expected 200, got %d", st20)
+	}
+
+	// 5. 150 EUR @ 1.50 (225 USD > 200 hard_deny) & 120 EUR @ 1.50 (180 USD + 150 > 300 daily_limit) -> both 403!
+	if st150, out150 := postPay(`{"amount":150,"currency":"EUR"}`, ""); st150 != http.StatusForbidden || out150["error"] != "HARD_AMOUNT_LIMIT_EXCEEDED" {
+		t.Fatalf("150 EUR expected 403 HARD_AMOUNT_LIMIT_EXCEEDED, got %d %v", st150, out150)
+	}
+	if st120, out120 := postPay(`{"amount":120,"currency":"EUR"}`, ""); st120 != http.StatusForbidden || out120["error"] != "DAILY_LIMIT_EXCEEDED" {
+		t.Fatalf("120 EUR expected 403 DAILY_LIMIT_EXCEEDED, got %d %v", st120, out120)
+	}
+
+	serveCancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("runServeContext shutdown: %v", err)
+	}
+
+	upMu.Lock()
+	gotUp := upCalls
+	upMu.Unlock()
+	if gotUp != 2 {
+		t.Fatalf("expected 2 upstream executions (80 EUR + 20 EUR), got %d", gotUp)
+	}
+
+	reopened, err := policy.OpenState(statePath)
+	if err != nil {
+		t.Fatalf("reopen state: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if got := reopened.DailySpendSnapshot("fx-pay"); got != 150 {
+		t.Fatalf("reopened fx-pay balance=%d, want 150 (120+30)", got)
+	}
+
+	if _, err := audit.VerifyFile(auditPath); err != nil {
+		t.Fatalf("audit.VerifyFile: %v", err)
+	}
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	amountEvents := 0
+	seenEvents := make(map[string]int)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var ev audit.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal audit line: %v", err)
+		}
+		if ev.AmountMinor == nil {
+			continue
+		}
+		amountEvents++
+		seenEvents[ev.EventType]++
+		if ev.LedgerAmountMinor == nil || ev.LedgerCurrency != "USD" || (ev.FXRate != "1.10" && ev.FXRate != "1.50") {
+			t.Fatalf("V030-P2-03 REGRESSION: amount-bearing event %s (reason=%s, approval=%s) missing structured FX fields: %+v",
+				ev.EventType, ev.Reason, ev.ApprovalID, ev)
+		}
+		// Verify historical ticket kept its creation-time 1.10 / 88 USD snapshot!
+		if ev.ApprovalID == oldTicketID && (ev.EventType == "APPROVAL_CREATED" || ev.EventType == "APPROVAL_APPROVED") {
+			if *ev.LedgerAmountMinor != 88 || ev.FXRate != "1.10" {
+				t.Fatalf("V030-P2-03 REGRESSION: historical ticket event %s drifted from 88@1.10: got %d@%s",
+					ev.EventType, *ev.LedgerAmountMinor, ev.FXRate)
+			}
+		}
+		// Verify denied hard-limit & daily-limit events record evaluated exposure!
+		if ev.Reason == "HARD_AMOUNT_LIMIT_EXCEEDED" && (*ev.LedgerAmountMinor != 225 || ev.FXRate != "1.50") {
+			t.Fatalf("HARD_AMOUNT_LIMIT_EXCEEDED expected 225@1.50, got %d@%s", *ev.LedgerAmountMinor, ev.FXRate)
+		}
+		if ev.Reason == "DAILY_LIMIT_EXCEEDED" && (*ev.LedgerAmountMinor != 180 || ev.FXRate != "1.50") {
+			t.Fatalf("DAILY_LIMIT_EXCEEDED expected 180@1.50, got %d@%s", *ev.LedgerAmountMinor, ev.FXRate)
+		}
+		if ev.EventType == "APPROVAL_CANCELLED" && (*ev.LedgerAmountMinor != 60 || ev.FXRate != "1.50") {
+			t.Fatalf("APPROVAL_CANCELLED expected 60@1.50, got %d@%s", *ev.LedgerAmountMinor, ev.FXRate)
+		}
+	}
+	if amountEvents != 17 ||
+		seenEvents["APPROVAL_CREATED"] != 3 ||
+		seenEvents["APPROVAL_APPROVED"] != 2 ||
+		seenEvents["APPROVAL_CANCELLED"] != 1 ||
+		seenEvents["REQUEST_ESCALATED"] != 3 ||
+		seenEvents["INTENT_MISMATCH"] != 1 ||
+		seenEvents["GRANT_CONSUMED"] != 1 ||
+		seenEvents["REQUEST_DISPATCHING"] != 2 ||
+		seenEvents["REQUEST_ALLOWED"] != 2 ||
+		seenEvents["REQUEST_DENIED"] != 2 {
+		t.Fatalf("unexpected audit event distribution (amountEvents=%d): %+v", amountEvents, seenEvents)
+	}
+}
+
+// TestV030P208RunServeLargeCrossAgentMetricsNoOverflow verifies live /metrics
+// never wraps around to a negative wirefuse_daily_spend_minor when multiple
+// independent agent buckets each commit valid int64 amounts whose sum exceeds
+// math.MaxInt64.
+func TestV030P208RunServeLargeCrossAgentMetricsNoOverflow(t *testing.T) {
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "large-policy.yaml")
+	statePath := filepath.Join(tmp, "state.json")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	caDir := filepath.Join(tmp, "ca")
+
+	t.Setenv("WF_LARGE_T1", "tok-large-1")
+	t.Setenv("WF_LARGE_T2", "tok-large-2")
+	t.Setenv("WF_LARGE_T3", "tok-large-3")
+	polDoc := `version: 1
+secrets:
+  T1:
+    from_env: WF_LARGE_T1
+  T2:
+    from_env: WF_LARGE_T2
+  T3:
+    from_env: WF_LARGE_T3
+agents:
+  - id: "bot-1"
+    token_secret: "T1"
+  - id: "bot-2"
+    token_secret: "T2"
+  - id: "bot-3"
+    token_secret: "T3"
+services:
+  - name: "large"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      daily_limit: 9223372036854775807
+`
+	if err := os.WriteFile(policyPath, []byte(polDoc), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+	cfg, err := policy.LoadFile(policyPath)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	unit := policy.ServiceAccountingUnit(&cfg.Services[0])
+
+	// Seed three independent agent buckets at 2^62 = 4611686018427387904 each!
+	// Sum = 3 * 2^62 = 13835058055282163712 (exceeds math.MaxInt64).
+	const twoTo62 int64 = 1 << 62
+	st, err := policy.OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	for _, aid := range []string{"bot-1", "bot-2", "bot-3"} {
+		k := policy.FormatLedgerKey("large", aid, "")
+		rid, _, ok, rerr := st.ReserveDailySpendWithUnit(k, "req-"+aid, unit, twoTo62, 9223372036854775807)
+		if rerr != nil || !ok {
+			t.Fatalf("seed %s: ok=%v err=%v", aid, ok, rerr)
+		}
+		if derr := st.MarkDispatched(k, rid); derr != nil {
+			t.Fatalf("MarkDispatched %s: %v", aid, derr)
+		}
+		if cerr := st.MarkCommitted(k, rid); cerr != nil {
+			t.Fatalf("MarkCommitted %s: %v", aid, cerr)
+		}
+	}
+	_ = st.Close()
+
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	adminBase := "http://" + adminAddr
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", "large-tok",
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+		})
+	}()
+
+	httpClient := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	var metricsBody string
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		resp, err := httpClient.Get(adminBase + "/metrics")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				metricsBody = string(b)
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	serveCancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("runServeContext shutdown: %v", err)
+	}
+
+	want := `wirefuse_daily_spend_minor{service="large"} 13835058055282163712`
+	if !strings.Contains(metricsBody, want) {
+		t.Fatalf("V030-P2-08 REGRESSION: expected exact non-overflowing sum %q in /metrics:\n%s", want, metricsBody)
 	}
 }

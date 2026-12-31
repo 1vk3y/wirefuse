@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"sort"
 	"strings"
 	"sync"
@@ -40,11 +41,14 @@ type shadowKey struct {
 }
 
 // ServiceSpendSnapshot reports live rolling 24h spend and configured daily cap
-// for a single policy service in minor currency units.
+// for a single policy service in minor currency units. When SpendMinorBig is
+// non-nil it takes precedence over SpendMinor so cross-agent sums exceeding
+// math.MaxInt64 never wrap around to negative values (fixes V030-P2-08).
 type ServiceSpendSnapshot struct {
-	Service    string
-	SpendMinor int64
-	LimitMinor *int64
+	Service       string
+	SpendMinor    int64
+	SpendMinorBig *big.Int
+	LimitMinor    *int64
 }
 
 // AgentSpendSnapshot reports live rolling 24h spend for a multi-agent and/or
@@ -450,7 +454,11 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 	b.WriteString("# HELP wirefuse_daily_spend_minor Current rolling 24h spend per service in minor currency units.\n")
 	b.WriteString("# TYPE wirefuse_daily_spend_minor gauge\n")
 	for _, s := range spends {
-		fmt.Fprintf(&b, "wirefuse_daily_spend_minor{service=\"%s\"} %d\n", escapeLabel(s.Service), s.SpendMinor)
+		if s.SpendMinorBig != nil {
+			fmt.Fprintf(&b, "wirefuse_daily_spend_minor{service=\"%s\"} %s\n", escapeLabel(s.Service), s.SpendMinorBig.String())
+		} else {
+			fmt.Fprintf(&b, "wirefuse_daily_spend_minor{service=\"%s\"} %d\n", escapeLabel(s.Service), s.SpendMinor)
+		}
 	}
 
 	b.WriteString("# HELP wirefuse_daily_limit_minor Configured rolling 24h spend limit per service (or per-agent bucket in multi-agent mode) in minor currency units.\n")

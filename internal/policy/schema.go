@@ -430,6 +430,10 @@ func (c *Config) NormalizeAndValidate() error {
 				svc.Extract.GraphQLRootFields[j] = rf
 			}
 			if svc.Extract.Format == "graphql" {
+				hasInspectedFields := svc.Extract.Amount != "" || svc.Extract.Payee != "" || svc.Extract.Currency != ""
+				if hasInspectedFields && !svc.Extract.GraphQLDenyMutations && len(svc.Extract.GraphQLRootFields) == 0 {
+					return fmt.Errorf("policy: service %q GraphQL policy inspecting fields requires extract.graphql_root_fields to pin the root mutation field (fail-closed)", svc.Name)
+				}
 				for _, pair := range []struct{ label, path string }{
 					{"amount", svc.Extract.Amount},
 					{"payee", svc.Extract.Payee},
@@ -438,9 +442,8 @@ func (c *Config) NormalizeAndValidate() error {
 					if pair.path == "" {
 						continue
 					}
-					validPrefix := strings.HasPrefix(pair.path, "variables.") || strings.HasPrefix(pair.path, "args.")
-					if !validPrefix || strings.HasSuffix(pair.path, ".") {
-						return fmt.Errorf("policy: service %q GraphQL extract.%s (%q) must reference 'variables.<name>' or 'args.<arg_path>' so operation parameter binding can be verified", svc.Name, pair.label, pair.path)
+					if !strings.HasPrefix(pair.path, "args.") || strings.HasSuffix(pair.path, ".") || len(pair.path) <= len("args.") {
+						return fmt.Errorf("policy: service %q GraphQL extract.%s (%q) must use schema-bound 'args.<arg_path>' (e.g. 'args.input.amount') instead of client-controlled 'variables.*' so inspected fields bind deterministically to the mutation's actual arguments", svc.Name, pair.label, pair.path)
 					}
 				}
 			}
@@ -689,11 +692,12 @@ func EnforcedLedgerSpecs(cfg *Config) map[string]ServiceLedgerSpec {
 	return specs
 }
 
-// CheckReloadLedgerCompatibility verifies in a single O(K) pass that
-// hot-reloading from oldCfg to newCfg will not mix incompatible monetary
-// accounting units, silently switch between single-currency and per-currency
-// ledger schemas, or silently orphan active spend/velocity buckets across
-// anonymous <-> multi-agent transitions (V030-P0-01, V030-P1-02, V030-P2-10).
+// CheckReloadLedgerCompatibility verifies in sorted O(K log K + E + S log S)
+// time (eliminating O(S * K) repeated ledger scans) that hot-reloading from
+// oldCfg to newCfg will not mix incompatible monetary accounting units,
+// silently switch between single-currency and per-currency ledger schemas, or
+// silently orphan active spend/velocity buckets across anonymous <-> multi-agent
+// transitions (V030-P0-01, V030-P1-02, V030-P2-10).
 func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state *StateStore) error {
 	if newCfg == nil {
 		return errors.New("policy: new config is nil")
@@ -786,11 +790,12 @@ func validateLimitThresholds(svcName, curLabel string, autoAllowMax, escalateAbo
 
 func validateMultiCurrencyRules(svc *ServiceRule) error {
 	r := &svc.Rules
+	dynamicCurrency := svc.Extract != nil && strings.TrimSpace(svc.Extract.Currency) != ""
 	hasMulti := len(r.AllowedCurrencies) > 0 || len(r.CurrencyLimits) > 0 || r.BaseCurrency != "" || len(r.FXRatesToBase) > 0
-	if !hasMulti {
+	if !hasMulti && !dynamicCurrency {
 		return nil
 	}
-	if svc.Extract == nil || (strings.TrimSpace(svc.Extract.Currency) == "" && strings.TrimSpace(svc.Extract.CurrencyDefault) == "") {
+	if hasMulti && (svc.Extract == nil || (strings.TrimSpace(svc.Extract.Currency) == "" && strings.TrimSpace(svc.Extract.CurrencyDefault) == "")) {
 		return fmt.Errorf("policy: service %q configures currency rules without extract.currency or extract.currency_default (fail-closed)", svc.Name)
 	}
 
@@ -814,11 +819,20 @@ func validateMultiCurrencyRules(svc *ServiceRule) error {
 		return fmt.Errorf("policy: service %q cannot combine rules.currency_limits with rules.base_currency / rules.fx_rates_to_base", svc.Name)
 	}
 
-	// Fail closed if multiple currencies share numeric amount limits without
-	// explicit per-currency limits or base_currency + fx_rates_to_base conversion (V030-P1-03).
-	if len(r.AllowedCurrencies) > 1 && r.HasAmountRules() && len(r.CurrencyLimits) == 0 && r.BaseCurrency == "" {
-		return fmt.Errorf("policy: service %q allows multiple currencies (%s) with amount rules without rules.currency_limits or rules.base_currency + rules.fx_rates_to_base (fail-closed)",
-			svc.Name, strings.Join(r.AllowedCurrencies, ","))
+	// Fail closed whenever numeric amount rules are combined with either:
+	//  - multiple allowed_currencies without currency_limits or base_currency + fx_rates_to_base, OR
+	//  - dynamic request currency extraction (extract.currency) without an explicit
+	//    currency accounting mode (single allowed_currencies entry, currency_limits,
+	//    or base_currency + fx_rates_to_base) (V030-P1-03).
+	if r.HasAmountRules() && len(r.CurrencyLimits) == 0 && r.BaseCurrency == "" {
+		if len(r.AllowedCurrencies) > 1 {
+			return fmt.Errorf("policy: service %q allows multiple currencies (%s) with amount rules without rules.currency_limits or rules.base_currency + rules.fx_rates_to_base (fail-closed)",
+				svc.Name, strings.Join(r.AllowedCurrencies, ","))
+		}
+		if dynamicCurrency && len(r.AllowedCurrencies) == 0 {
+			return fmt.Errorf("policy: service %q dynamically extracts extract.currency (%q) with numeric amount rules without an explicit currency accounting mode; declare a single rules.allowed_currencies entry, rules.currency_limits, or rules.base_currency + rules.fx_rates_to_base (fail-closed)",
+				svc.Name, svc.Extract.Currency)
+		}
 	}
 
 	if len(r.CurrencyLimits) > 0 {

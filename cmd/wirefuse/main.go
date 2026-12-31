@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
@@ -250,21 +251,24 @@ func runServeContext(runCtx context.Context, args []string) error {
 	gate.SetAdminToken(token)
 	gate.SetAuditSink(func(eventType string, t hitl.Ticket) error {
 		_, err := auditLog.Record(audit.Event{
-			RequestID:   t.RequestID,
-			AgentID:     t.AgentID,
-			EventType:   eventType,
-			Service:     t.Service,
-			Method:      t.Method,
-			Host:        t.Host,
-			Path:        t.Path,
-			IntentHash:  t.IntentHash,
-			AmountMinor: t.AmountMinor,
-			Payee:       t.Payee,
-			Currency:    t.Currency,
-			Decision:    strings.ToUpper(string(t.Status)),
-			Reason:      t.Reason,
-			ApprovalID:  t.ID,
-			Note:        t.DecisionNote,
+			RequestID:         t.RequestID,
+			AgentID:           t.AgentID,
+			EventType:         eventType,
+			Service:           t.Service,
+			Method:            t.Method,
+			Host:              t.Host,
+			Path:              t.Path,
+			IntentHash:        t.IntentHash,
+			AmountMinor:       t.AmountMinor,
+			Payee:             t.Payee,
+			Currency:          t.Currency,
+			LedgerAmountMinor: t.LedgerAmountMinor,
+			LedgerCurrency:    t.LedgerCurrency,
+			FXRate:            t.FXRate,
+			Decision:          strings.ToUpper(string(t.Status)),
+			Reason:            t.Reason,
+			ApprovalID:        t.ID,
+			Note:              t.DecisionNote,
 		})
 		if err != nil {
 			logger.Error("hitl audit log write failed", "event", eventType, "ticket_id", t.ID, "err", err)
@@ -302,7 +306,27 @@ func runServeContext(runCtx context.Context, args []string) error {
 		}))
 	}
 
-	var tgBot *hitl.TelegramBot
+	var (
+		tgBot               *hitl.TelegramBot
+		slackBot            *hitl.SlackBot
+		botsOwnedByShutdown bool
+	)
+	// Ensure any already-constructed Bot background loops (e.g. Telegram
+	// cardSyncLoop / deferredFlushLoop) are cleanly shut down on partial
+	// startup failures before shutdownAll takes ownership (fixes V030-P2-06).
+	defer func() {
+		if !botsOwnedByShutdown {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if slackBot != nil {
+				_ = slackBot.Shutdown(ctx)
+			}
+			if tgBot != nil {
+				_ = tgBot.Shutdown(ctx)
+			}
+		}
+	}()
+
 	hasTGToken := strings.TrimSpace(*tgToken) != ""
 	hasTGChats := strings.TrimSpace(*tgChatIDsRaw) != ""
 	if hasTGToken || hasTGChats {
@@ -336,7 +360,6 @@ func runServeContext(runCtx context.Context, args []string) error {
 		}))
 	}
 
-	var slackBot *hitl.SlackBot
 	hasSlackAny := strings.TrimSpace(*slackBotToken) != "" ||
 		strings.TrimSpace(*slackAppToken) != "" ||
 		strings.TrimSpace(*slackSigningSecret) != "" ||
@@ -615,16 +638,21 @@ func runServeContext(runCtx context.Context, args []string) error {
 		pending, active, dropped := gate.Stats()
 		auditCount, _ := auditLog.Head()
 		activeSpends := stateStore.ActiveSpendSnapshots()
-		// Aggregate single-currency spend per service across agents so
-		// wirefuse_daily_spend_minor reflects real active spend in multi-agent
-		// mode instead of reading 0 from an unused bare key (fixes V030-P2-08).
-		// Per-currency buckets (cur != "") are never summed across currencies.
-		svcTotalSpend := make(map[string]int64)
+		// Aggregate single-currency spend per service across agents using
+		// arbitrary-precision big.Int so cross-agent sums exceeding MaxInt64
+		// never wrap around to negative values (fixes V030-P2-08). Per-currency
+		// buckets (cur != "") are never summed across currencies.
+		svcTotalSpend := make(map[string]*big.Int)
 		var agentSpends []metrics.AgentSpendSnapshot
 		for key, spend := range activeSpends {
 			svcName, agentID, cur := policy.ParseLedgerKey(key)
 			if cur == "" {
-				svcTotalSpend[svcName] += spend
+				sum := svcTotalSpend[svcName]
+				if sum == nil {
+					sum = new(big.Int)
+					svcTotalSpend[svcName] = sum
+				}
+				sum.Add(sum, big.NewInt(spend))
 			}
 			if agentID != "" || cur != "" {
 				agentSpends = append(agentSpends, metrics.AgentSpendSnapshot{
@@ -654,10 +682,14 @@ func runServeContext(runCtx context.Context, args []string) error {
 					continue
 				}
 				if svc.Rules.DailyLimit != nil || svc.Rules.HasAmountRules() {
+					totalBig := svcTotalSpend[svc.Name]
+					if totalBig == nil {
+						totalBig = new(big.Int)
+					}
 					svcSpends = append(svcSpends, metrics.ServiceSpendSnapshot{
-						Service:    svc.Name,
-						SpendMinor: svcTotalSpend[svc.Name],
-						LimitMinor: svc.Rules.DailyLimit,
+						Service:       svc.Name,
+						SpendMinorBig: totalBig,
+						LimitMinor:    svc.Rules.DailyLimit,
 					})
 				}
 			}
@@ -760,6 +792,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	}()
 
 	shutdownAll := func() error {
+		botsOwnedByShutdown = true
 		shuttingDown.Store(true)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

@@ -119,10 +119,11 @@ services:
     extract:
       format: graphql
       graphql_operations: ["CreateTransfer"]
-      amount: "variables.input.amount"
+      graphql_root_fields: ["createTransfer"]
+      amount: "args.input.amount"
       amount_scale: 100
-      payee: "variables.input.recipient"
-      currency: "variables.input.currency"
+      payee: "args.input.recipient"
+      currency: "args.input.currency"
     rules:
       currency_limits:
         USD:

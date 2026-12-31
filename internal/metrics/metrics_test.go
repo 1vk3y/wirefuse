@@ -3,6 +3,8 @@ package metrics
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
@@ -187,5 +189,35 @@ func TestV030P207AndP208AgentSpendGaugeCapAndNoDefaultCollision(t *testing.T) {
 	})
 	if got := strings.Count(buf3.String(), `wirefuse_agent_daily_spend_minor{agent="",service="fx",currency="USD"}`); got != 1 {
 		t.Fatalf("V030-P2-08 REGRESSION: expected 1 deduplicated sample, got %d:\n%s", got, buf3.String())
+	}
+
+	// 3. Cross-agent service spend totals at MaxInt64-1, MaxInt64, MaxInt64+1,
+	// and 3 * 2^62 MUST emit exact non-negative decimals without int64 wraparound!
+	maxMinus1 := big.NewInt(math.MaxInt64 - 1)
+	maxExact := big.NewInt(math.MaxInt64)
+	maxPlus1 := new(big.Int).Add(big.NewInt(math.MaxInt64), big.NewInt(1))
+	threeAgents := new(big.Int).Mul(big.NewInt(3), big.NewInt(1<<62))
+	var buf4 bytes.Buffer
+	reg.WritePrometheus(&buf4, RuntimeSnapshot{
+		ServiceSpends: []ServiceSpendSnapshot{
+			{Service: "s1-max-minus-1", SpendMinorBig: maxMinus1},
+			{Service: "s2-max-exact", SpendMinorBig: maxExact},
+			{Service: "s3-max-plus-1", SpendMinorBig: maxPlus1},
+			{Service: "s4-three-agents", SpendMinorBig: threeAgents},
+		},
+	})
+	out4 := buf4.String()
+	for _, want := range []string{
+		`wirefuse_daily_spend_minor{service="s1-max-minus-1"} 9223372036854775806`,
+		`wirefuse_daily_spend_minor{service="s2-max-exact"} 9223372036854775807`,
+		`wirefuse_daily_spend_minor{service="s3-max-plus-1"} 9223372036854775808`,
+		`wirefuse_daily_spend_minor{service="s4-three-agents"} 13835058055282163712`,
+	} {
+		if !strings.Contains(out4, want) {
+			t.Fatalf("V030-P2-08 REGRESSION: missing %q in:\n%s", want, out4)
+		}
+	}
+	if strings.Contains(out4, "wirefuse_daily_spend_minor{service=\"s") && strings.Contains(out4, "} -") {
+		t.Fatalf("V030-P2-08 REGRESSION: negative service spend total emitted:\n%s", out4)
 	}
 }

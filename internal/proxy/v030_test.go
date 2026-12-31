@@ -838,10 +838,11 @@ services:
     extract:
       format: graphql
       graphql_operations: ["Transfer"]
-      amount: "variables.amount"
+      graphql_root_fields: ["transfer"]
+      amount: "args.amount"
       amount_scale: 1
-      currency: "variables.currency"
-      payee: "variables.to"
+      currency: "args.currency"
+      payee: "args.to"
     rules:
       currency_limits:
         USD:
@@ -1298,5 +1299,78 @@ services:
 	case <-closedCh:
 	case <-time.After(1 * time.Second):
 		t.Fatal("V030-P2-05 REGRESSION: retired mTLS transport idle connection was not closed after last in-flight holder released")
+	}
+}
+
+func TestV030P201ProxyPreservesExplicitEmptyQueryAndMatchesHMACWireTarget(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		gotRequestURI string
+		gotForceQuery bool
+		gotSignature  string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotRequestURI = r.RequestURI
+		gotForceQuery = r.URL.ForceQuery
+		gotSignature = r.Header.Get("X-Signature")
+		mu.Unlock()
+		rw.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(rw, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	upPort, _ := strconv.Atoi(upURL.Port())
+
+	cfg, err := policy.Parse([]byte(fmt.Sprintf(`version: 1
+secrets:
+  HMAC_K:
+    from_env: HMAC_K
+services:
+  - name: "empty-q-sign"
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/pay"
+    methods: ["POST"]
+    sign:
+      type: hmac
+      secret: "HMAC_K"
+      algorithm: sha256
+      encoding: hex
+      header: "X-Signature"
+      payload_template: "{{method}} {{request_uri}} {{path_and_query}}"
+`, upURL.Hostname(), upPort)))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	st, _ := policy.OpenState("")
+	srv := New("127.0.0.1:0", Options{
+		Engine:               policy.NewEngine(cfg, st),
+		Secrets:              secrets.NewFromMap(map[string]string{"HMAC_K": "wire-secret"}),
+		AllowPrivateUpstream: true,
+	})
+
+	// Explicit empty query "/pay?" -> ForceQuery=true, RawQuery=""
+	req := httptest.NewRequest(http.MethodPost, upstream.URL+"/pay?", strings.NewReader(`{"ok":true}`))
+	if !req.URL.ForceQuery {
+		t.Fatal("expected ForceQuery=true on /pay?")
+	}
+	rec := httptest.NewRecorder()
+	srv.handlePlainForward(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotRequestURI != "/pay?" || !gotForceQuery {
+		t.Fatalf("V030-P2-01 REGRESSION: proxy dropped explicit empty query separator: requestURI=%q forceQuery=%v", gotRequestURI, gotForceQuery)
+	}
+	mac := hmac.New(sha256.New, []byte("wire-secret"))
+	mac.Write([]byte("POST /pay? /pay?"))
+	wantSig := hex.EncodeToString(mac.Sum(nil))
+	if gotSignature != wantSig {
+		t.Fatalf("V030-P2-01 REGRESSION: proxy HMAC signature %q != want %q for wire target %q", gotSignature, wantSig, gotRequestURI)
 	}
 }

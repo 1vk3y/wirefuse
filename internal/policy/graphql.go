@@ -148,6 +148,21 @@ func extractStrictGraphQL(body []byte, query url.Values, cfg *ExtractConfig, out
 			return nil, fmt.Errorf("%w: operation %q is not in graphql_operations allowlist", ErrGraphQLOperationDenied, selected.name)
 		}
 	}
+	// Guard against GraphQL aliased batch-mutation smuggling, root fragment hiding,
+	// and inline-literal/variable-default smuggling BEFORE root-field matching so
+	// batched/fragment mutations report the specific GRAPHQL_BATCH_MUTATION_DENIED
+	// reason code (V030-P1-05).
+	if selected.opType == "mutation" && (cfg.Amount != "" || cfg.Payee != "" || len(cfg.GraphQLOperations) > 0 || len(cfg.GraphQLRootFields) > 0) {
+		if selected.hasRootFragment {
+			return nil, fmt.Errorf("%w: root-level fragment spread in mutation %q", ErrGraphQLBatchDenied, selected.name)
+		}
+		if selected.rootFieldCount != 1 {
+			return nil, fmt.Errorf("%w: mutation %q has %d root selection fields (expected exactly 1)", ErrGraphQLBatchDenied, selected.name, selected.rootFieldCount)
+		}
+		if (cfg.Amount != "" || cfg.Payee != "") && selected.hasInlineLiteral {
+			return nil, fmt.Errorf("%w: mutation %q contains inline string/number literal in arguments or variable defaults", ErrGraphQLInlineLiteralDenied, selected.name)
+		}
+	}
 	if len(cfg.GraphQLRootFields) > 0 {
 		if selected.rootFieldCount != 1 || selected.rootFieldName == "" {
 			return nil, fmt.Errorf("%w: root field allowlist requires exactly 1 root selection field", ErrGraphQLOperationDenied)
@@ -161,20 +176,6 @@ func extractStrictGraphQL(body []byte, query url.Values, cfg *ExtractConfig, out
 		}
 		if !allowed {
 			return nil, fmt.Errorf("%w: root field %q is not in graphql_root_fields allowlist", ErrGraphQLOperationDenied, selected.rootFieldName)
-		}
-	}
-
-	// Guard against GraphQL aliased batch-mutation smuggling, root fragment hiding,
-	// inline-literal/variable-default smuggling, and unbound variable paths (V030-P1-05).
-	if selected.opType == "mutation" && (cfg.Amount != "" || cfg.Payee != "" || len(cfg.GraphQLOperations) > 0 || len(cfg.GraphQLRootFields) > 0) {
-		if selected.hasRootFragment {
-			return nil, fmt.Errorf("%w: root-level fragment spread in mutation %q", ErrGraphQLBatchDenied, selected.name)
-		}
-		if selected.rootFieldCount != 1 {
-			return nil, fmt.Errorf("%w: mutation %q has %d root selection fields (expected exactly 1)", ErrGraphQLBatchDenied, selected.name, selected.rootFieldCount)
-		}
-		if (cfg.Amount != "" || cfg.Payee != "") && selected.hasInlineLiteral {
-			return nil, fmt.Errorf("%w: mutation %q contains inline string/number literal in arguments or variable defaults", ErrGraphQLInlineLiteralDenied, selected.name)
 		}
 	}
 
@@ -228,50 +229,37 @@ func extractStrictGraphQL(body []byte, query url.Values, cfg *ExtractConfig, out
 }
 
 // resolveGraphQLExtractValue resolves a configured GraphQL extraction path
-// against the parsed root mutation argument contract (V030-P1-05):
-//   - "args.<argPath>": maps the GraphQL root-field argument (or nested input
-//     object field) directly to its bound $var, verifies $var is declared by
-//     the operation, and resolves variables.<var>[.<subpath>]. This survives
-//     client codegen variable renaming ($input -> $v0) and input-object
-//     refactoring ({ amount: $a } <-> $input) while failing closed on schema
-//     drift or decoy variables.
-//   - "variables.<var>[.<subpath>]": resolves directly from JSON variables and
-//     verifies on mutations that $<var> is both declared by the operation and
-//     bound in the root field's parsed arguments.
+// strictly via the parsed root-field argument contract "args.<argPath>"
+// (V030-P1-05): maps the GraphQL root-field argument (or nested input-object
+// field) directly to its bound $var, verifies $var is declared by the
+// operation, and resolves variables.<var>[.<subpath>]. This survives client
+// codegen variable renaming ($input -> $v0) and input-object refactoring
+// ({ amount: $a } <-> $input), prevents historical/prior argument role drift,
+// and fails closed on schema drift, decoy variables, or non-args.* paths.
 func resolveGraphQLExtractValue(root map[string]any, fieldLabel, extractPath string, op *gqlOperation, requireArgBinding bool) (any, bool, error) {
-	if strings.HasPrefix(extractPath, "args.") {
-		argPath := strings.TrimPrefix(extractPath, "args.")
-		if argPath == "" {
-			return nil, false, fmt.Errorf("%w: %s path %q has empty argument path", ErrGraphQLVariableUnbound, fieldLabel, extractPath)
-		}
-		varName, remainder, found := resolveArgBinding(op.argBindings, argPath)
-		if !found {
-			if op.opType == "mutation" && requireArgBinding {
-				return nil, false, fmt.Errorf("%w: %s argument %q is not bound to a variable in root mutation field %q", ErrGraphQLVariableUnbound, fieldLabel, argPath, op.rootFieldName)
-			}
-			return nil, false, nil
-		}
-		if _, decl := op.declaredVars[varName]; !decl {
-			return nil, false, fmt.Errorf("%w: %s argument %q references undeclared variable $%s in %s %q", ErrGraphQLVariableUnbound, fieldLabel, argPath, varName, op.opType, op.name)
-		}
-		jsonPath := "variables." + varName
-		if remainder != "" {
-			jsonPath += "." + remainder
-		}
-		rawVal, ok := resolveJSONPath(root, jsonPath)
-		return rawVal, ok, nil
+	if !strings.HasPrefix(extractPath, "args.") {
+		return nil, false, fmt.Errorf("%w: %s path %q must use schema-bound 'args.<arg_path>' instead of client-controlled 'variables.*'", ErrGraphQLVariableUnbound, fieldLabel, extractPath)
 	}
-
-	rawVal, ok := resolveJSONPath(root, extractPath)
-	if !ok || rawVal == nil {
+	argPath := strings.TrimPrefix(extractPath, "args.")
+	if argPath == "" || strings.HasSuffix(argPath, ".") {
+		return nil, false, fmt.Errorf("%w: %s path %q has invalid argument path", ErrGraphQLVariableUnbound, fieldLabel, extractPath)
+	}
+	varName, remainder, found := resolveArgBinding(op.argBindings, argPath)
+	if !found {
+		if op.opType == "mutation" && requireArgBinding {
+			return nil, false, fmt.Errorf("%w: %s argument %q is not bound to a variable in root mutation field %q", ErrGraphQLVariableUnbound, fieldLabel, argPath, op.rootFieldName)
+		}
 		return nil, false, nil
 	}
-	if op.opType == "mutation" {
-		if err := verifyGraphQLVarBinding(fieldLabel, extractPath, op); err != nil {
-			return nil, false, err
-		}
+	if _, decl := op.declaredVars[varName]; !decl {
+		return nil, false, fmt.Errorf("%w: %s argument %q references undeclared variable $%s in %s %q", ErrGraphQLVariableUnbound, fieldLabel, argPath, varName, op.opType, op.name)
 	}
-	return rawVal, true, nil
+	jsonPath := "variables." + varName
+	if remainder != "" {
+		jsonPath += "." + remainder
+	}
+	rawVal, ok := resolveJSONPath(root, jsonPath)
+	return rawVal, ok, nil
 }
 
 // resolveArgBinding finds the exact or longest dotted-prefix match for argPath
@@ -298,31 +286,6 @@ func resolveArgBinding(bindings map[string]string, argPath string) (varName, rem
 		}
 		cur = prefix
 	}
-}
-
-// verifyGraphQLVarBinding verifies that a configured variables.<rootVar>[...]
-// path corresponds to a variable that is BOTH declared in the selected
-// mutation's variable definitions AND referenced in the mutation's root field
-// arguments (closes V030-P1-05 client-drift & decoy-variable desync).
-func verifyGraphQLVarBinding(fieldLabel, extractPath string, op *gqlOperation) error {
-	if !strings.HasPrefix(extractPath, "variables.") {
-		return fmt.Errorf("%w: %s path %q must start with 'variables.' or 'args.'", ErrGraphQLVariableUnbound, fieldLabel, extractPath)
-	}
-	rest := strings.TrimPrefix(extractPath, "variables.")
-	rootVar := rest
-	if dot := strings.IndexByte(rest, '.'); dot >= 0 {
-		rootVar = rest[:dot]
-	}
-	if rootVar == "" {
-		return fmt.Errorf("%w: %s path %q has empty variable name", ErrGraphQLVariableUnbound, fieldLabel, extractPath)
-	}
-	if _, decl := op.declaredVars[rootVar]; !decl {
-		return fmt.Errorf("%w: %s variable $%s is not declared by mutation %q", ErrGraphQLVariableUnbound, fieldLabel, rootVar, op.name)
-	}
-	if _, ref := op.referencedVars[rootVar]; !ref {
-		return fmt.Errorf("%w: %s variable $%s is not passed to root mutation field %q", ErrGraphQLVariableUnbound, fieldLabel, rootVar, op.rootFieldName)
-	}
-	return nil
 }
 
 func lexGraphQL(src string) ([]gqlToken, error) {

@@ -1,6 +1,7 @@
 package signing
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -278,6 +279,7 @@ func TestV030P201HMACPathAndRequestURIEncodingMatchesWire(t *testing.T) {
 		{"space", "https://api.example.com/v1/pay%20now?a=1"},
 		{"utf8_chinese", "https://api.example.com/v1/%E8%BD%AC%E8%B4%A6?a=1"},
 		{"escaped_question", "https://api.example.com/v1/item%3F1?a=1"},
+		{"explicit_empty_query", "https://api.example.com/r?"},
 	}
 
 	for _, tc := range cases {
@@ -298,8 +300,20 @@ func TestV030P201HMACPathAndRequestURIEncodingMatchesWire(t *testing.T) {
 			if _, err := SignRequest(req, []byte(`{"ok":true}`), cfg, store, now); err != nil {
 				t.Fatalf("SignRequest: %v", err)
 			}
-			// Verify wire request-line target matches req.URL.RequestURI()!
-			wireTarget := req.URL.RequestURI()
+			// Verify against the actual serialized HTTP/1.1 request line written by http.Request.Write!
+			var wireBuf bytes.Buffer
+			if err := req.Write(&wireBuf); err != nil {
+				t.Fatalf("req.Write: %v", err)
+			}
+			reqLine := strings.SplitN(wireBuf.String(), "\r\n", 2)[0]
+			parts := strings.Split(reqLine, " ")
+			if len(parts) < 3 {
+				t.Fatalf("unexpected request line: %q", reqLine)
+			}
+			wireTarget := parts[1]
+			if wireTarget != req.URL.RequestURI() {
+				t.Fatalf("wire target %q != req.URL.RequestURI() %q", wireTarget, req.URL.RequestURI())
+			}
 			wantPayload := "POST " + wireTarget + " " + req.URL.EscapedPath() + " " + wireTarget
 			mac := hmac.New(sha256.New, []byte("wire-secret"))
 			mac.Write([]byte(wantPayload))
@@ -308,6 +322,29 @@ func TestV030P201HMACPathAndRequestURIEncodingMatchesWire(t *testing.T) {
 				t.Fatalf("V030-P2-01 REGRESSION (%s): sig=%q want=%q (wireTarget=%q)", tc.name, got, wantSig, wireTarget)
 			}
 		})
+	}
+
+	// Trailing query_param signing on explicit empty query (/r?) MUST NOT produce "/r??signature=..."!
+	reqQ, _ := http.NewRequest(http.MethodPost, "https://api.example.com/r?", nil)
+	reqQ.Host = "api.example.com"
+	cfgQ := &policy.SignConfig{
+		Type:            "hmac",
+		Secret:          "K",
+		Algorithm:       "sha256",
+		Encoding:        "hex",
+		QueryParam:      "signature",
+		PayloadTemplate: "{{request_uri}}",
+	}
+	if _, err := SignRequest(reqQ, nil, cfgQ, store, now); err != nil {
+		t.Fatalf("SignRequest query_param on /r?: %v", err)
+	}
+	var qBuf bytes.Buffer
+	if err := reqQ.Write(&qBuf); err != nil {
+		t.Fatalf("reqQ.Write: %v", err)
+	}
+	qLine := strings.SplitN(qBuf.String(), "\r\n", 2)[0]
+	if strings.Contains(qLine, "??") || !strings.HasPrefix(qLine, "POST /r?signature=") {
+		t.Fatalf("V030-P2-01 REGRESSION: query_param on /r? produced malformed request line %q", qLine)
 	}
 }
 

@@ -57,6 +57,11 @@ services:
       currency: "asset"
       currency_default: "USDC"
     rules:
+      allowed_currencies: ["USDC", "USDT"]
+      base_currency: "USD"
+      fx_rates_to_base:
+        USDC: "1"
+        USDT: "1"
       payee_denylist:
         - "0xdead*"
       payee_allowlist:

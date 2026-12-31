@@ -27,6 +27,7 @@ services:
       payee: "to"
       currency: "currency"
     rules:
+      allowed_currencies: ["USD"]
       payee_denylist:
         - "attacker_*"
         - "sanctioned_*"

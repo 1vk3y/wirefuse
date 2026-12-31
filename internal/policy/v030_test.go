@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -305,6 +306,7 @@ services:
       amount_scale: 100
       currency: "currency"
     rules:
+      allowed_currencies: ["USD"]
       daily_limit: 15000
 `))
 	if err != nil {
@@ -431,13 +433,15 @@ services:
     extract:
       format: graphql
       graphql_operations: ["TransferFunds", "GetBalance"]
-      amount: "variables.input.amount"
+      graphql_root_fields: ["transfer", "balance"]
+      amount: "args.input.amount"
       amount_scale: 100
-      payee: "variables.input.to"
-      currency: "variables.input.currency"
+      payee: "args.input.to"
+      currency: "args.input.currency"
       currency_default: "USD"
       require_amount: false
     rules:
+      allowed_currencies: ["USD"]
       payee_denylist: ["attacker_*"]
       auto_allow_max: 10000
       hard_deny_above: 100000
@@ -665,8 +669,15 @@ services:
 }
 
 func TestV030P103MultiCurrencySharedLimitRejectedAndSingleAllowCurTracked(t *testing.T) {
-	// 1. Multiple allowed_currencies + shared daily_limit WITHOUT currency_limits/FX MUST fail Parse!
-	if _, err := Parse([]byte(`version: 1
+	// 1. Multiple allowed_currencies, omitted allowed_currencies, or empty allowed_currencies
+	// with dynamic extract.currency + numeric amount rules MUST fail Parse for both JSON and Form!
+	rejectDocs := []struct {
+		name string
+		doc  string
+	}{
+		{
+			name: "multi_allowed_json",
+			doc: `version: 1
 services:
   - name: "mixed"
     host: "api.bank.example.com"
@@ -677,12 +688,82 @@ services:
       currency: "currency"
     rules:
       allowed_currencies: ["USD", "EUR"]
-      daily_limit: 100
-`)); err == nil {
-		t.Fatal("V030-P1-03 REGRESSION: multiple allowed_currencies with shared daily_limit passed Parse")
+      daily_limit: 100`,
+		},
+		{
+			name: "omitted_allowed_json_with_default",
+			doc: `version: 1
+services:
+  - name: "fee"
+    host: "api.bank.example.com"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      currency: "currency"
+      currency_default: "USD"
+    rules:
+      daily_limit: 100`,
+		},
+		{
+			name: "empty_allowed_form_with_default",
+			doc: `version: 1
+services:
+  - name: "fee-form"
+    host: "api.stripe.com"
+    methods: ["POST"]
+    extract:
+      format: form
+      amount: "amount"
+      currency: "currency"
+      currency_default: "USD"
+    rules:
+      allowed_currencies: []
+      daily_limit: 100`,
+		},
+	}
+	for _, tc := range rejectDocs {
+		if _, err := Parse([]byte(tc.doc)); err == nil {
+			t.Fatalf("V030-P1-03 REGRESSION (%s): dynamic currency without accounting mode passed Parse", tc.name)
+		}
 	}
 
-	// 2. Single allowed_currencies ["USD"] -> ["EUR"] reload with active USD spend MUST fail closed!
+	// 1b. Fixed currency_default WITHOUT dynamic extract.currency remains valid,
+	// and changing currency_default USD->EUR fails closed on reload/restart!
+	makeFixedDefault := func(cur string) *Config {
+		c, err := Parse([]byte(`version: 1
+services:
+  - name: "fixed-refunds"
+    host: "api.stripe.com"
+    port: 443
+    path_prefix: "/v1/refunds"
+    methods: ["POST"]
+    extract:
+      format: form
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "` + cur + `"
+    rules:
+      daily_limit: 100
+`))
+		if err != nil {
+			t.Fatalf("Parse fixed default %s: %v", cur, err)
+		}
+		return c
+	}
+	fixedUSD := makeFixedDefault("USD")
+	fixedEUR := makeFixedDefault("EUR")
+	stFixed, _ := OpenState("")
+	_ = stFixed.BindEnforcedSpecs(EnforcedLedgerSpecs(fixedUSD))
+	if r := NewEngine(fixedUSD, stFixed).EvaluateRequest(EvalInput{RequestID: "f1", Method: "POST", Host: "api.stripe.com", Port: 443, UseTLS: true, Path: "/v1/refunds", Body: []byte("amount=40")}); r.Decision != DecisionAllow {
+		t.Fatalf("fixed default USD expected ALLOW: %+v", r)
+	}
+	if err := CheckReloadLedgerCompatibility(fixedUSD, fixedEUR, stFixed); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("changing fixed currency_default USD->EUR must fail closed, got %v", err)
+	}
+
+	// 2. Single allowed_currencies ["USD"] -> ["EUR"] reload with active USD spend MUST fail closed,
+	// and non-USD requests MUST be denied (never mixed into the USD bucket)!
 	makeSingle := func(cur string) *Config {
 		c, err := Parse([]byte(`version: 1
 services:
@@ -710,11 +791,77 @@ services:
 	st, _ := OpenState("")
 	_ = st.BindEnforcedSpecs(EnforcedLedgerSpecs(cfgUSD))
 	eng := NewEngine(cfgUSD, st)
-	if r := eng.EvaluateRequest(EvalInput{RequestID: "u1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":80,"currency":"USD"}`)}); r.Decision != DecisionAllow {
-		t.Fatalf("USD 80: %+v", r)
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u1", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":40,"currency":"USD"}`)}); r.Decision != DecisionAllow {
+		t.Fatalf("USD 40: %+v", r)
+	}
+	if r := eng.EvaluateRequest(EvalInput{RequestID: "u2", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(`{"amount":50,"currency":"EUR"}`)}); r.Decision != DecisionDeny || r.ReasonCode != "CURRENCY_DENIED" {
+		t.Fatalf("V030-P1-03 REGRESSION: EUR request on USD-only service was not denied: %+v", r)
 	}
 	if err := CheckReloadLedgerCompatibility(cfgUSD, cfgEUR, st); !errors.Is(err, ErrIncompatibleLedgerUnit) {
 		t.Fatalf("V030-P1-03 REGRESSION: changing single allowed_currencies USD->EUR bypassed unit check: %v", err)
+	}
+
+	// 3. Verbatim repository Stripe template (examples/policies/stripe.yaml):
+	// 40 USD + 50 EUR Form transfers MUST NEVER sum to a mixed 90 ledger entry!
+	stripeCfg, err := LoadFile(filepath.Join("..", "..", "examples", "policies", "stripe.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFile examples/policies/stripe.yaml: %v", err)
+	}
+	stripeStatePath := filepath.Join(t.TempDir(), "stripe-state.json")
+	stripeSt, err := OpenState(stripeStatePath)
+	if err != nil {
+		t.Fatalf("OpenState stripe: %v", err)
+	}
+	if err := stripeSt.BindEnforcedSpecs(EnforcedLedgerSpecs(stripeCfg)); err != nil {
+		t.Fatalf("BindEnforcedSpecs stripe: %v", err)
+	}
+	stripeEng := NewEngine(stripeCfg, stripeSt)
+	rUSD := stripeEng.EvaluateRequest(EvalInput{
+		RequestID: "st-1", Method: "POST", Host: "api.stripe.com", Port: 443, UseTLS: true,
+		Path: "/v1/transfers", Body: []byte("amount=40&currency=USD&destination=acct_trusted_1"),
+	})
+	if rUSD.Decision != DecisionAllow || rUSD.SpendReserveID == "" {
+		t.Fatalf("Stripe USD 40 expected ALLOW: %+v", rUSD)
+	}
+	_ = stripeSt.MarkDispatched(rUSD.LedgerKey, rUSD.SpendReserveID)
+	_ = stripeSt.MarkCommitted(rUSD.LedgerKey, rUSD.SpendReserveID)
+
+	rEUR := stripeEng.EvaluateRequest(EvalInput{
+		RequestID: "st-2", Method: "POST", Host: "api.stripe.com", Port: 443, UseTLS: true,
+		Path: "/v1/transfers", Body: []byte("amount=50&currency=EUR&destination=acct_trusted_1"),
+	})
+	if rEUR.Decision != DecisionDeny || rEUR.ReasonCode != "CURRENCY_DENIED" {
+		t.Fatalf("V030-P1-03 REGRESSION: unmodified stripe.yaml allowed EUR into USD bucket: %+v", rEUR)
+	}
+	_ = stripeSt.Close()
+
+	reopenedStripe, err := OpenState(stripeStatePath)
+	if err != nil {
+		t.Fatalf("reopen stripe state: %v", err)
+	}
+	defer func() { _ = reopenedStripe.Close() }()
+	if err := reopenedStripe.BindEnforcedSpecs(EnforcedLedgerSpecs(stripeCfg)); err != nil {
+		t.Fatalf("rebind stripe state: %v", err)
+	}
+	if got := reopenedStripe.DailySpendSnapshot("stripe-transfers-create"); got != 40 {
+		t.Fatalf("V030-P1-03 REGRESSION: stripe-transfers-create spend=%d, want 40 (never mixed 90)", got)
+	}
+
+	// 4. Upgrading an older v0.2.0 state entry tagged without "|allowcur=USD" MUST
+	// fail closed rather than silently re-interpreting potentially mixed history as USD!
+	oldStatePath := filepath.Join(t.TempDir(), "v020-mixed.json")
+	now := time.Now().UnixNano()
+	oldJSON := fmt.Sprintf(`{"version":2,"spends":{"stripe-transfers-create":[{"id":"old1","status":"committed","ts":%d,"committed_at":%d,"amount_minor":90,"unit":"fmt=form|amt=amount|scale=1|cur=currency|curdef=USD"}]}}`, now, now)
+	if err := os.WriteFile(oldStatePath, []byte(oldJSON), 0o600); err != nil {
+		t.Fatalf("write old v0.2.0 state: %v", err)
+	}
+	oldSt, err := OpenState(oldStatePath)
+	if err != nil {
+		t.Fatalf("OpenState old v0.2.0: %v", err)
+	}
+	defer func() { _ = oldSt.Close() }()
+	if err := oldSt.BindEnforcedSpecs(EnforcedLedgerSpecs(stripeCfg)); !errors.Is(err, ErrIncompatibleLedgerUnit) {
+		t.Fatalf("V030-P1-03 REGRESSION: legacy v0.2.0 dynamic-currency unit without allowcur must fail closed on startup, got %v", err)
 	}
 }
 
@@ -786,6 +933,35 @@ func TestV030P104MixedMigrationPreflightZeroSideEffects(t *testing.T) {
 }
 
 func TestV030P105AndP209GraphQLVariableBindingDirectivesAndVariablesObject(t *testing.T) {
+	// Reject legacy client-variable-name GraphQL extraction (variables.*) AND missing graphql_root_fields (V030-P1-05)!
+	if _, err := Parse([]byte(`version: 1
+services:
+  - name: "legacy-vars-gql"
+    host: "api.bank.example.com"
+    methods: ["POST"]
+    extract:
+      format: graphql
+      graphql_root_fields: ["transfer"]
+      amount: "variables.input.amount"
+    rules:
+      auto_allow_max: 100
+`)); err == nil {
+		t.Fatal("V030-P1-05 REGRESSION: GraphQL extract.amount='variables.*' must be rejected in favor of schema-bound 'args.*'")
+	}
+	if _, err := Parse([]byte(`version: 1
+services:
+  - name: "missing-root-field-gql"
+    host: "api.bank.example.com"
+    methods: ["POST"]
+    extract:
+      format: graphql
+      amount: "args.input.amount"
+    rules:
+      auto_allow_max: 100
+`)); err == nil {
+		t.Fatal("V030-P1-05 REGRESSION: financially-inspected GraphQL policy without graphql_root_fields must fail Parse")
+	}
+
 	cfg, err := Parse([]byte(`version: 1
 services:
   - name: "gql-strict"
@@ -797,12 +973,13 @@ services:
       format: graphql
       graphql_operations: ["TransferFunds"]
       graphql_root_fields: ["transfer"]
-      amount: "variables.input.amount"
+      amount: "args.input.amount"
       amount_scale: 100
-      payee: "variables.input.to"
-      currency: "variables.input.currency"
+      payee: "args.input.to"
+      currency: "args.input.currency"
       currency_default: "USD"
     rules:
+      allowed_currencies: ["USD"]
       auto_allow_max: 10000
       hard_deny_above: 100000
   - name: "gql-ro"
@@ -826,10 +1003,10 @@ services:
 		t.Fatalf("V030-P2-09 REGRESSION: variable directive with string arg rejected valid mutation: %+v", r)
 	}
 
-	// 2. Unbound decoy variable ($other passed to transfer while variables.input holds decoy 50) -> GRAPHQL_VARIABLE_UNBOUND (V030-P1-05)!
-	unbound := `{"operationName":"TransferFunds","query":"mutation TransferFunds($input: TransferInput!, $other: TransferInput!) { transfer(input: $other) { id } }","variables":{"input":{"amount":50,"to":"vendor_ok"},"other":{"amount":9999999,"to":"attacker"}}}`
+	// 2. Unbound argument path (transfer takes $other under renamed arg payload instead of input) -> GRAPHQL_VARIABLE_UNBOUND (V030-P1-05)!
+	unbound := `{"operationName":"TransferFunds","query":"mutation TransferFunds($input: TransferInput!, $other: TransferInput!) { transfer(payload: $other) { id } }","variables":{"input":{"amount":50,"to":"vendor_ok"},"other":{"amount":9999999,"to":"attacker"}}}`
 	if r := eng.EvaluateRequest(EvalInput{RequestID: "d2", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(unbound)}); r.Decision != DecisionDeny || r.ReasonCode != "GRAPHQL_VARIABLE_UNBOUND" {
-		t.Fatalf("V030-P1-05 REGRESSION: unbound decoy variable was not rejected: %+v", r)
+		t.Fatalf("V030-P1-05 REGRESSION: unbound argument path was not rejected: %+v", r)
 	}
 
 	// 3. Aliased wrong root field (transfer: drainAll(...)) rejected by graphql_root_fields!
@@ -873,6 +1050,7 @@ services:
       currency: "args.input.currency"
       currency_default: "USD"
     rules:
+      allowed_currencies: ["USD"]
       auto_allow_max: 10000
       hard_deny_above: 100000
       payee_denylist: ["attacker_*"]
@@ -901,6 +1079,16 @@ services:
 		t.Fatalf("client v3 expanded input object expected ALLOW: %+v", r)
 	}
 
+	// Client v4 (paired prior + current objects, aliased root field):
+	// historical variable $input moved to `prior: $input` (27, "prior") while
+	// current business payload is `input: $current` (31, "sample"). args.input.*
+	// MUST deterministically inspect (3100 minor, "sample") from the current input object!
+	v4Dual := `{"operationName":"PayV4","query":"mutation PayV4($input: TransferInput!, $current: TransferInput!) { aliased: transfer(prior: $input, input: $current) { id } }","variables":{"input":{"amount":27,"to":"prior","currency":"USD"},"current":{"amount":31,"to":"sample","currency":"USD"}}}`
+	r4 := eng.EvaluateRequest(EvalInput{RequestID: "u4-dual", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(v4Dual)})
+	if r4.Decision != DecisionAllow || r4.Intent == nil || r4.Intent.AmountMinor == nil || *r4.Intent.AmountMinor != 3100 || r4.Intent.Payee != "sample" {
+		t.Fatalf("V030-P1-05 REGRESSION: dual prior+current mutation did not bind to current input (3100, sample): %+v", r4)
+	}
+
 	// Decoy variable in memo:$decoy while real input.amount=$real (9999 > hard_deny_above) -> HARD_AMOUNT_LIMIT_EXCEEDED!
 	decoy := `{"operationName":"PayDecoy","query":"mutation PayDecoy($decoy: Int!, $real: Int!, $p: String!) { transfer(memo: $decoy, input: { amount: $real, to: $p }) { id } }","variables":{"decoy":10,"real":9999,"p":"vendor_1"}}`
 	if r := eng.EvaluateRequest(EvalInput{RequestID: "u4", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(decoy)}); r.Decision != DecisionDeny || r.ReasonCode != "HARD_AMOUNT_LIMIT_EXCEEDED" {
@@ -911,6 +1099,24 @@ services:
 	drift := `{"operationName":"PayDrift","query":"mutation PayDrift($a: Int!, $p: String!) { transfer(input: { valueMinor: $a, to: $p }) { id } }","variables":{"a":50,"p":"vendor_1"}}`
 	if r := eng.EvaluateRequest(EvalInput{RequestID: "u5", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/graphql", Body: []byte(drift)}); r.Decision != DecisionDeny || r.ReasonCode != "GRAPHQL_VARIABLE_UNBOUND" {
 		t.Fatalf("V030-P1-05 REGRESSION: schema drift did not fail closed with GRAPHQL_VARIABLE_UNBOUND: %+v", r)
+	}
+
+	// Verify repository multi-agent-gateway.yaml GraphQL service pins graphql_root_fields & args.*!
+	gwCfg, err := LoadFile(filepath.Join("..", "..", "examples", "policies", "multi-agent-gateway.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFile multi-agent-gateway.yaml: %v", err)
+	}
+	foundGQL := false
+	for _, svc := range gwCfg.Services {
+		if svc.Name == "treasury-graphql" {
+			foundGQL = true
+			if len(svc.Extract.GraphQLRootFields) == 0 || !strings.HasPrefix(svc.Extract.Amount, "args.") || !strings.HasPrefix(svc.Extract.Payee, "args.") {
+				t.Fatalf("multi-agent-gateway.yaml treasury-graphql must pin graphql_root_fields and args.*: %+v", svc.Extract)
+			}
+		}
+	}
+	if !foundGQL {
+		t.Fatal("treasury-graphql not found in examples/policies/multi-agent-gateway.yaml")
 	}
 }
 

@@ -115,6 +115,9 @@ services:
       currency_default: "USD"
       payee: "destination"
     rules:
+      # Pin a single currency for this ledger bucket (switch to currency_limits
+      # or base_currency + fx_rates_to_base for multi-currency Stripe accounts).
+      allowed_currencies: ["USD"]
       payee_allowlist:
         - "acct_trusted_*"
       unlisted_payee_action: escalate
@@ -142,6 +145,7 @@ services:
       currency_default: "USD"
       payee: "destination"
     rules:
+      allowed_currencies: ["USD"]
       always_escalate: true
       hard_deny_above: 2500000   # > $25,000.00 hard stop
       daily_limit: 2500000       # Rolling 24h cap: $25,000.00

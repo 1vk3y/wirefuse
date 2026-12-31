@@ -284,7 +284,7 @@ func (tx *txContext) enforceHITL() bool {
 	}
 
 	waitStart := time.Now()
-	outcome := tx.srv.gate.Authorize(tx.r.Context(), hitl.Request{
+	hitlReq := hitl.Request{
 		RequestID:     tx.requestID,
 		AgentID:       tx.agentID,
 		Service:       tx.svcName,
@@ -300,7 +300,13 @@ func (tx *txContext) enforceHITL() bool {
 		ApprovalID:    strings.TrimSpace(tx.r.Header.Get(hitl.ApprovalHeader)),
 		Mode:          snapMode,
 		TTL:           snapTTL,
-	})
+	}
+	if tx.eval.FXRate != "" {
+		hitlReq.LedgerAmountMinor = tx.eval.LedgerAmountMinor
+		hitlReq.LedgerCurrency = tx.eval.LedgerCurrency
+		hitlReq.FXRate = tx.eval.FXRate
+	}
+	outcome := tx.srv.gate.Authorize(tx.r.Context(), hitlReq)
 	tx.srv.metrics.ObserveApprovalWait(time.Since(waitStart))
 	tx.approvalID = outcome.Ticket.ID
 
@@ -380,11 +386,14 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 		scheme = "https"
 	}
 	// Never forward unvalidated RawPath; emit strictly validated canonical path.
+	// Preserve ForceQuery so explicit trailing '?' is forwarded transparently
+	// unless query injection rewrites RawQuery (aligns with V030-P2-01).
 	outURL := &url.URL{
-		Scheme:   scheme,
-		Host:     tx.target,
-		Path:     tx.reqPath,
-		RawQuery: tx.r.URL.RawQuery,
+		Scheme:     scheme,
+		Host:       tx.target,
+		Path:       tx.reqPath,
+		ForceQuery: tx.r.URL.ForceQuery,
+		RawQuery:   tx.r.URL.RawQuery,
 	}
 
 	// Forward the exact canonicalized body inspected by the policy engine so
@@ -416,6 +425,7 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 				q.Set(k, val)
 			}
 			outURL.RawQuery = q.Encode()
+			outURL.ForceQuery = false
 		}
 		// Never perform raw string template replacement over content-encoded
 		// (e.g. gzip/deflate) payloads; treat encoded request bodies as opaque

@@ -738,7 +738,8 @@ func (s *StateStore) ValidateNoActiveLegacyUnits() error {
 }
 
 // CheckSpecsCompatibility validates all active persisted spend and velocity
-// keys against specs in a single O(K) pass (V030-P0-01, V030-P1-02, V030-P2-10).
+// keys against specs after sorting keys in a single linear pass (O(K log K + E),
+// eliminating O(S * K) rescans; V030-P0-01, V030-P1-02, V030-P2-10).
 func (s *StateStore) CheckSpecsCompatibility(specs map[string]ServiceLedgerSpec, legacyKnownUnits map[string]string) error {
 	if s == nil {
 		return nil
@@ -749,8 +750,8 @@ func (s *StateStore) CheckSpecsCompatibility(specs map[string]ServiceLedgerSpec,
 }
 
 // validateSpecsAgainstStateLocked validates every active spend entry and
-// velocity window against specs in a single O(K) pass over persisted keys
-// (eliminating the O(S * K) nested scan, V030-P2-10).
+// velocity window against specs in a single linear pass over sorted keys
+// (O(K log K + E), eliminating O(S * K) repeated ledger scans; V030-P2-10).
 func validateSpecsAgainstStateLocked(
 	spends map[string][]spendEntry,
 	reqs map[string][]int64,
@@ -836,9 +837,10 @@ func validateSpecsAgainstStateLocked(
 }
 
 // BindEnforcedSpecs atomically validates all active spend and velocity buckets
-// against specs in a single O(K) pass and pins those specs as authoritative
-// inside StateStore so stale in-flight requests from prior snapshots cannot
-// write conflicting modes, scopes, or units (V030-P0-01, V030-P1-02, V030-P2-10).
+// against specs in a single sorted pass (O(K log K + E)) and pins those specs
+// as authoritative inside StateStore so stale in-flight requests from prior
+// snapshots cannot write conflicting modes, scopes, or units (V030-P0-01,
+// V030-P1-02, V030-P2-10).
 func (s *StateStore) BindEnforcedSpecs(specs map[string]ServiceLedgerSpec) error {
 	return s.bindEnforcedSpecs(specs, true)
 }

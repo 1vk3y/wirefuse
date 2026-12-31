@@ -93,6 +93,7 @@ func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, sto
 			q.Set(cfg.TimestampQueryParam, tsStr)
 		}
 		req.URL.RawQuery = q.Encode()
+		req.URL.ForceQuery = false
 	}
 
 	nonceStr := ""
@@ -117,7 +118,7 @@ func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, sto
 	}
 	rawQuery := req.URL.RawQuery
 	requestURI := escapedPath
-	if rawQuery != "" {
+	if req.URL.ForceQuery || rawQuery != "" {
 		requestURI = escapedPath + "?" + rawQuery
 	}
 	host := req.Host
@@ -179,6 +180,7 @@ func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, sto
 		// Append signature at the END of the exact signed query string (required
 		// by Binance/Bybit-style exchange verifiers that strip trailing &signature=).
 		pair := url.QueryEscape(cfg.QueryParam) + "=" + url.QueryEscape(sig)
+		req.URL.ForceQuery = false
 		if rawQuery == "" {
 			req.URL.RawQuery = pair
 		} else {

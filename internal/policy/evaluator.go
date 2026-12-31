@@ -691,7 +691,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		}
 	}
 
-	attachLedgerMeta := func(res *EvalResult) *EvalResult {
+	withLedgerMeta := func(res *EvalResult) *EvalResult {
 		if res.LedgerKey == "" {
 			res.LedgerKey = spendLedgerKey
 		}
@@ -705,12 +705,15 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		if res.FXRate == "" && fxRateUsed != "" {
 			res.FXRate = fxRateUsed
 		}
-		return finalize(res)
+		return res
+	}
+	attachLedgerMeta := func(res *EvalResult) *EvalResult {
+		return finalize(withLedgerMeta(res))
 	}
 
 	// 1. Payee denylist (hard deny, overrides everything)
 	if len(rules.PayeeDenylist) > 0 && intent.Payee != "" && matchesAnyGlob(intent.Payee, rules.PayeeDenylist) {
-		return finalize(&EvalResult{
+		return attachLedgerMeta(&EvalResult{
 			Decision:       DecisionDeny,
 			ReasonCode:     "PAYEE_DENIED",
 			Message:        fmt.Sprintf("payee %q matches denylist for service %q", intent.Payee, svc.Name),
@@ -723,7 +726,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	// 2. Hard amount ceiling (cannot even be overridden by HITL)
 	if effHardDeny != nil && effAmountMinor != nil && *effAmountMinor > *effHardDeny {
 		scale, minorDigits := extractDisplaySpec(svc.Extract)
-		return finalize(&EvalResult{
+		return attachLedgerMeta(&EvalResult{
 			Decision:       DecisionDeny,
 			ReasonCode:     "HARD_AMOUNT_LIMIT_EXCEEDED",
 			Message:        fmt.Sprintf("amount %s%s exceeds hard_deny_above (%s) for service %q", intent.AmountDisplay, fxSuffix, FormatAmountDisplay(*effHardDeny, scale, minorDigits), svc.Name),
@@ -738,7 +741,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	if len(rules.PayeeAllowlist) > 0 {
 		if intent.Payee == "" || !matchesAnyGlob(intent.Payee, rules.PayeeAllowlist) {
 			if rules.UnlistedPayeeAction == "deny" {
-				return finalize(&EvalResult{
+				return attachLedgerMeta(&EvalResult{
 					Decision:       DecisionDeny,
 					ReasonCode:     "PAYEE_NOT_IN_ALLOWLIST",
 					Message:        fmt.Sprintf("payee %q is not in allowlist for service %q", intent.Payee, svc.Name),
@@ -760,7 +763,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			var ok, overflow bool
 			dailyAfter, ok, overflow = e.shadow.checkAndRecordSpend(spendLedgerKey, *effAmountMinor, *effDailyLimit, e.now)
 			if overflow {
-				return finalize(&EvalResult{
+				return attachLedgerMeta(&EvalResult{
 					Decision:          DecisionDeny,
 					ReasonCode:        "AMOUNT_OVERFLOW",
 					Message:           fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
@@ -774,7 +777,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			}
 			if !ok {
 				scale, minorDigits := extractDisplaySpec(svc.Extract)
-				return finalize(&EvalResult{
+				return attachLedgerMeta(&EvalResult{
 					Decision:          DecisionDeny,
 					ReasonCode:        "DAILY_LIMIT_EXCEEDED",
 					Message:           fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s%s)", FormatAmountDisplay(*effDailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay, fxSuffix),
@@ -792,7 +795,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpendWithUnit(spendLedgerKey, in.RequestID, spendUnit, *effAmountMinor, *effDailyLimit)
 			if serr != nil {
 				if errors.Is(serr, ErrAmountOverflow) {
-					return &EvalResult{
+					return withLedgerMeta(&EvalResult{
 						Decision:          DecisionDeny,
 						ReasonCode:        "AMOUNT_OVERFLOW",
 						Message:           fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
@@ -803,13 +806,13 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 						NormalizedPath:    normPath,
 						Intent:            intent,
 						DailySpendAfter:   dailyAfter,
-					}
+					})
 				}
 				reason := "STATE_PERSISTENCE_ERROR"
 				if errors.Is(serr, ErrIncompatibleLedgerUnit) {
 					reason = "INCOMPATIBLE_LEDGER_UNIT"
 				}
-				return &EvalResult{
+				return withLedgerMeta(&EvalResult{
 					Decision:       DecisionDeny,
 					ReasonCode:     reason,
 					Message:        fmt.Sprintf("daily spend reservation failed (fail-closed): %v", serr),
@@ -819,11 +822,11 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 					StateError:     true,
 					NormalizedPath: normPath,
 					Intent:         intent,
-				}
+				})
 			}
 			if !ok {
 				scale, minorDigits := extractDisplaySpec(svc.Extract)
-				return &EvalResult{
+				return withLedgerMeta(&EvalResult{
 					Decision:          DecisionDeny,
 					ReasonCode:        "DAILY_LIMIT_EXCEEDED",
 					Message:           fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s%s)", FormatAmountDisplay(*effDailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay, fxSuffix),
@@ -833,7 +836,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 					LedgerAmountMinor: effAmountMinor,
 					NormalizedPath:    normPath,
 					Intent:            intent,
-				}
+				})
 			}
 		}
 	}

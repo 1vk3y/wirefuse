@@ -31,19 +31,22 @@ var (
 // Event is one immutable link in WireFuse's tamper-evident JSONL audit log.
 // Raw secret material must NEVER be placed in any field.
 type Event struct {
-	Seq                 uint64 `json:"seq"`
-	Timestamp           string `json:"ts"`
-	RequestID           string `json:"request_id,omitempty"`
-	AgentID             string `json:"agent_id,omitempty"`
-	EventType           string `json:"event"`
-	Service             string `json:"service,omitempty"`
-	Method              string `json:"method,omitempty"`
-	Host                string `json:"host,omitempty"`
-	Path                string `json:"path,omitempty"`
-	IntentHash          string `json:"intent_hash,omitempty"`
-	AmountMinor         *int64 `json:"amount_minor,omitempty"`
-	Payee               string `json:"payee,omitempty"`
-	Currency            string `json:"currency,omitempty"`
+	Seq         uint64 `json:"seq"`
+	Timestamp   string `json:"ts"`
+	RequestID   string `json:"request_id,omitempty"`
+	AgentID     string `json:"agent_id,omitempty"`
+	EventType   string `json:"event"`
+	Service     string `json:"service,omitempty"`
+	Method      string `json:"method,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Path        string `json:"path,omitempty"`
+	IntentHash  string `json:"intent_hash,omitempty"`
+	AmountMinor *int64 `json:"amount_minor,omitempty"`
+	Payee       string `json:"payee,omitempty"`
+	Currency    string `json:"currency,omitempty"`
+	// Structured FX accounting snapshot: records evaluated base-currency risk
+	// exposure on approval/denied events and actual settled ledger debit on
+	// committed terminal events (V030-P2-03).
 	LedgerAmountMinor   *int64 `json:"ledger_amount_minor,omitempty"`
 	LedgerCurrency      string `json:"ledger_currency,omitempty"`
 	FXRate              string `json:"fx_rate,omitempty"`

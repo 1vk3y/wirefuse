@@ -126,6 +126,7 @@ func Run(w io.Writer) error {
 					Currency:    "currency",
 				},
 				Rules: policy.GuardrailRules{
+					AllowedCurrencies:   []string{"USD"},
 					PayeeDenylist:       []string{"attacker_*", "sanctioned_*"},
 					PayeeAllowlist:      []string{"vendor_ok", "payroll_*"},
 					UnlistedPayeeAction: "escalate",
