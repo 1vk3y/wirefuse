@@ -589,7 +589,7 @@ func TestV020P002ReloadLedgerUnitCompatibility(t *testing.T) {
 }
 
 func TestV020P002WriteBoundaryUnitGuardAndMigration(t *testing.T) {
-	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	base := time.Now().UTC().Truncate(time.Second)
 	cur := base
 	nowFn := func() time.Time { return cur }
 
