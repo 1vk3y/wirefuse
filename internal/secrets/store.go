@@ -81,6 +81,17 @@ func Load(specs map[string]Spec) (*Store, error) {
 	return st, nil
 }
 
+// CheckPrivateFilePermissions verifies that path refers to a regular file with
+// strict owner-only permissions (0600 on Unix; regular non-directory file on
+// Windows). Reused by secret loading and upstream mTLS client key validation.
+func CheckPrivateFilePermissions(name, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("secrets: stat file for %q: %w", name, err)
+	}
+	return checkSecretFilePermissions(name, path, info)
+}
+
 // Resolve fetches a secret by key name.
 func (s *Store) Resolve(key string) (string, bool) {
 	if s == nil {

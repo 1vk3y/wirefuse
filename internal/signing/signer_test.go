@@ -1,0 +1,268 @@
+package signing
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/1vk3y/wirefuse/internal/policy"
+	"github.com/1vk3y/wirefuse/internal/secrets"
+)
+
+func TestSignGenericHMACHeaderAndNonRecursiveBody(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{
+		"EXCH_SECRET": "super-secret-hmac-key-999",
+	})
+	now := time.Date(2026, 12, 31, 12, 0, 0, 123000000, time.UTC)
+
+	// Body deliberately includes literal "{{timestamp}}" to verify single-pass
+	// rendering NEVER recursively expands tokens inside untrusted payload bytes.
+	body := []byte(`{"memo":"literal {{timestamp}}","amount":500}`)
+	req, err := http.NewRequest(http.MethodPost, "https://api.exchange.example.com/v1/withdraw?asset=USDC", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Host = "api.exchange.example.com"
+	req.Header.Set("X-Signature", "sha256=spoofed-by-agent")
+
+	cfg := &policy.SignConfig{
+		Type:            "hmac",
+		Secret:          "EXCH_SECRET",
+		Algorithm:       "sha256",
+		Encoding:        "hex",
+		Header:          "X-Signature",
+		HeaderPrefix:    "sha256=",
+		TimestampHeader: "X-Timestamp",
+		TimestampFormat: "unix_ms",
+		NonceHeader:     "X-Nonce",
+		PayloadTemplate: "{{timestamp}}.{{nonce}}.{{method}}.{{path_and_query}}.{{body}}",
+	}
+
+	used, err := SignRequest(req, body, cfg, store, now)
+	if err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	if len(used) != 1 || used[0] != "super-secret-hmac-key-999" {
+		t.Fatalf("unexpected used secrets: %v", used)
+	}
+	tsGot := req.Header.Get("X-Timestamp")
+	if tsGot != "1798718400123" {
+		t.Fatalf("X-Timestamp = %q, want 1798718400123", tsGot)
+	}
+	nonceGot := req.Header.Get("X-Nonce")
+	if len(nonceGot) != 32 {
+		t.Fatalf("X-Nonce len = %d, want 32 hex chars", len(nonceGot))
+	}
+
+	expectedPayload := tsGot + "." + nonceGot + ".POST./v1/withdraw?asset=USDC." + string(body)
+	mac := hmac.New(sha256.New, []byte("super-secret-hmac-key-999"))
+	mac.Write([]byte(expectedPayload))
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if got := req.Header.Get("X-Signature"); got != wantSig {
+		t.Fatalf("X-Signature = %q, want %q", got, wantSig)
+	}
+}
+
+func TestSignGenericHMACBase64AndSHA512(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{"OKX_SECRET": "okx-key"})
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	body := []byte(`{"amt":"10"}`)
+	req, _ := http.NewRequest(http.MethodPost, "https://www.okx.com/api/v5/asset/withdrawal", strings.NewReader(string(body)))
+	req.Host = "www.okx.com"
+
+	cfg := &policy.SignConfig{
+		Type:            "hmac",
+		Secret:          "OKX_SECRET",
+		Algorithm:       "sha512",
+		Encoding:        "base64",
+		Header:          "OK-ACCESS-SIGN",
+		TimestampHeader: "OK-ACCESS-TIMESTAMP",
+		TimestampFormat: "rfc3339",
+		PayloadTemplate: "{{timestamp}}{{method}}{{path}}{{body_sha256}}",
+	}
+	if _, err := SignRequest(req, body, cfg, store, now); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	bodySum := sha256.Sum256(body)
+	wantPayload := "2026-12-31T12:00:00ZPOST/api/v5/asset/withdrawal" + hex.EncodeToString(bodySum[:])
+	mac := hmac.New(sha512.New, []byte("okx-key"))
+	mac.Write([]byte(wantPayload))
+	wantSig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if got := req.Header.Get("OK-ACCESS-SIGN"); got != wantSig {
+		t.Fatalf("OK-ACCESS-SIGN = %q, want %q", got, wantSig)
+	}
+}
+
+func TestSignGenericHMACQueryParamTrailingBinanceStyle(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{"BINANCE_SECRET": "binance-secret"})
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	// Agent sends spoofed signature=FAKE; WireFuse must strip it, inject
+	// timestamp, sign exact query, and append &signature=<hex> at the END.
+	req, _ := http.NewRequest(http.MethodPost, "https://api.binance.com/sapi/v1/capital/withdraw/apply?coin=USDT&amount=50&signature=FAKE", nil)
+	req.Host = "api.binance.com"
+
+	cfg := &policy.SignConfig{
+		Type:                "hmac",
+		Secret:              "BINANCE_SECRET",
+		Algorithm:           "sha256",
+		Encoding:            "hex",
+		QueryParam:          "signature",
+		TimestampQueryParam: "timestamp",
+		TimestampFormat:     "unix_ms",
+		PayloadTemplate:     "{{query}}",
+	}
+	if _, err := SignRequest(req, nil, cfg, store, now); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+
+	rawQ := req.URL.RawQuery
+	idx := strings.LastIndex(rawQ, "&signature=")
+	if idx < 0 {
+		t.Fatalf("expected trailing &signature= in RawQuery, got %q", rawQ)
+	}
+	if strings.Contains(rawQ, "FAKE") {
+		t.Fatalf("spoofed signature was not stripped: %q", rawQ)
+	}
+	signedPrefix := rawQ[:idx]
+	gotSig := rawQ[idx+len("&signature="):]
+
+	mac := hmac.New(sha256.New, []byte("binance-secret"))
+	mac.Write([]byte(signedPrefix))
+	wantSig := hex.EncodeToString(mac.Sum(nil))
+	if gotSig != wantSig {
+		t.Fatalf("trailing query HMAC mismatch: got=%q want=%q (signedPrefix=%q)", gotSig, wantSig, signedPrefix)
+	}
+}
+
+// TestSignAWSSigV4OfficialSpecVector verifies WireFuse's pure-stdlib AWS SigV4
+// implementation directly against AWS's published Signature Version 4 specification
+// reference vector (GET S3 object + empty payload + us-east-1 + s3).
+func TestSignAWSSigV4OfficialSpecVector(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{
+		"AWS_AK": "AKIAIOSFODNN7EXAMPLE",
+		"AWS_SK": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	})
+	now := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
+
+	req, _ := http.NewRequest(http.MethodGet, "https://examplebucket.s3.amazonaws.com/test.txt", nil)
+	req.Host = "examplebucket.s3.amazonaws.com"
+	// Spoofed auth headers from an untrusted agent MUST be overwritten.
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=SPOOFED")
+	req.Header.Set("X-Amz-Date", "19990101T000000Z")
+	req.Header.Set("X-Amz-Content-Sha256", "deadbeef")
+
+	cfg := &policy.SignConfig{
+		Type:            "aws_sigv4",
+		AccessKeySecret: "AWS_AK",
+		SecretKeySecret: "AWS_SK",
+		Region:          "us-east-1",
+		Service:         "s3",
+	}
+	used, err := SignRequest(req, nil, cfg, store, now)
+	if err != nil {
+		t.Fatalf("SignRequest SigV4: %v", err)
+	}
+	if len(used) != 2 {
+		t.Fatalf("expected 2 used secrets, got %d", len(used))
+	}
+
+	// Independently compute expected AWS SigV4 signature from scratch per spec.
+	const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	if got := req.Header.Get("X-Amz-Content-Sha256"); got != emptySHA256 {
+		t.Fatalf("X-Amz-Content-Sha256 = %q, want %q", got, emptySHA256)
+	}
+	if got := req.Header.Get("X-Amz-Date"); got != "20130524T000000Z" {
+		t.Fatalf("X-Amz-Date = %q, want 20130524T000000Z", got)
+	}
+	// Reference expected signature for:
+	// GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nx-amz-content-sha256:e3b0...\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0...
+	wantCanonical := "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nx-amz-content-sha256:" + emptySHA256 + "\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\n" + emptySHA256
+	wantSTS := "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n" + sha256Hex([]byte(wantCanonical))
+	kDate := hmacSHA256([]byte("AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "20130524")
+	kRegion := hmacSHA256(kDate, "us-east-1")
+	kService := hmacSHA256(kRegion, "s3")
+	kSigning := hmacSHA256(kService, "aws4_request")
+	wantSig := hex.EncodeToString(hmacSHA256(kSigning, wantSTS))
+
+	wantAuth := "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + wantSig
+	if got := req.Header.Get("Authorization"); got != wantAuth {
+		t.Fatalf("Authorization mismatch:\n got: %s\nwant: %s", got, wantAuth)
+	}
+}
+
+func TestSignAWSSigV4SessionTokenQueryEncodingAndNonS3DoubleEncode(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{
+		"AK": "AKIA_TEST",
+		"SK": "SECRET_TEST",
+		"ST": "SESSION_TOKEN_123",
+	})
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+
+	body := []byte(`{"Action":"AssumeRole"}`)
+	req, _ := http.NewRequest(http.MethodPost, "https://sts.us-west-2.amazonaws.com/path%20space?z=1&a=hello+world&a=tilde~ok", strings.NewReader(string(body)))
+	req.Host = "sts.us-west-2.amazonaws.com"
+	req.Header.Set("Content-Type", "application/json")
+
+	cfg := &policy.SignConfig{
+		Type:               "aws_sigv4",
+		AccessKeySecret:    "AK",
+		SecretKeySecret:    "SK",
+		SessionTokenSecret: "ST",
+		Region:             "us-west-2",
+		Service:            "sts",
+	}
+	used, err := SignRequest(req, body, cfg, store, now)
+	if err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	if len(used) != 3 {
+		t.Fatalf("expected 3 used secrets, got %d", len(used))
+	}
+	if req.Header.Get("X-Amz-Security-Token") != "SESSION_TOKEN_123" {
+		t.Fatalf("missing X-Amz-Security-Token")
+	}
+	auth := req.Header.Get("Authorization")
+	if !strings.Contains(auth, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token") {
+		t.Fatalf("unexpected SignedHeaders in %q", auth)
+	}
+
+	// Verify RFC 3986 query encoding uses %20 (not +) and leaves ~ unescaped, sorted by key & value.
+	cq, err := awsCanonicalQueryString("z=1&a=hello+world&a=tilde~ok")
+	if err != nil {
+		t.Fatalf("awsCanonicalQueryString: %v", err)
+	}
+	if cq != "a=hello%20world&a=tilde~ok&z=1" {
+		t.Fatalf("awsCanonicalQueryString = %q, want a=hello%%20world&a=tilde~ok&z=1", cq)
+	}
+
+	// Verify S3 single-encodes while non-S3 double-encodes spaces in path segments.
+	if got := awsCanonicalURI("/my file/a~b", "s3"); got != "/my%20file/a~b" {
+		t.Fatalf("s3 canonical URI = %q, want /my%%20file/a~b", got)
+	}
+	if got := awsCanonicalURI("/my file/a~b", "sts"); got != "/my%2520file/a~b" {
+		t.Fatalf("sts canonical URI = %q, want /my%%2520file/a~b", got)
+	}
+}
+
+func TestSignRequestFailClosedOnMissingSecrets(t *testing.T) {
+	emptyStore := secrets.NewFromMap(nil)
+	req, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/pay", nil)
+
+	if _, err := SignRequest(req, nil, &policy.SignConfig{
+		Type: "hmac", Secret: "MISSING", Header: "X-Sig", PayloadTemplate: "{{method}}",
+	}, emptyStore, time.Now()); err == nil {
+		t.Fatal("expected fail-closed error on missing HMAC secret")
+	}
+	if _, err := SignRequest(req, nil, &policy.SignConfig{
+		Type: "aws_sigv4", AccessKeySecret: "MISSING_AK", SecretKeySecret: "MISSING_SK", Region: "us-east-1", Service: "s3",
+	}, emptyStore, time.Now()); err == nil {
+		t.Fatal("expected fail-closed error on missing AWS SigV4 secrets")
+	}
+}

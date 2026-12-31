@@ -23,6 +23,7 @@ import (
 	"github.com/1vk3y/wirefuse/internal/hitl"
 	"github.com/1vk3y/wirefuse/internal/policy"
 	"github.com/1vk3y/wirefuse/internal/secrets"
+	"github.com/1vk3y/wirefuse/internal/signing"
 )
 
 const RequestIDHeader = "X-WireFuse-Request-ID"
@@ -49,11 +50,13 @@ var (
 // and terminal audit logging so every exit path maintains ledger & audit invariants.
 type txContext struct {
 	srv       *Server
+	rt        *runtimeState
 	engine    *policy.Engine
 	secrets   *secrets.Store
 	w         http.ResponseWriter
 	r         *http.Request
 	requestID string
+	agentID   string
 	target    string
 	host      string
 	port      int
@@ -63,6 +66,7 @@ type txContext struct {
 	reqPath              string
 	eval                 *policy.EvalResult
 	svcName              string
+	ledgerKey            string
 	intentHash           string
 	payee                string
 	currency             string
@@ -75,7 +79,49 @@ type txContext struct {
 }
 
 func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, host string, port int, useTLS bool) {
+	var zero [32]byte
+	s.handlePipelineWithAgent(w, r, target, host, port, useTLS, "", zero, false)
+}
+
+func (s *Server) handlePipelineWithAgent(w http.ResponseWriter, r *http.Request, target, host string, port int, useTLS bool, agentID string, agentDigest [32]byte, isTunnel bool) {
 	rt := s.loadRuntime()
+	if rt.authErr != nil {
+		s.writeJSONError(w, http.StatusServiceUnavailable, "PROXY_CONFIG_ERROR", "multi-agent proxy authentication configuration failed (fail-closed)", "", nil)
+		return
+	}
+	if rt.agentAuth == nil {
+		// Multi-agent auth is disabled in the active snapshot (e.g. after a hot
+		// reload removing agents:); normalize agentID so legacy tunnels share
+		// the same anonymous ledger scope as newly opened connections.
+		agentID = ""
+	} else if isTunnel {
+		// Re-validate active CONNECT tunnel credentials against the latest hot-reloaded
+		// runtime so removed/disabled agents or rotated tokens lose access immediately.
+		if err := rt.agentAuth.VerifyTunnelSession(agentID, agentDigest); err != nil {
+			reason := "AGENT_REVOKED"
+			if errors.Is(err, ErrProxyAuthRequired) {
+				reason = "PROXY_AUTH_REQUIRED"
+			}
+			s.metrics.IncProxyAuthFailure(reason)
+			if s.audit != nil {
+				_, _ = s.audit.Record(audit.Event{
+					AgentID:    agentID,
+					EventType:  "PROXY_AUTH_FAILED",
+					Method:     r.Method,
+					Host:       target,
+					Path:       r.URL.Path,
+					Decision:   "DENY",
+					Reason:     reason,
+					HTTPStatus: http.StatusProxyAuthRequired,
+					Note:       err.Error(),
+				})
+			}
+			w.Header().Set("Proxy-Authenticate", `Basic realm="WireFuse"`)
+			s.writeJSONError(w, http.StatusProxyAuthRequired, reason, "agent tunnel credentials are no longer valid; re-authenticate", "", nil)
+			return
+		}
+	}
+
 	var maxBody int64 = policy.DefaultMaxBodyBytes
 	if rt.engine != nil && rt.engine.Config() != nil && rt.engine.Config().Defaults.MaxBodyBytes > 0 {
 		maxBody = rt.engine.Config().Defaults.MaxBodyBytes
@@ -87,11 +133,13 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 
 	tx := &txContext{
 		srv:       s,
+		rt:        rt,
 		engine:    rt.engine,
 		secrets:   rt.secrets,
 		w:         w,
 		r:         r,
 		requestID: newRequestID(),
+		agentID:   agentID,
 		target:    target,
 		host:      host,
 		port:      port,
@@ -113,7 +161,7 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 			msg = "request body exceeds WireFuse max_body_bytes limit"
 		}
 		_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), code, status, false, "")
-		tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), code)
+		tx.incRequestMetric(string(policy.DecisionDeny), code)
 		tx.writeError(status, code, msg, nil)
 		return
 	}
@@ -170,6 +218,7 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request, target, 
 func (tx *txContext) evaluatePolicy(rawBody []byte) bool {
 	eval := tx.engine.EvaluateRequest(policy.EvalInput{
 		RequestID: tx.requestID,
+		AgentID:   tx.agentID,
 		Method:    tx.r.Method,
 		Host:      tx.host,
 		Port:      tx.port,
@@ -185,6 +234,10 @@ func (tx *txContext) evaluatePolicy(rawBody []byte) bool {
 	}
 	if eval.Service != nil {
 		tx.svcName = eval.Service.Name
+	}
+	tx.ledgerKey = eval.LedgerKey
+	if tx.ledgerKey == "" {
+		tx.ledgerKey = tx.svcName
 	}
 	if eval.Intent != nil {
 		tx.intentHash = eval.Intent.IntentHash
@@ -225,6 +278,7 @@ func (tx *txContext) enforceHITL() bool {
 	waitStart := time.Now()
 	outcome := tx.srv.gate.Authorize(tx.r.Context(), hitl.Request{
 		RequestID:     tx.requestID,
+		AgentID:       tx.agentID,
 		Service:       tx.svcName,
 		Method:        tx.r.Method,
 		Host:          tx.target,
@@ -246,7 +300,7 @@ func (tx *txContext) enforceHITL() bool {
 		// Release pre-dispatch capacity until the retried call actually consumes its single-use grant.
 		if rerr := tx.releasePreDispatchSpend(); rerr != nil {
 			_ = tx.recordAudit("STATE_PERSISTENCE_ERROR", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, rerr.Error())
-			tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
+			tx.incRequestMetric(string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
 			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 			tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "failed to release pre-dispatch spend reservation (fail-closed)", nil)
 			return false
@@ -255,7 +309,7 @@ func (tx *txContext) enforceHITL() bool {
 			tx.failPreDispatchAudit(err)
 			return false
 		}
-		tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionEscalate), tx.eval.ReasonCode)
+		tx.incRequestMetric(string(policy.DecisionEscalate), tx.eval.ReasonCode)
 		ticketStatus := string(outcome.Ticket.Status)
 		if ticketStatus == "" {
 			ticketStatus = string(hitl.StatusPending)
@@ -392,6 +446,16 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 			extraInjected = append(extraInjected, used...)
 			outReq.Header.Set(k, val)
 		}
+		// Compute proxy-side dynamic cryptographic signature (generic HMAC or AWS SigV4)
+		// strictly AFTER canonical body stabilization, HITL approval, and injection.
+		if tx.eval.Service.Sign != nil {
+			signUsed, serr := signing.SignRequest(outReq, outBody, tx.eval.Service.Sign, tx.secrets, time.Now().UTC())
+			if serr != nil {
+				tx.failSecretError(serr)
+				return nil, nil, false
+			}
+			extraInjected = append(extraInjected, signUsed...)
+		}
 	}
 
 	var redactor *secrets.Redactor
@@ -409,20 +473,40 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 }
 
 func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, bool) {
-	// 0. Re-check ledger health right before dispatch (fail-closed if another
+	// 0. Select upstream transport (enforcing per-service mTLS fail-closed BEFORE
+	// auditing dispatch or transitioning the spend ledger).
+	upstreamRT := tx.srv.upstream
+	if !tx.srv.useCustomRT && tx.eval.Service != nil && tx.eval.Service.TLS != nil {
+		if tx.rt == nil || tx.rt.mtlsErr != nil {
+			errMsg := "upstream mTLS transport configuration failed (fail-closed)"
+			if tx.rt != nil && tx.rt.mtlsErr != nil {
+				errMsg = tx.rt.mtlsErr.Error()
+			}
+			tx.rejectPreDispatch("REQUEST_DENIED", http.StatusServiceUnavailable, "MTLS_CONFIG_ERROR", errMsg, errMsg, nil)
+			return nil, false
+		}
+		tr, ok := tx.rt.serviceTransports[tx.svcName]
+		if !ok || tr == nil {
+			tx.rejectPreDispatch("REQUEST_DENIED", http.StatusServiceUnavailable, "MTLS_CONFIG_ERROR", "upstream mTLS transport missing for service (fail-closed)", "", nil)
+			return nil, false
+		}
+		upstreamRT = tr
+	}
+
+	// 1. Re-check ledger health right before dispatch (fail-closed if another
 	// concurrent transaction tripped ErrStateBroken during HITL wait).
 	if tx.eval.Service != nil && tx.engine.State() != nil {
 		if err := tx.engine.State().CheckWritable(); err != nil {
 			_ = tx.releasePreDispatchSpend()
 			_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, err.Error())
-			tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
+			tx.incRequestMetric(string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
 			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 			tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "state store unavailable before dispatch (fail-closed)", nil)
 			return nil, false
 		}
 	}
 
-	// 1. Fail-closed pre-dispatch audit entry BEFORE sending money/side-effect upstream.
+	// 2. Fail-closed pre-dispatch audit entry BEFORE sending money/side-effect upstream.
 	preDecision := string(policy.DecisionAllow)
 	if tx.eval.Shadow {
 		preDecision = "SHADOW_ALLOW"
@@ -432,13 +516,13 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 		return nil, false
 	}
 
-	// 2. Durably mark spend reservation DISPATCHING before RoundTrip so any
+	// 3. Durably mark spend reservation DISPATCHING before RoundTrip so any
 	// post-send I/O ambiguity never erroneously refunds the 24h spend ledger.
-	if tx.svcName != "" && tx.spendReserveID != "" {
-		if err := tx.engine.State().MarkDispatched(tx.svcName, tx.spendReserveID); err != nil {
+	if tx.ledgerKey != "" && tx.spendReserveID != "" {
+		if err := tx.engine.State().MarkDispatched(tx.ledgerKey, tx.spendReserveID); err != nil {
 			_ = tx.releasePreDispatchSpend()
 			_ = tx.recordAudit("REQUEST_DENIED", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, err.Error())
-			tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
+			tx.incRequestMetric(string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
 			tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 			tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "failed to persist dispatch ledger state (fail-closed)", nil)
 			return nil, false
@@ -446,11 +530,11 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 		tx.dispatched = true
 	}
 
-	// 3. Execute upstream call within an explicit end-to-end transaction timeout budget.
+	// 4. Execute upstream call within an explicit end-to-end transaction timeout budget.
 	upCtx, cancel := withMaxTimeout(outReq.Context(), tx.srv.upstreamTimeout)
 	outReq = outReq.WithContext(upCtx)
 
-	resp, err := tx.srv.upstream.RoundTrip(outReq)
+	resp, err := upstreamRT.RoundTrip(outReq)
 	if err != nil {
 		cancel()
 		code := "UPSTREAM_OUTCOME_UNKNOWN"
@@ -468,14 +552,14 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 			extra["do_not_retry"] = false
 		}
 		// Never blindly refund after entering DISPATCHING; mark UNKNOWN so 24h cap holds conservatively.
-		if tx.svcName != "" && tx.spendReserveID != "" {
-			if merr := tx.engine.State().MarkUnknown(tx.svcName, tx.spendReserveID); merr != nil {
+		if tx.ledgerKey != "" && tx.spendReserveID != "" {
+			if merr := tx.engine.State().MarkUnknown(tx.ledgerKey, tx.spendReserveID); merr != nil {
 				tx.srv.logger.Error("failed to mark spend entry UNKNOWN", "request_id", tx.requestID, "err", merr)
 				extra["ledger_persistence_error"] = true
 			}
 		}
 		_ = tx.recordAudit(evType, "UNKNOWN", code, status, false, err.Error())
-		tx.srv.metrics.IncRequest(tx.svcName, "UNKNOWN", code)
+		tx.incRequestMetric("UNKNOWN", code)
 		tx.writeError(status, code, err.Error(), extra)
 		return nil, false
 	}
@@ -486,11 +570,11 @@ func (tx *txContext) dispatchUpstream(outReq *http.Request) (*http.Response, boo
 
 func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redactor) {
 	// 1. Durably commit spend ledger BEFORE returning success to caller (R-P0-01).
-	if tx.svcName != "" && tx.spendReserveID != "" {
-		if err := tx.engine.State().MarkCommitted(tx.svcName, tx.spendReserveID); err != nil {
+	if tx.ledgerKey != "" && tx.spendReserveID != "" {
+		if err := tx.engine.State().MarkCommitted(tx.ledgerKey, tx.spendReserveID); err != nil {
 			tx.srv.logger.Error("failed to persist terminal COMMITTED spend state", "request_id", tx.requestID, "err", err)
 			_ = tx.recordAudit("LEDGER_PERSISTENCE_FAILED", "UNKNOWN", "LEDGER_PERSISTENCE_FAILED", http.StatusServiceUnavailable, false, err.Error())
-			tx.srv.metrics.IncRequest(tx.svcName, "UNKNOWN", "LEDGER_PERSISTENCE_FAILED")
+			tx.incRequestMetric("UNKNOWN", "LEDGER_PERSISTENCE_FAILED")
 			tx.failPostDispatchPersistence(
 				"LEDGER_PERSISTENCE_FAILED",
 				"upstream executed request, but terminal spend ledger persistence failed; do NOT blindly retry — reconcile using request_id",
@@ -517,7 +601,7 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 				msg = "upstream response exceeds WireFuse max_body_bytes"
 			}
 			_ = tx.recordAudit(code, "ERROR", code, http.StatusBadGateway, false, err.Error())
-			tx.srv.metrics.IncRequest(tx.svcName, "ERROR", code)
+			tx.incRequestMetric("ERROR", code)
 			tx.writeError(http.StatusBadGateway, code, msg, map[string]any{
 				"upstream_executed": true,
 				"upstream_status":   resp.StatusCode,
@@ -539,7 +623,7 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 				msg = "decompressed upstream response exceeds WireFuse max_body_bytes"
 			}
 			_ = tx.recordAudit("RESPONSE_DECODE_FAILED", "ERROR", code, http.StatusBadGateway, false, derr.Error())
-			tx.srv.metrics.IncRequest(tx.svcName, "ERROR", code)
+			tx.incRequestMetric("ERROR", code)
 			tx.writeError(http.StatusBadGateway, code, msg, map[string]any{
 				"upstream_executed": true,
 				"upstream_status":   resp.StatusCode,
@@ -593,7 +677,7 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 	// 2. Durably record terminal REQUEST_ALLOWED audit BEFORE writing any headers/body to client.
 	if err := tx.recordAudit("REQUEST_ALLOWED", finalDecision, tx.eval.ReasonCode, resp.StatusCode, wasRedacted, ""); err != nil {
 		tx.srv.logger.Error("terminal audit log write failed after upstream execution", "request_id", tx.requestID, "err", err)
-		tx.srv.metrics.IncRequest(tx.svcName, "UNKNOWN", "AUDIT_UNAVAILABLE")
+		tx.incRequestMetric("UNKNOWN", "AUDIT_UNAVAILABLE")
 		tx.failPostDispatchPersistence(
 			"AUDIT_UNAVAILABLE",
 			"upstream executed request, but terminal audit chain persistence failed; do NOT blindly retry — reconcile using request_id",
@@ -602,7 +686,7 @@ func (tx *txContext) handleResponse(resp *http.Response, redactor *secrets.Redac
 		return
 	}
 
-	tx.srv.metrics.IncRequest(tx.svcName, finalDecision, tx.eval.ReasonCode)
+	tx.incRequestMetric(finalDecision, tx.eval.ReasonCode)
 	tx.recordShadowWouldOnce()
 	if wasRedacted {
 		tx.srv.metrics.IncSecretRedacted(tx.svcName)
@@ -692,12 +776,12 @@ func decodeResponseBodyStrict(headers http.Header, raw []byte, maxBytes int64) (
 }
 
 func (tx *txContext) releasePreDispatchSpend() error {
-	if tx.dispatched || tx.svcName == "" || tx.spendReserveID == "" {
+	if tx.dispatched || tx.ledgerKey == "" || tx.spendReserveID == "" {
 		return nil
 	}
 	resID := tx.spendReserveID
 	tx.spendReserveID = ""
-	if err := tx.engine.State().ReleaseSpend(tx.svcName, resID); err != nil {
+	if err := tx.engine.State().ReleaseSpend(tx.ledgerKey, resID); err != nil {
 		tx.srv.logger.Error("failed to release pre-dispatch spend reservation", "request_id", tx.requestID, "err", err)
 		return err
 	}
@@ -714,7 +798,7 @@ func (tx *txContext) rejectPreDispatch(evType string, status int, code, msg, aud
 			note = auditNote + "; " + note
 		}
 		_ = tx.recordAudit("STATE_PERSISTENCE_ERROR", string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR", http.StatusServiceUnavailable, false, note)
-		tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
+		tx.incRequestMetric(string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
 		tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 		outExtra := map[string]any{
 			"original_error":    code,
@@ -727,9 +811,14 @@ func (tx *txContext) rejectPreDispatch(evType string, status int, code, msg, aud
 		return
 	}
 	_ = tx.recordAudit(evType, string(policy.DecisionDeny), code, status, false, auditNote)
-	tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), code)
+	tx.incRequestMetric(string(policy.DecisionDeny), code)
 	tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 	tx.writeError(status, code, msg, extra)
+}
+
+func (tx *txContext) incRequestMetric(decision, reason string) {
+	tx.srv.metrics.IncRequest(tx.svcName, decision, reason)
+	tx.srv.metrics.IncAgentRequest(tx.agentID, tx.svcName, decision, reason)
 }
 
 func (tx *txContext) failSecretError(err error) {
@@ -745,7 +834,7 @@ func (tx *txContext) failSecretError(err error) {
 func (tx *txContext) failPreDispatchAudit(err error) {
 	tx.srv.logger.Error("pre-dispatch audit log write failed (fail-closed)", "request_id", tx.requestID, "err", err)
 	if rerr := tx.releasePreDispatchSpend(); rerr != nil {
-		tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
+		tx.incRequestMetric(string(policy.DecisionDeny), "STATE_PERSISTENCE_ERROR")
 		tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 		tx.writeError(http.StatusServiceUnavailable, "STATE_PERSISTENCE_ERROR", "pre-dispatch audit failed and releasing spend reservation also failed (fail-closed)", map[string]any{
 			"original_error":    "AUDIT_UNAVAILABLE",
@@ -753,7 +842,7 @@ func (tx *txContext) failPreDispatchAudit(err error) {
 		})
 		return
 	}
-	tx.srv.metrics.IncRequest(tx.svcName, string(policy.DecisionDeny), "AUDIT_UNAVAILABLE")
+	tx.incRequestMetric(string(policy.DecisionDeny), "AUDIT_UNAVAILABLE")
 	tx.w.Header().Set("X-WireFuse-Decision", "DENY")
 	tx.writeError(http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE", "audit chain persistence failed before upstream dispatch (fail-closed)", map[string]any{
 		"upstream_executed": false,
@@ -825,6 +914,7 @@ func (tx *txContext) recordAudit(evType, decision, reason string, httpStatus int
 	}
 	ev := audit.Event{
 		RequestID:      tx.requestID,
+		AgentID:        tx.agentID,
 		EventType:      evType,
 		Service:        tx.svcName,
 		Method:         tx.r.Method,

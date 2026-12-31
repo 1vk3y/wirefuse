@@ -33,6 +33,8 @@ type Options struct {
 	CA                   *ca.CA
 	Engine               *policy.Engine
 	Secrets              *secrets.Store
+	AgentAuth            *AgentAuthenticator        // optional pre-validated multi-agent Proxy-Authorization authenticator
+	ServiceTransports    map[string]*http.Transport // optional pre-validated per-service upstream mTLS transports
 	Gate                 *hitl.Gate
 	Audit                *audit.ChainLogger
 	Metrics              *metrics.Registry
@@ -44,8 +46,12 @@ type Options struct {
 }
 
 type runtimeState struct {
-	engine  *policy.Engine
-	secrets *secrets.Store
+	engine            *policy.Engine
+	secrets           *secrets.Store
+	agentAuth         *AgentAuthenticator
+	authErr           error
+	serviceTransports map[string]*http.Transport
+	mtlsErr           error
 }
 
 type activeTunnel struct {
@@ -66,16 +72,19 @@ func (at *activeTunnel) markShutdownDone() {
 // Server is WireFuse's transparent HTTP_PROXY + HTTPS_PROXY (CONNECT MITM)
 // outbound payment/action firewall.
 type Server struct {
-	ca              *ca.CA
-	runtime         atomic.Pointer[runtimeState]
-	gate            *hitl.Gate
-	audit           *audit.ChainLogger
-	metrics         *metrics.Registry
-	logger          *slog.Logger
-	upstream        http.RoundTripper
-	closeIdleFn     func()
-	upstreamTimeout time.Duration
-	httpServer      *http.Server
+	ca                   *ca.CA
+	runtime              atomic.Pointer[runtimeState]
+	gate                 *hitl.Gate
+	audit                *audit.ChainLogger
+	metrics              *metrics.Registry
+	logger               *slog.Logger
+	upstream             http.RoundTripper
+	useCustomRT          bool
+	allowPrivateUpstream bool
+	upstreamTLSConfig    *tls.Config
+	closeIdleFn          func()
+	upstreamTimeout      time.Duration
+	httpServer           *http.Server
 
 	closing   atomic.Bool
 	tunnelsMu sync.Mutex
@@ -91,7 +100,8 @@ func New(addr string, opts Options) *Server {
 	}
 	var rt http.RoundTripper
 	var closeIdle func()
-	if opts.UpstreamRoundTripper != nil {
+	useCustomRT := opts.UpstreamRoundTripper != nil
+	if useCustomRT {
 		rt = opts.UpstreamRoundTripper
 		closeIdle = func() {}
 	} else {
@@ -118,20 +128,39 @@ func New(addr string, opts Options) *Server {
 		upTimeout = defaultUpstreamTimeout
 	}
 
+	agentAuth := opts.AgentAuth
+	var authErr error
+	if agentAuth == nil && opts.Engine != nil && opts.Engine.Config() != nil && len(opts.Engine.Config().Agents) > 0 {
+		agentAuth, authErr = NewAgentAuthenticator(opts.Engine.Config(), opts.Secrets)
+	}
+
+	svcTransports := opts.ServiceTransports
+	var mtlsErr error
+	if svcTransports == nil && !useCustomRT && opts.Engine != nil && opts.Engine.Config() != nil {
+		svcTransports, mtlsErr = BuildServiceTransports(opts.Engine.Config(), opts.UpstreamTLSConfig, opts.AllowPrivateUpstream)
+	}
+
 	s := &Server{
-		ca:              opts.CA,
-		gate:            opts.Gate,
-		audit:           opts.Audit,
-		metrics:         opts.Metrics,
-		logger:          logger,
-		upstream:        rt,
-		closeIdleFn:     closeIdle,
-		upstreamTimeout: upTimeout,
-		tunnels:         make(map[*activeTunnel]struct{}),
+		ca:                   opts.CA,
+		gate:                 opts.Gate,
+		audit:                opts.Audit,
+		metrics:              opts.Metrics,
+		logger:               logger,
+		upstream:             rt,
+		useCustomRT:          useCustomRT,
+		allowPrivateUpstream: opts.AllowPrivateUpstream,
+		upstreamTLSConfig:    opts.UpstreamTLSConfig,
+		closeIdleFn:          closeIdle,
+		upstreamTimeout:      upTimeout,
+		tunnels:              make(map[*activeTunnel]struct{}),
 	}
 	s.runtime.Store(&runtimeState{
-		engine:  opts.Engine,
-		secrets: opts.Secrets,
+		engine:            opts.Engine,
+		secrets:           opts.Secrets,
+		agentAuth:         agentAuth,
+		authErr:           authErr,
+		serviceTransports: svcTransports,
+		mtlsErr:           mtlsErr,
 	})
 	s.httpServer = &http.Server{
 		Addr:              addr,
@@ -178,17 +207,62 @@ func (s *Server) Engine() *policy.Engine {
 	return rt.engine
 }
 
-// Reload atomically swaps the active policy engine and secret store for all
-// subsequent requests. In-flight requests retain their initial snapshot so
-// zero torn reads occur across concurrent reloads.
+// Reload atomically swaps the active policy engine and secret store (and
+// rebuilds agent auth + per-service mTLS transports) for all subsequent
+// requests. In-flight requests retain their initial snapshot so zero torn
+// reads occur across concurrent reloads.
 func (s *Server) Reload(engine *policy.Engine, store *secrets.Store) {
 	if engine == nil {
 		return
 	}
-	s.runtime.Store(&runtimeState{
-		engine:  engine,
-		secrets: store,
+	var agentAuth *AgentAuthenticator
+	var authErr error
+	var svcTransports map[string]*http.Transport
+	var mtlsErr error
+	if engine.Config() != nil {
+		if len(engine.Config().Agents) > 0 {
+			agentAuth, authErr = NewAgentAuthenticator(engine.Config(), store)
+		}
+		if !s.useCustomRT {
+			svcTransports, mtlsErr = BuildServiceTransports(engine.Config(), s.upstreamTLSConfig, s.allowPrivateUpstream)
+		}
+	}
+	prev := s.runtime.Swap(&runtimeState{
+		engine:            engine,
+		secrets:           store,
+		agentAuth:         agentAuth,
+		authErr:           authErr,
+		serviceTransports: svcTransports,
+		mtlsErr:           mtlsErr,
 	})
+	closeServiceTransports(prev)
+}
+
+// ReloadRuntime atomically swaps pre-validated runtime components (engine,
+// secrets, agent authenticator, and per-service mTLS transports) and drains
+// idle connections on any replaced per-service transports.
+func (s *Server) ReloadRuntime(engine *policy.Engine, store *secrets.Store, agentAuth *AgentAuthenticator, serviceTransports map[string]*http.Transport) {
+	if engine == nil {
+		return
+	}
+	prev := s.runtime.Swap(&runtimeState{
+		engine:            engine,
+		secrets:           store,
+		agentAuth:         agentAuth,
+		serviceTransports: serviceTransports,
+	})
+	closeServiceTransports(prev)
+}
+
+func closeServiceTransports(rt *runtimeState) {
+	if rt == nil {
+		return
+	}
+	for _, tr := range rt.serviceTransports {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 func (s *Server) loadRuntime() *runtimeState {
@@ -260,7 +334,44 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 
 	s.closeIdleFn()
+	closeServiceTransports(s.loadRuntime())
 	return errors.Join(errs...)
+}
+
+func (s *Server) authenticateProxyRequest(w http.ResponseWriter, r *http.Request, target string) (string, [32]byte, bool) {
+	var zero [32]byte
+	rt := s.loadRuntime()
+	if rt.authErr != nil {
+		s.writeJSONError(w, http.StatusServiceUnavailable, "PROXY_CONFIG_ERROR", "multi-agent proxy authentication configuration failed (fail-closed)", "", nil)
+		return "", zero, false
+	}
+	if rt.agentAuth == nil {
+		return "", zero, true
+	}
+	agentID, digest, err := rt.agentAuth.Authenticate(r.Header.Get("Proxy-Authorization"))
+	if err != nil {
+		reason := "PROXY_AUTH_INVALID"
+		if errors.Is(err, ErrProxyAuthRequired) {
+			reason = "PROXY_AUTH_REQUIRED"
+		}
+		s.metrics.IncProxyAuthFailure(reason)
+		if s.audit != nil {
+			_, _ = s.audit.Record(audit.Event{
+				EventType:  "PROXY_AUTH_FAILED",
+				Method:     r.Method,
+				Host:       target,
+				Path:       r.URL.Path,
+				Decision:   "DENY",
+				Reason:     reason,
+				HTTPStatus: http.StatusProxyAuthRequired,
+				Note:       err.Error(),
+			})
+		}
+		w.Header().Set("Proxy-Authenticate", `Basic realm="WireFuse"`)
+		s.writeJSONError(w, http.StatusProxyAuthRequired, reason, "valid Proxy-Authorization credentials are required", "", nil)
+		return "", zero, false
+	}
+	return agentID, digest, true
 }
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +402,11 @@ func (s *Server) handlePlainForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := net.JoinHostPort(host, portStr)
-	s.handlePipeline(w, r, target, host, port, false)
+	agentID, digest, ok := s.authenticateProxyRequest(w, r, target)
+	if !ok {
+		return
+	}
+	s.handlePipelineWithAgent(w, r, target, host, port, false, agentID, digest, false)
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -308,6 +423,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canonicalTarget := net.JoinHostPort(host, portStr)
+
+	// Authenticate Proxy-Authorization BEFORE hijacking the TCP connection or
+	// minting a TLS leaf certificate (fail-closed multi-agent isolation).
+	tunnelAgentID, tunnelDigest, ok := s.authenticateProxyRequest(w, r, canonicalTarget)
+	if !ok {
+		return
+	}
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -361,7 +483,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	tunnelSrv := &http.Server{
 		Handler: http.HandlerFunc(func(tw http.ResponseWriter, tr *http.Request) {
-			s.handlePipeline(tw, tr, canonicalTarget, host, port, true)
+			s.handlePipelineWithAgent(tw, tr, canonicalTarget, host, port, true, tunnelAgentID, tunnelDigest, true)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,

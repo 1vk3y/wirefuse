@@ -26,6 +26,13 @@ type reqKey struct {
 	reason   string
 }
 
+type agentReqKey struct {
+	agent    string
+	service  string
+	decision string
+	reason   string
+}
+
 type shadowKey struct {
 	service       string
 	wouldDecision string
@@ -40,6 +47,15 @@ type ServiceSpendSnapshot struct {
 	LimitMinor *int64
 }
 
+// AgentSpendSnapshot reports live rolling 24h spend for a multi-agent and/or
+// per-currency composite ledger bucket.
+type AgentSpendSnapshot struct {
+	Agent      string
+	Service    string
+	Currency   string
+	SpendMinor int64
+}
+
 // RuntimeSnapshot supplies live point-in-time gauges pulled during a /metrics
 // scrape without introducing background polling goroutines.
 type RuntimeSnapshot struct {
@@ -51,6 +67,7 @@ type RuntimeSnapshot struct {
 	AuditBroken       bool
 	AuditRecordsTotal uint64
 	ServiceSpends     []ServiceSpendSnapshot
+	AgentSpends       []AgentSpendSnapshot
 }
 
 // Registry collects zero-dependency Prometheus metrics for WireFuse.
@@ -60,6 +77,8 @@ type Registry struct {
 
 	mu                sync.Mutex
 	requests          map[reqKey]uint64
+	agentRequests     map[agentReqKey]uint64
+	proxyAuthFailures map[string]uint64
 	shadowWould       map[shadowKey]uint64
 	secretsRedacted   map[string]uint64
 	approvalDecisions map[string]uint64
@@ -78,6 +97,8 @@ func NewRegistry(version string) *Registry {
 		version:           version,
 		startedAt:         now,
 		requests:          make(map[reqKey]uint64),
+		agentRequests:     make(map[agentReqKey]uint64),
+		proxyAuthFailures: make(map[string]uint64),
 		shadowWould:       make(map[shadowKey]uint64),
 		secretsRedacted:   make(map[string]uint64),
 		approvalDecisions: make(map[string]uint64),
@@ -102,6 +123,40 @@ func (r *Registry) IncRequest(service, decision, reason string) {
 		k = reqKey{service: "_overflow", decision: "overflow", reason: "CARDINALITY_CAP"}
 	}
 	r.requests[k]++
+	r.mu.Unlock()
+}
+
+// IncAgentRequest increments wirefuse_agent_requests_total when multi-agent
+// authentication assigns a non-empty agent principal.
+func (r *Registry) IncAgentRequest(agent, service, decision, reason string) {
+	if r == nil || strings.TrimSpace(agent) == "" {
+		return
+	}
+	k := agentReqKey{
+		agent:    normalizeLabel(agent, "_anonymous"),
+		service:  normalizeLabel(service, "_unmatched"),
+		decision: strings.ToLower(normalizeLabel(decision, "unknown")),
+		reason:   normalizeLabel(reason, "UNKNOWN"),
+	}
+	r.mu.Lock()
+	if _, exists := r.agentRequests[k]; !exists && len(r.agentRequests) >= maxCounterSeries-1 {
+		k = agentReqKey{agent: "_overflow", service: "_overflow", decision: "overflow", reason: "CARDINALITY_CAP"}
+	}
+	r.agentRequests[k]++
+	r.mu.Unlock()
+}
+
+// IncProxyAuthFailure increments wirefuse_proxy_auth_failures_total.
+func (r *Registry) IncProxyAuthFailure(reason string) {
+	if r == nil {
+		return
+	}
+	key := normalizeLabel(reason, "PROXY_AUTH_FAILED")
+	r.mu.Lock()
+	if _, exists := r.proxyAuthFailures[key]; !exists && len(r.proxyAuthFailures) >= maxCounterSeries-1 {
+		key = "_overflow"
+	}
+	r.proxyAuthFailures[key]++
 	r.mu.Unlock()
 }
 
@@ -196,6 +251,14 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 	for k, v := range r.requests {
 		reqs[k] = v
 	}
+	agentReqs := make(map[agentReqKey]uint64, len(r.agentRequests))
+	for k, v := range r.agentRequests {
+		agentReqs[k] = v
+	}
+	authFails := make(map[string]uint64, len(r.proxyAuthFailures))
+	for k, v := range r.proxyAuthFailures {
+		authFails[k] = v
+	}
 	shadows := make(map[shadowKey]uint64, len(r.shadowWould))
 	for k, v := range r.shadowWould {
 		shadows[k] = v
@@ -265,6 +328,44 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 	for _, k := range reqKeys {
 		fmt.Fprintf(&b, "wirefuse_requests_total{service=\"%s\",decision=\"%s\",reason=\"%s\"} %d\n",
 			escapeLabel(k.service), escapeLabel(k.decision), escapeLabel(k.reason), reqs[k])
+	}
+
+	if len(agentReqs) > 0 {
+		b.WriteString("# HELP wirefuse_agent_requests_total Total proxied HTTP requests attributed by authenticated agent principal.\n")
+		b.WriteString("# TYPE wirefuse_agent_requests_total counter\n")
+		aKeys := make([]agentReqKey, 0, len(agentReqs))
+		for k := range agentReqs {
+			aKeys = append(aKeys, k)
+		}
+		sort.Slice(aKeys, func(i, j int) bool {
+			if aKeys[i].agent != aKeys[j].agent {
+				return aKeys[i].agent < aKeys[j].agent
+			}
+			if aKeys[i].service != aKeys[j].service {
+				return aKeys[i].service < aKeys[j].service
+			}
+			if aKeys[i].decision != aKeys[j].decision {
+				return aKeys[i].decision < aKeys[j].decision
+			}
+			return aKeys[i].reason < aKeys[j].reason
+		})
+		for _, k := range aKeys {
+			fmt.Fprintf(&b, "wirefuse_agent_requests_total{agent=\"%s\",service=\"%s\",decision=\"%s\",reason=\"%s\"} %d\n",
+				escapeLabel(k.agent), escapeLabel(k.service), escapeLabel(k.decision), escapeLabel(k.reason), agentReqs[k])
+		}
+	}
+
+	if len(authFails) > 0 {
+		b.WriteString("# HELP wirefuse_proxy_auth_failures_total Total failed Proxy-Authorization authentication attempts.\n")
+		b.WriteString("# TYPE wirefuse_proxy_auth_failures_total counter\n")
+		fKeys := make([]string, 0, len(authFails))
+		for k := range authFails {
+			fKeys = append(fKeys, k)
+		}
+		sort.Strings(fKeys)
+		for _, k := range fKeys {
+			fmt.Fprintf(&b, "wirefuse_proxy_auth_failures_total{reason=\"%s\"} %d\n", escapeLabel(k), authFails[k])
+		}
 	}
 
 	// Shadow mode dry-run counter
@@ -349,6 +450,28 @@ func (r *Registry) WritePrometheus(w io.Writer, snap RuntimeSnapshot) {
 	for _, s := range spends {
 		if s.LimitMinor != nil {
 			fmt.Fprintf(&b, "wirefuse_daily_limit_minor{service=\"%s\"} %d\n", escapeLabel(s.Service), *s.LimitMinor)
+		}
+	}
+
+	if len(snap.AgentSpends) > 0 {
+		agSpends := append([]AgentSpendSnapshot(nil), snap.AgentSpends...)
+		sort.Slice(agSpends, func(i, j int) bool {
+			if agSpends[i].Agent != agSpends[j].Agent {
+				return agSpends[i].Agent < agSpends[j].Agent
+			}
+			if agSpends[i].Service != agSpends[j].Service {
+				return agSpends[i].Service < agSpends[j].Service
+			}
+			return agSpends[i].Currency < agSpends[j].Currency
+		})
+		b.WriteString("# HELP wirefuse_agent_daily_spend_minor Current rolling 24h spend per (agent, service, currency) bucket in minor units.\n")
+		b.WriteString("# TYPE wirefuse_agent_daily_spend_minor gauge\n")
+		for _, s := range agSpends {
+			fmt.Fprintf(&b, "wirefuse_agent_daily_spend_minor{agent=\"%s\",service=\"%s\",currency=\"%s\"} %d\n",
+				escapeLabel(normalizeLabel(s.Agent, "_default")),
+				escapeLabel(s.Service),
+				escapeLabel(normalizeLabel(s.Currency, "_default")),
+				s.SpendMinor)
 		}
 	}
 

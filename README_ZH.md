@@ -148,6 +148,13 @@ export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
   - `GET /metrics`：标准 Prometheus 指标（请求决策分布、Shadow 预拦截统计、日额度水位、审批等待耗时直方图、`wirefuse_ledger_broken`、`wirefuse_audit_broken`、热重载计数；建议使用稳定的逻辑服务名，每张计数器表严格封顶 `4,096` 条序列，溢出自动折叠至 `_overflow`）
 - **旧版 `v0.1.x` 账本平滑升级**：`v0.2.0` 为每条持久化消费记录写入规范化计量单位标识。若升级时 `state.json` 中存在 24 小时内未带单位标签的 `v0.1.x` 活跃记录，WireFuse 默认 Fail-Closed 拒启；可等待 24 小时自然过期，或使用与历史计量单位一致的 `policy.yaml` 显式执行一次 `--migrate-legacy-state-units` 完成原子补标。
 
+### 6. 多 Agent 网关、mTLS、动态重签与多币种/GraphQL（`v0.3.0`）
+
+- **多 Agent 身份与额度隔离（`agents:` + `Proxy-Authorization`）**：支持标准 `HTTPS_PROXY=http://<agent_id>:<token>@127.0.0.1:8080`（`Basic` / `Bearer` 常量时间校验，`token_secret` 引用零明文配置）；支持同接口按 `agents:` 拆分不同风控等级、独立 `(agent_id, service)` 24h 额度与限速、`intent_hash` 绑定 `agent_id` 杜绝跨 Agent 劫持审批票、热重载吊销/轮换后即时熔断存量保活 `CONNECT` 隧道，并在审计链、审批卡片与 `/metrics` 完整归因。
+- **上游 mTLS 客户端证书注入（`services[].tls`）**：按服务注入客户端证书/私钥（强制 `0600` 权限与有效期校验）及可选私有 `ca_file`，支持零停机热轮换并保留完整 SSRF 拦截。
+- **代理侧动态请求签名（`services[].sign`）**：纯 Go 标准库实现通用 **HMAC**（`sha256`/`sha512`、`hex`/`base64`、Header 或交易所风格尾置 Query 参数、自动时间戳/Nonce、单遍防递归模板）与 **AWS SigV4（`AWS4-HMAC-SHA256`）**，严格在规范化正文与人工审批放行后、发包前一刻动态签名，Agent 进程零接触签名私钥。
+- **多币种风控与 GraphQL 严格校验**：支持 `allowed_currencies`、分币种独立限额 `currency_limits`、基于 `math/big` 向上取整的纯整数静态汇率换算 `fx_rates_to_base`（零 `float64`、支持热更新汇率）；`extract.format: graphql` 支持操作名白名单、只读禁写，并 Fail-Closed 拦截伪造 `operationName`、批量数组、别名多字段批量变更、根 Fragment 展开以及内联字面量/变量默认值走私。详见 [`examples/policies/multi-agent-gateway.yaml`](examples/policies/multi-agent-gateway.yaml) 与 [`examples/policies/aws-sigv4-and-hmac.yaml`](examples/policies/aws-sigv4-and-hmac.yaml)。
+
 ---
 
 ## 开箱策略模板、真实接入指南与生产防绕过部署

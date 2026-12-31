@@ -20,12 +20,14 @@ const maxJSONDepth = 64
 // together with the canonicalized request body (so the proxy forwards the exact
 // unambiguous representation that WireFuse inspected).
 type ExtractedIntent struct {
-	AmountMinor   *int64
-	AmountDisplay string
-	Payee         string
-	Currency      string
-	IntentHash    string
-	CanonicalBody []byte
+	AmountMinor      *int64
+	AmountDisplay    string
+	Payee            string
+	Currency         string
+	GraphQLOperation string
+	GraphQLType      string
+	IntentHash       string
+	CanonicalBody    []byte
 }
 
 // ValidateAndNormalizePath strictly validates an HTTP request path (and its
@@ -66,6 +68,14 @@ func ValidateAndNormalizePath(reqPath, rawPath string) (string, error) {
 // fields (if cfg != nil), produces a canonical body, and computes a
 // deterministic SHA-256 intent hash over the entire canonicalized request.
 func ExtractAndHash(method, host, path, rawQuery string, body []byte, cfg *ExtractConfig) (*ExtractedIntent, error) {
+	return ExtractAndHashForAgent("", method, host, path, rawQuery, body, cfg)
+}
+
+// ExtractAndHashForAgent behaves like ExtractAndHash while cryptographically
+// binding the authenticated agentID into IntentHash whenever agentID != "" so
+// one agent can never hijack or consume another agent's single-use approval.
+// When agentID == "", IntentHash is byte-for-byte identical to v0.1/v0.2.
+func ExtractAndHashForAgent(agentID, method, host, path, rawQuery string, body []byte, cfg *ExtractConfig) (*ExtractedIntent, error) {
 	canonQuery := rawQuery
 	var parsedQuery url.Values
 	if rawQuery != "" {
@@ -91,6 +101,8 @@ func ExtractAndHash(method, host, path, rawQuery string, body []byte, cfg *Extra
 			canonBody, err = extractStrictJSON(body, parsedQuery, cfg, out)
 		case "form":
 			canonBody, err = extractStrictForm(body, parsedQuery, cfg, out)
+		case "graphql":
+			canonBody, err = extractStrictGraphQL(body, parsedQuery, cfg, out)
 		default:
 			err = fmt.Errorf("policy: unsupported extract format %q", cfg.Format)
 		}
@@ -100,7 +112,7 @@ func ExtractAndHash(method, host, path, rawQuery string, body []byte, cfg *Extra
 	}
 
 	out.CanonicalBody = canonBody
-	out.IntentHash = hashCanonicalRequest(method, host, path, canonQuery, canonBody)
+	out.IntentHash = hashCanonicalRequestForAgent(agentID, method, host, path, canonQuery, canonBody)
 	return out, nil
 }
 
@@ -123,7 +135,17 @@ func ComputeIntentHash(method, host, path, rawQuery, format string, body []byte)
 }
 
 func hashCanonicalRequest(method, host, path, canonQuery string, canonBody []byte) string {
+	return hashCanonicalRequestForAgent("", method, host, path, canonQuery, canonBody)
+}
+
+func hashCanonicalRequestForAgent(agentID, method, host, path, canonQuery string, canonBody []byte) string {
 	h := sha256.New()
+	if agentID != "" {
+		h.Write([]byte("agent"))
+		h.Write([]byte{0})
+		h.Write([]byte(agentID))
+		h.Write([]byte{0})
+	}
 	h.Write([]byte(strings.ToUpper(strings.TrimSpace(method))))
 	h.Write([]byte{0})
 	h.Write([]byte(strings.ToLower(strings.TrimSpace(host))))
@@ -136,8 +158,8 @@ func hashCanonicalRequest(method, host, path, canonQuery string, canonBody []byt
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-// CanonicalizeBody strictly parses and normalizes JSON (rejecting duplicate or
-// case-conflicting object keys and trailing garbage) or
+// CanonicalizeBody strictly parses and normalizes JSON/GraphQL (rejecting
+// duplicate or case-conflicting object keys and trailing garbage) or
 // application/x-www-form-urlencoded payloads before hashing.
 func CanonicalizeBody(format string, body []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(body)
@@ -145,7 +167,7 @@ func CanonicalizeBody(format string, body []byte) ([]byte, error) {
 		return nil, nil
 	}
 	switch format {
-	case "json":
+	case "json", "graphql":
 		_, canon, err := strictParseJSON(trimmed)
 		return canon, err
 	case "form":

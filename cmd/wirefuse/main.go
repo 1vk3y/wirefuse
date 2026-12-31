@@ -226,6 +226,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 	gate.SetAuditSink(func(eventType string, t hitl.Ticket) error {
 		_, err := auditLog.Record(audit.Event{
 			RequestID:   t.RequestID,
+			AgentID:     t.AgentID,
 			EventType:   eventType,
 			Service:     t.Service,
 			Method:      t.Method,
@@ -257,8 +258,12 @@ func runServeContext(runCtx context.Context, args []string) error {
 				intentPreview = intentPreview[:19]
 			}
 			amtDisplay := hitl.FormatAmountWithCurrency(t.AmountDisplay, t.Currency)
-			fmt.Fprintf(os.Stderr, "\n[APPROVAL REQUIRED] id=%s service=%s %s %s%s amount=%s payee=%s intent=%s\n  -> Run: wirefuse approve %s --token %s\n\n",
-				t.ID, t.Service, t.Method, t.Host, t.Path, amtDisplay, t.Payee, intentPreview, t.ID, token)
+			agentPart := ""
+			if t.AgentID != "" {
+				agentPart = " agent=" + t.AgentID
+			}
+			fmt.Fprintf(os.Stderr, "\n[APPROVAL REQUIRED] id=%s%s service=%s %s %s%s amount=%s payee=%s intent=%s\n  -> Run: wirefuse approve %s --token %s\n\n",
+				t.ID, agentPart, t.Service, t.Method, t.Host, t.Path, amtDisplay, t.Payee, intentPreview, t.ID, token)
 			return nil
 		}),
 	}
@@ -338,11 +343,22 @@ func runServeContext(runCtx context.Context, args []string) error {
 		metricsReg.IncApprovalDecision(string(t.Status))
 	})
 
+	agentAuth, err := proxy.NewAgentAuthenticator(cfg, secStore)
+	if err != nil {
+		return err
+	}
+	serviceTransports, err := proxy.BuildServiceTransports(cfg, nil, *allowPrivate)
+	if err != nil {
+		return err
+	}
+
 	engine := policy.NewEngine(cfg, stateStore)
 	proxySrv := proxy.New(*listenAddr, proxy.Options{
 		CA:                   rootCA,
 		Engine:               engine,
 		Secrets:              secStore,
+		AgentAuth:            agentAuth,
+		ServiceTransports:    serviceTransports,
 		Gate:                 gate,
 		Audit:                auditLog,
 		Metrics:              metricsReg,
@@ -359,9 +375,17 @@ func runServeContext(runCtx context.Context, args []string) error {
 		Trigger        string `json:"trigger"`
 		Services       int    `json:"services"`
 		ShadowServices int    `json:"shadow_services"`
+		Agents         int    `json:"agents,omitempty"`
 		Secrets        int    `json:"secrets"`
 		ApprovalMode   string `json:"approval_mode"`
 		ApprovalTTL    string `json:"approval_ttl"`
+	}
+	closeTransports := func(m map[string]*http.Transport) {
+		for _, tr := range m {
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
 	}
 	reloadPolicy := func(trigger string) (reloadReport, int, error) {
 		reloadMu.Lock()
@@ -394,6 +418,28 @@ func runServeContext(runCtx context.Context, args []string) error {
 			})
 			return reloadReport{}, http.StatusBadRequest, secErr
 		}
+		newAgentAuth, authErr := proxy.NewAgentAuthenticator(newCfg, newSecStore)
+		if authErr != nil {
+			metricsReg.IncPolicyReload(false)
+			_, _ = auditLog.Record(audit.Event{
+				EventType: "POLICY_RELOAD_FAILED",
+				Decision:  "ERROR",
+				Reason:    "AGENT_AUTH_INVALID",
+				Note:      fmt.Sprintf("trigger=%s err=%v", trigger, authErr),
+			})
+			return reloadReport{}, http.StatusBadRequest, authErr
+		}
+		newServiceTransports, mtlsErr := proxy.BuildServiceTransports(newCfg, nil, *allowPrivate)
+		if mtlsErr != nil {
+			metricsReg.IncPolicyReload(false)
+			_, _ = auditLog.Record(audit.Event{
+				EventType: "POLICY_RELOAD_FAILED",
+				Decision:  "ERROR",
+				Reason:    "MTLS_CONFIG_ERROR",
+				Note:      fmt.Sprintf("trigger=%s err=%v", trigger, mtlsErr),
+			})
+			return reloadReport{}, http.StatusBadRequest, mtlsErr
+		}
 
 		prevEngine := proxySrv.Engine()
 		var prevCfg *policy.Config
@@ -401,6 +447,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 			prevCfg = prevEngine.Config()
 		}
 		if compatErr := policy.CheckReloadLedgerCompatibility(prevCfg, newCfg, stateStore); compatErr != nil {
+			closeTransports(newServiceTransports)
 			metricsReg.IncPolicyReload(false)
 			_, _ = auditLog.Record(audit.Event{
 				EventType: "POLICY_RELOAD_FAILED",
@@ -421,6 +468,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		// Re-check shutdown right before auditing & publishing reload so a slow
 		// LoadFile started just before shutdown cannot commit after closing began.
 		if shuttingDown.Load() || proxySrv.IsClosing() {
+			closeTransports(newServiceTransports)
 			metricsReg.IncPolicyReload(false)
 			return reloadReport{}, http.StatusServiceUnavailable, errors.New("wirefuse is shutting down; policy reload rejected")
 		}
@@ -431,6 +479,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		oldEnforcedUnits := policy.EnforcedServiceUnits(prevCfg)
 		newEnforcedUnits := policy.EnforcedServiceUnits(newCfg)
 		if bindErr := stateStore.BindEnforcedUnits(newEnforcedUnits); bindErr != nil {
+			closeTransports(newServiceTransports)
 			metricsReg.IncPolicyReload(false)
 			_, _ = auditLog.Record(audit.Event{
 				EventType: "POLICY_RELOAD_FAILED",
@@ -446,16 +495,17 @@ func runServeContext(runCtx context.Context, args []string) error {
 			EventType: "POLICY_RELOADED",
 			Decision:  "ALLOW",
 			Reason:    "HOT_RELOAD",
-			Note:      fmt.Sprintf("trigger=%s services=%d shadow=%d secrets=%d", trigger, len(newCfg.Services), shadowCount, len(newCfg.Secrets)),
+			Note:      fmt.Sprintf("trigger=%s services=%d shadow=%d agents=%d secrets=%d", trigger, len(newCfg.Services), shadowCount, len(newCfg.Agents), len(newCfg.Secrets)),
 		}); aerr != nil {
-			// Restore previous active unit bindings on audit rollback!
+			// Restore previous active unit bindings and release new transports on rollback!
+			closeTransports(newServiceTransports)
 			_ = stateStore.BindEnforcedUnits(oldEnforcedUnits)
 			metricsReg.IncPolicyReload(false)
 			return reloadReport{}, http.StatusServiceUnavailable, fmt.Errorf("audit policy reload failed (keeping previous policy): %w", aerr)
 		}
 
 		newEngine := policy.NewEngineWithCarryover(newCfg, stateStore, prevEngine)
-		proxySrv.Reload(newEngine, newSecStore)
+		proxySrv.ReloadRuntime(newEngine, newSecStore, newAgentAuth, newServiceTransports)
 		gate.UpdateDefaults(newCfg.ApprovalTTLDuration(), newCfg.Defaults.ApprovalMode)
 		metricsReg.IncPolicyReload(true)
 
@@ -464,11 +514,12 @@ func runServeContext(runCtx context.Context, args []string) error {
 			Trigger:        trigger,
 			Services:       len(newCfg.Services),
 			ShadowServices: shadowCount,
+			Agents:         len(newCfg.Agents),
 			Secrets:        len(newCfg.Secrets),
 			ApprovalMode:   newCfg.Defaults.ApprovalMode,
 			ApprovalTTL:    newCfg.Defaults.ApprovalTTL,
 		}
-		logger.Info("policy reloaded cleanly", "trigger", trigger, "services", rep.Services, "shadow_services", rep.ShadowServices, "secrets", rep.Secrets)
+		logger.Info("policy reloaded cleanly", "trigger", trigger, "services", rep.Services, "shadow_services", rep.ShadowServices, "agents", rep.Agents, "secrets", rep.Secrets)
 		return rep, http.StatusOK, nil
 	}
 
@@ -566,6 +617,19 @@ func runServeContext(runCtx context.Context, args []string) error {
 				}
 			}
 		}
+		var agentSpends []metrics.AgentSpendSnapshot
+		for key, spend := range stateStore.ActiveSpendSnapshots() {
+			svcName, agentID, cur := policy.ParseLedgerKey(key)
+			if agentID == "" && cur == "" {
+				continue
+			}
+			agentSpends = append(agentSpends, metrics.AgentSpendSnapshot{
+				Agent:      agentID,
+				Service:    svcName,
+				Currency:   cur,
+				SpendMinor: spend,
+			})
+		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
@@ -578,6 +642,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 				AuditBroken:       auditLog.BrokenErr() != nil,
 				AuditRecordsTotal: auditCount,
 				ServiceSpends:     svcSpends,
+				AgentSpends:       agentSpends,
 			})
 		}
 	})

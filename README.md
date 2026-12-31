@@ -265,6 +265,16 @@ Verify the SHA-256 audit log offline at any time:
   - `GET /metrics` — Prometheus Text Exposition Format (`wirefuse_requests_total`, `wirefuse_shadow_would_total`, `wirefuse_daily_spend_minor`, `wirefuse_daily_limit_minor`, `wirefuse_approval_wait_seconds`, `wirefuse_ledger_broken`, `wirefuse_audit_broken`, `wirefuse_policy_reloads_total`). Use stable logical service names (avoid ephemeral instance/deployment IDs in `services[].name`); each counter family enforces a strict `4,096`-series cap (folding overflow into `_overflow`).
 - **Upgrading active `v0.1.x` ledgers**: `v0.2.0` tags each persisted spend entry with its canonical accounting unit (`format`, `amount`, `amount_scale`, `currency`). If upgrading with active (`<24h`) untagged `v0.1.x` entries in `state.json`, WireFuse fails closed until you either let the 24h window expire or run once with `--migrate-legacy-state-units` using the matching historical `policy.yaml`.
 
+### 7. Multi-Agent Gateway & Signed Financial APIs (`v0.3.0`)
+
+- **Multi-Agent Principal Isolation (`agents:` + `Proxy-Authorization`)**: Authenticate AI agents via standard `HTTPS_PROXY=http://<agent_id>:<token>@127.0.0.1:8080` (`Basic` or `Bearer`, constant-time SHA-256 verification, zero tokens in YAML via `token_secret`). Supports disjoint per-agent route tiers on the same endpoint, independent `(agent_id, service)` 24h spend & RPM caps, agent-bound `intent_hash` preventing cross-agent approval hijacking, instant revocation of open keep-alive `CONNECT` tunnels on hot reload, and per-agent attribution across `audit.jsonl`, HITL cards, and `/metrics` (`wirefuse_agent_requests_total`, `wirefuse_agent_daily_spend_minor`, `wirefuse_proxy_auth_failures_total`).
+- **Upstream mTLS Client Certificates (`services[].tls`)**: Inject per-service client certificate/key pairs (strict `0600` key check + validity window check) and optional custom upstream `ca_file` without ever exposing private keys to agents—with zero-downtime certificate rotation via hot reload and full SSRF netguard retention.
+- **Proxy-Side Dynamic Request Signing (`services[].sign`)**: Pure-stdlib generic **HMAC** (`sha256`/`sha512`, `hex`/`base64`, header or trailing query parameter with auto-injected timestamp/nonce and single-pass non-recursive payload templates) and **AWS SigV4 (`AWS4-HMAC-SHA256`)** computed strictly after canonical body stabilization and HITL approval right before dispatch.
+- **Multi-Currency Guardrails & Strict GraphQL Inspection**:
+  - `rules.allowed_currencies`, independent per-currency `rules.currency_limits`, and exact `math/big` ceiling-rounded `rules.fx_rates_to_base` (zero `float64`, hot-reloadable FX rates).
+  - `extract.format: graphql` with pure-stdlib operation allowlists (`graphql_operations`), read-only mutation blocking (`graphql_deny_mutations`), and fail-closed defenses against spoofed `operationName`, JSON batch arrays, aliased multi-field batch mutations, root fragment spreads, and inline-literal / variable-default smuggling.
+  - See [`examples/policies/multi-agent-gateway.yaml`](examples/policies/multi-agent-gateway.yaml) and [`examples/policies/aws-sigv4-and-hmac.yaml`](examples/policies/aws-sigv4-and-hmac.yaml).
+
 ---
 
 ## Policy Configuration Example

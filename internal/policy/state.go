@@ -10,9 +10,46 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// FormatLedgerKey produces a canonical, unambiguous StateStore ledger key for
+// (service, agentID, currency). When agentID and currency are both empty, the
+// bare service name is returned for 100% backward compatibility with v0.1/v0.2.
+func FormatLedgerKey(service, agentID, currency string) string {
+	key := service
+	if agentID != "" {
+		key += "|agent=" + agentID
+	}
+	if currency != "" {
+		key += "|cur=" + strings.ToUpper(strings.TrimSpace(currency))
+	}
+	return key
+}
+
+// ParseLedgerKey splits a composite ledger key back into (service, agentID, currency).
+func ParseLedgerKey(key string) (service, agentID, currency string) {
+	parts := strings.Split(key, "|")
+	service = parts[0]
+	for _, p := range parts[1:] {
+		if strings.HasPrefix(p, "agent=") {
+			agentID = strings.TrimPrefix(p, "agent=")
+		} else if strings.HasPrefix(p, "cur=") {
+			currency = strings.TrimPrefix(p, "cur=")
+		}
+	}
+	return service, agentID, currency
+}
+
+// LedgerUnitScope strips any per-agent qualifier from ledgerKey so all agents
+// sharing the same (service, currency) bucket share one authoritative
+// accounting unit check.
+func LedgerUnitScope(ledgerKey string) string {
+	svc, _, cur := ParseLedgerKey(ledgerKey)
+	return FormatLedgerKey(svc, "", cur)
+}
 
 // SpendStatus tracks the lifecycle of a daily-spend ledger entry so uncertain
 // upstream dispatches are never mistakenly refunded.
@@ -376,12 +413,13 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 	now := s.now().UnixNano()
 
 	// Write-boundary unit invariant #1 (V020-P0-02-A): if an authoritative unit
-	// is currently bound for this service, refuse stale reservations captured
-	// under a different unit as well as untagged (empty-unit) reservations
-	// before touching the ledger.
-	if pinned, ok := s.activeUnits[service]; ok && pinned != "" && pinned != unit {
-		return "", 0, false, fmt.Errorf("%w: reservation unit %q conflicts with active ledger unit %s for service %q",
-			ErrIncompatibleLedgerUnit, unit, pinned, service)
+	// is currently bound for this ledger unit scope (service or service|cur=XXX),
+	// refuse stale reservations captured under a different unit as well as
+	// untagged (empty-unit) reservations before touching the ledger.
+	unitScope := LedgerUnitScope(service)
+	if pinned, ok := s.activeUnits[unitScope]; ok && pinned != "" && pinned != unit {
+		return "", 0, false, fmt.Errorf("%w: reservation unit %q conflicts with active ledger unit %s for scope %q",
+			ErrIncompatibleLedgerUnit, unit, pinned, unitScope)
 	}
 
 	existing := s.spends[service]
@@ -466,23 +504,72 @@ func (s *StateStore) CheckServiceUnitCompatibility(service, expectedUnit, legacy
 	return s.checkServiceUnitCompatibilityLocked(service, expectedUnit, legacyKnownUnit, s.now().UnixNano())
 }
 
-func (s *StateStore) checkServiceUnitCompatibilityLocked(service, expectedUnit, legacyKnownUnit string, now int64) error {
-	for _, e := range s.spends[service] {
-		active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
-			e.Status == SpendReserved || e.Status == SpendDispatching
-		if !active {
-			continue
+func (s *StateStore) checkServiceUnitCompatibilityLocked(unitScope, expectedUnit, legacyKnownUnit string, now int64) error {
+	keys := make([]string, 0, len(s.spends))
+	for k := range s.spends {
+		if LedgerUnitScope(k) == unitScope {
+			keys = append(keys, k)
 		}
-		if e.Unit != "" {
-			if e.Unit != expectedUnit {
-				return fmt.Errorf("%w: service %q has active ledger entries recorded under %s, cannot load with %s",
-					ErrIncompatibleLedgerUnit, service, e.Unit, expectedUnit)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, e := range s.spends[k] {
+			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
+				e.Status == SpendReserved || e.Status == SpendDispatching
+			if !active {
+				continue
 			}
+			if e.Unit != "" {
+				if e.Unit != expectedUnit {
+					return fmt.Errorf("%w: ledger key %q has active ledger entries recorded under %s, cannot load with %s",
+						ErrIncompatibleLedgerUnit, k, e.Unit, expectedUnit)
+				}
+				continue
+			}
+			if legacyKnownUnit == "" || legacyKnownUnit != expectedUnit {
+				return fmt.Errorf("%w: ledger key %q has active legacy (v0.1.x) ledger entries without a stored accounting unit; confirm your policy matches the historical unit and run once with --migrate-legacy-state-units (or wait for the 24h rolling window to expire)",
+					ErrIncompatibleLedgerUnit, k)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckActiveLedgerScopesMatch rejects hot reloads or startups that switch an
+// enforced service between bare single-currency ("svc") and per-currency
+// ("svc|cur=XXX") ledger schemas while active 24h spend entries still exist
+// under the old schema (preventing silent daily cap resets).
+func (s *StateStore) CheckActiveLedgerScopesMatch(enforcedServices map[string]struct{}, expectedUnits map[string]string) error {
+	if s == nil || len(enforcedServices) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkActiveLedgerScopesMatchLocked(enforcedServices, expectedUnits, s.now().UnixNano())
+}
+
+func (s *StateStore) checkActiveLedgerScopesMatchLocked(enforcedServices map[string]struct{}, expectedUnits map[string]string, now int64) error {
+	keys := make([]string, 0, len(s.spends))
+	for k := range s.spends {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		baseSvc, _, _ := ParseLedgerKey(k)
+		if _, enforced := enforcedServices[baseSvc]; !enforced {
 			continue
 		}
-		if legacyKnownUnit == "" || legacyKnownUnit != expectedUnit {
-			return fmt.Errorf("%w: service %q has active legacy (v0.1.x) ledger entries without a stored accounting unit; confirm your policy matches the historical unit and run once with --migrate-legacy-state-units (or wait for the 24h rolling window to expire)",
-				ErrIncompatibleLedgerUnit, service)
+		scope := LedgerUnitScope(k)
+		if _, ok := expectedUnits[scope]; ok {
+			continue
+		}
+		for _, e := range s.spends[k] {
+			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
+				e.Status == SpendReserved || e.Status == SpendDispatching
+			if active {
+				return fmt.Errorf("%w: active ledger key %q (scope %q) is incompatible with reloaded currency schema for service %q; drain or wait for 24h expiry before switching currency_limits mode",
+					ErrIncompatibleLedgerUnit, k, scope, baseSvc)
+			}
 		}
 	}
 	return nil
@@ -501,7 +588,7 @@ func (s *StateStore) PendingMigration() *PendingMigration {
 
 // ClearPendingMigration atomically clears the crash-recovery migration marker
 // after the corresponding STATE_LEGACY_UNITS_MIGRATED audit event has been
-// durably persisted (V020-P1-FINAL-01).
+// durably persisted (V020-P1-FINAL-01 & V020-R4-P3-01).
 func (s *StateStore) ClearPendingMigration(migrationID string) error {
 	if s == nil {
 		return nil
@@ -514,7 +601,7 @@ func (s *StateStore) ClearPendingMigration(migrationID string) error {
 	if s.pendingMigration == nil {
 		return nil
 	}
-	if migrationID != "" && s.pendingMigration.ID != migrationID {
+	if migrationID == "" || s.pendingMigration.ID != migrationID {
 		return fmt.Errorf("policy: pending migration ID mismatch: active=%q clear=%q", s.pendingMigration.ID, migrationID)
 	}
 	if err := s.persistSnapshotLocked(s.requests, s.spends, nil); err != nil {
@@ -579,14 +666,20 @@ func (s *StateStore) BindEnforcedUnits(units map[string]string) error {
 	}
 	now := s.now().UnixNano()
 	svcs := make([]string, 0, len(units))
+	enforcedSvcNames := make(map[string]struct{}, len(units))
 	for svc := range units {
 		svcs = append(svcs, svc)
+		baseSvc, _, _ := ParseLedgerKey(svc)
+		enforcedSvcNames[baseSvc] = struct{}{}
 	}
 	sort.Strings(svcs)
 	for _, svc := range svcs {
 		if err := s.checkServiceUnitCompatibilityLocked(svc, units[svc], "", now); err != nil {
 			return err
 		}
+	}
+	if err := s.checkActiveLedgerScopesMatchLocked(enforcedSvcNames, units, now); err != nil {
+		return err
 	}
 	next := make(map[string]string, len(units))
 	for k, v := range units {
@@ -630,6 +723,7 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 
 	for _, svc := range svcs {
 		entries := s.spends[svc]
+		unitScope := LedgerUnitScope(svc)
 		kept := make([]spendEntry, 0, len(entries))
 		for _, e := range entries {
 			active := isWithinRollingWindow(e.effectiveTimestamp(), now, dailySpendWindow) ||
@@ -638,7 +732,7 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 				continue
 			}
 			if e.Unit == "" {
-				targetUnit := units[svc]
+				targetUnit := units[unitScope]
 				if targetUnit == "" {
 					return nil, fmt.Errorf("%w: cannot migrate active legacy ledger entries for service %q without an enforced daily_limit policy declaring its accounting unit",
 						ErrIncompatibleLedgerUnit, svc)
@@ -646,7 +740,7 @@ func (s *StateStore) MigrateLegacyUnits(units map[string]string) (*PendingMigrat
 				e.Unit = targetUnit
 				migratedServices[svc] = targetUnit
 				migrated++
-			} else if targetUnit := units[svc]; targetUnit != "" && e.Unit != targetUnit {
+			} else if targetUnit := units[unitScope]; targetUnit != "" && e.Unit != targetUnit {
 				return nil, fmt.Errorf("%w: service %q already has tagged ledger entries under %s, cannot migrate to %s",
 					ErrIncompatibleLedgerUnit, svc, e.Unit, targetUnit)
 			}
@@ -814,6 +908,31 @@ func (s *StateStore) DailySpendSnapshot(service string) int64 {
 		}
 	}
 	return sum
+}
+
+// ActiveSpendSnapshots returns a snapshot of rolling 24h spend across every
+// ledger key currently holding active entries (including per-agent and
+// per-currency composite keys).
+func (s *StateStore) ActiveSpendSnapshots() map[string]int64 {
+	out := make(map[string]int64)
+	if s == nil {
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := s.now().UnixNano() - int64(24*time.Hour)
+	for key, entries := range s.spends {
+		var sum int64
+		for _, e := range entries {
+			if e.effectiveTimestamp() >= cutoff {
+				sum += e.AmountMinor
+			}
+		}
+		if sum > 0 {
+			out[key] = sum
+		}
+	}
+	return out
 }
 
 // SpendStatusOf returns the recorded status of a reservation ID (useful for tests/diagnostics).

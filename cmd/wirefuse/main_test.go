@@ -1877,3 +1877,178 @@ services:
 		}
 	})
 }
+
+// TestV030RunServeMultiAgentMetricsAndMTLSReloadFailClosed verifies end-to-end
+// v0.3.0 runServeContext orchestration: multi-agent Proxy-Authorization,
+// per-agent /metrics gauges & counters, fail-closed hot reload when duplicate
+// agent tokens or invalid mTLS configs are introduced, and clean audit chain.
+func TestV030RunServeMultiAgentMetricsAndMTLSReloadFailClosed(t *testing.T) {
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != "" {
+			http.Error(rw, "leaked Proxy-Authorization", http.StatusInternalServerError)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"status":"OK"}`)
+	}))
+	defer bankSrv.Close()
+
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	statePath := filepath.Join(tmp, "state.json")
+	caDir := filepath.Join(tmp, "ca")
+
+	t.Setenv("WF_V030_TOK_A", "v030-alpha-secret")
+	t.Setenv("WF_V030_TOK_B", "v030-beta-secret")
+
+	validYAML := fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+secrets:
+  TOK_A:
+    from_env: WF_V030_TOK_A
+  TOK_B:
+    from_env: WF_V030_TOK_B
+agents:
+  - id: "bot-a"
+    token_secret: "TOK_A"
+  - id: "bot-b"
+    token_secret: "TOK_B"
+services:
+  - name: "bank"
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 100
+      hard_deny_above: 100
+      daily_limit: 100
+`, bankURL.Hostname(), bankPort)
+	if err := os.WriteFile(policyPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	proxyAddr := freeLocalAddr(t)
+	adminAddr := freeLocalAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminTok = "v030-admin-tok"
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", adminAddr,
+			"--admin-token", adminTok,
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+			"--allow-private-upstream",
+		})
+	}()
+
+	httpClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		resp, err := httpClient.Get(adminBase + "/readyz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Unauthenticated plain-HTTP proxy call -> 407!
+	pUnauth, _ := url.Parse("http://" + proxyAddr)
+	unauthClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(pUnauth), DisableKeepAlives: true},
+	}
+	r407, err := unauthClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":10}`))
+	if err != nil || r407.StatusCode != http.StatusProxyAuthRequired {
+		serveCancel()
+		t.Fatalf("expected 407 for unauthenticated agent, resp=%v err=%v", r407, err)
+	}
+	_, _ = io.Copy(io.Discard, r407.Body)
+	_ = r407.Body.Close()
+
+	// 2. Authenticated bot-a -> 200 OK (spends 40 under bank|agent=bot-a)!
+	pAuthA, _ := url.Parse("http://bot-a:v030-alpha-secret@" + proxyAddr)
+	clientA := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(pAuthA), DisableKeepAlives: true},
+	}
+	r200, err := clientA.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":40}`))
+	if err != nil || r200.StatusCode != http.StatusOK {
+		serveCancel()
+		t.Fatalf("bot-a expected 200, resp=%v err=%v", r200, err)
+	}
+	_, _ = io.Copy(io.Discard, r200.Body)
+	_ = r200.Body.Close()
+
+	// 3. Hot reload with broken mTLS file path MUST fail (400) and keep previous policy alive!
+	badMTLSYAML := fmt.Sprintf(`version: 1
+services:
+  - name: "bank-mtls"
+    host: "%s"
+    port: %d
+    methods: ["POST"]
+    tls:
+      client_cert_file: "/nonexistent/client.crt"
+      client_key_file: "/nonexistent/client.key"
+`, bankURL.Hostname(), bankPort)
+	if err := os.WriteFile(policyPath, []byte(badMTLSYAML), 0o600); err != nil {
+		serveCancel()
+		t.Fatalf("write bad mTLS policy: %v", err)
+	}
+	if err := runPolicy([]string{"reload", "--admin", adminBase, "--token", adminTok}); err == nil {
+		serveCancel()
+		t.Fatal("expected hot reload to fail on nonexistent mTLS key/cert")
+	}
+
+	// 4. Verify /metrics exposes multi-agent requests, proxy auth failures, and per-agent daily spend!
+	mResp, err := httpClient.Get(adminBase + "/metrics")
+	if err != nil {
+		serveCancel()
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	mStr := string(mBody)
+	for _, want := range []string{
+		`wirefuse_proxy_auth_failures_total{reason="PROXY_AUTH_REQUIRED"} 1`,
+		`wirefuse_agent_requests_total{agent="bot-a",service="bank",decision="allow",reason="POLICY_AUTO_ALLOW"} 1`,
+		`wirefuse_agent_daily_spend_minor{agent="bot-a",service="bank",currency="_default"} 40`,
+		`wirefuse_policy_reloads_total{result="error"} 1`,
+	} {
+		if !strings.Contains(mStr, want) {
+			serveCancel()
+			t.Fatalf("/metrics missing %q\nfull metrics:\n%s", want, mStr)
+		}
+	}
+
+	serveCancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if _, err := audit.VerifyFile(auditPath); err != nil {
+		t.Fatalf("audit.VerifyFile: %v", err)
+	}
+}

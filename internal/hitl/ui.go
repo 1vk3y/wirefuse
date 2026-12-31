@@ -342,6 +342,9 @@ const approvalUIHTML = `<!DOCTYPE html>
     const grid = document.createElement("div");
     grid.className = "grid";
     grid.appendChild(makeField("Ticket ID", tk.id));
+    if (tk.agent_id) {
+      grid.appendChild(makeField("Agent", tk.agent_id));
+    }
     grid.appendChild(makeField("Payee", tk.payee || "(none)"));
     grid.appendChild(makeField("Target", tk.method + " " + tk.host + tk.path));
     grid.appendChild(makeField("Reason", tk.reason));

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,8 +24,18 @@ type Config struct {
 	Version          int                     `yaml:"version"`
 	Defaults         DefaultsConfig          `yaml:"defaults"`
 	Secrets          map[string]secrets.Spec `yaml:"secrets,omitempty"`
+	Agents           []AgentConfig           `yaml:"agents,omitempty"`
 	Services         []ServiceRule           `yaml:"services"`
 	strictSecretRefs bool
+}
+
+// AgentConfig declares an authenticated AI agent principal for multi-agent
+// Proxy-Authorization isolation (v0.3.0). When Config.Agents is non-empty,
+// every proxied request MUST authenticate with a declared, enabled agent token.
+type AgentConfig struct {
+	ID          string `yaml:"id"`
+	TokenSecret string `yaml:"token_secret"`
+	Disabled    bool   `yaml:"disabled,omitempty"`
 }
 
 // DefaultsConfig defines global fail-closed defaults.
@@ -36,6 +47,40 @@ type DefaultsConfig struct {
 	MaxBodyBytes  int64  `yaml:"max_body_bytes"`
 }
 
+// TLSConfig configures per-service upstream mTLS client certificate injection
+// and/or an optional custom upstream CA bundle (v0.3.0).
+type TLSConfig struct {
+	ClientCertFile string `yaml:"client_cert_file,omitempty"`
+	ClientKeyFile  string `yaml:"client_key_file,omitempty"`
+	CAFile         string `yaml:"ca_file,omitempty"`
+}
+
+// SignConfig configures proxy-side dynamic cryptographic request signing
+// computed right before upstream dispatch (v0.3.0).
+type SignConfig struct {
+	Type string `yaml:"type"` // "hmac" or "aws_sigv4"
+
+	// Generic HMAC signing options (type == "hmac").
+	Secret              string `yaml:"secret,omitempty"`
+	Algorithm           string `yaml:"algorithm,omitempty"`             // "sha256" (default) or "sha512"
+	Encoding            string `yaml:"encoding,omitempty"`              // "hex" (default) or "base64"
+	Header              string `yaml:"header,omitempty"`                // output header name (exclusive with query_param)
+	QueryParam          string `yaml:"query_param,omitempty"`           // OR output query parameter name
+	HeaderPrefix        string `yaml:"header_prefix,omitempty"`         // optional header value prefix (e.g. "sha256=")
+	TimestampHeader     string `yaml:"timestamp_header,omitempty"`      // optional auto-injected timestamp header
+	TimestampQueryParam string `yaml:"timestamp_query_param,omitempty"` // optional auto-injected timestamp query param
+	TimestampFormat     string `yaml:"timestamp_format,omitempty"`      // "unix" (default), "unix_ms", or "rfc3339"
+	NonceHeader         string `yaml:"nonce_header,omitempty"`          // optional auto-injected CSPRNG hex nonce header
+	PayloadTemplate     string `yaml:"payload_template,omitempty"`      // template over validated request fields
+
+	// AWS Signature Version 4 options (type == "aws_sigv4").
+	AccessKeySecret    string `yaml:"access_key_secret,omitempty"`
+	SecretKeySecret    string `yaml:"secret_key_secret,omitempty"`
+	SessionTokenSecret string `yaml:"session_token_secret,omitempty"`
+	Region             string `yaml:"region,omitempty"`
+	Service            string `yaml:"service,omitempty"`
+}
+
 // ServiceRule defines matching, credential injection, semantic extraction, and
 // financial guardrails for an upstream API endpoint.
 type ServiceRule struct {
@@ -44,9 +89,12 @@ type ServiceRule struct {
 	Port              *int           `yaml:"port,omitempty"`
 	AllowInsecureHTTP bool           `yaml:"allow_insecure_http,omitempty"`
 	Enforcement       string         `yaml:"enforcement,omitempty"` // "enforce" (default) or "shadow" (dry-run)
+	Agents            []string       `yaml:"agents,omitempty"`      // optional principal allowlist when Config.Agents is set
 	PathPrefix        string         `yaml:"path_prefix,omitempty"`
 	Methods           []string       `yaml:"methods"`
+	TLS               *TLSConfig     `yaml:"tls,omitempty"`
 	Inject            InjectConfig   `yaml:"inject,omitempty"`
+	Sign              *SignConfig    `yaml:"sign,omitempty"`
 	Extract           *ExtractConfig `yaml:"extract,omitempty"`
 	Rules             GuardrailRules `yaml:"rules,omitempty"`
 }
@@ -94,27 +142,44 @@ func (ic *InjectConfig) AllowedSecretSet() map[string]struct{} {
 // ExtractConfig instructs WireFuse how to parse financial semantics from the
 // request payload.
 type ExtractConfig struct {
-	Format          string `yaml:"format"` // "json" or "form"
-	Amount          string `yaml:"amount,omitempty"`
-	AmountScale     int64  `yaml:"amount_scale,omitempty"`      // default 1; power of 10 (e.g. 100 for major USD -> cents)
-	MinorUnitDigits *int   `yaml:"minor_unit_digits,omitempty"` // optional display decimal digits (e.g. 2 for Stripe cents)
-	Payee           string `yaml:"payee,omitempty"`
-	Currency        string `yaml:"currency,omitempty"`
-	CurrencyDefault string `yaml:"currency_default,omitempty"`
-	RequireAmount   *bool  `yaml:"require_amount,omitempty"`
+	Format               string   `yaml:"format"` // "json", "form", or "graphql"
+	Amount               string   `yaml:"amount,omitempty"`
+	AmountScale          int64    `yaml:"amount_scale,omitempty"`      // default 1; power of 10 (e.g. 100 for major USD -> cents)
+	MinorUnitDigits      *int     `yaml:"minor_unit_digits,omitempty"` // optional display decimal digits (e.g. 2 for Stripe cents)
+	Payee                string   `yaml:"payee,omitempty"`
+	Currency             string   `yaml:"currency,omitempty"`
+	CurrencyDefault      string   `yaml:"currency_default,omitempty"`
+	RequireAmount        *bool    `yaml:"require_amount,omitempty"`
+	GraphQLOperations    []string `yaml:"graphql_operations,omitempty"`     // optional allowlist of GraphQL operation names
+	GraphQLDenyMutations bool     `yaml:"graphql_deny_mutations,omitempty"` // optional read-only enforcement for GraphQL
+}
+
+// CurrencyLimit defines per-currency amount thresholds and rolling 24h cap for
+// multi-currency endpoints (v0.3.0).
+type CurrencyLimit struct {
+	AutoAllowMax  *int64 `yaml:"auto_allow_max,omitempty"`
+	EscalateAbove *int64 `yaml:"escalate_above,omitempty"`
+	HardDenyAbove *int64 `yaml:"hard_deny_above,omitempty"`
+	DailyLimit    *int64 `yaml:"daily_limit,omitempty"`
 }
 
 // GuardrailRules defines deterministic financial/action controls.
 type GuardrailRules struct {
-	PayeeDenylist        []string `yaml:"payee_denylist,omitempty"`
-	PayeeAllowlist       []string `yaml:"payee_allowlist,omitempty"`
-	UnlistedPayeeAction  string   `yaml:"unlisted_payee_action,omitempty"` // "escalate" (default) or "deny"
-	AutoAllowMax         *int64   `yaml:"auto_allow_max,omitempty"`
-	EscalateAbove        *int64   `yaml:"escalate_above,omitempty"`
-	HardDenyAbove        *int64   `yaml:"hard_deny_above,omitempty"`
-	DailyLimit           *int64   `yaml:"daily_limit,omitempty"`
-	MaxRequestsPerMinute int      `yaml:"max_requests_per_minute,omitempty"`
-	AlwaysEscalate       bool     `yaml:"always_escalate,omitempty"`
+	PayeeDenylist        []string                 `yaml:"payee_denylist,omitempty"`
+	PayeeAllowlist       []string                 `yaml:"payee_allowlist,omitempty"`
+	UnlistedPayeeAction  string                   `yaml:"unlisted_payee_action,omitempty"` // "escalate" (default) or "deny"
+	AutoAllowMax         *int64                   `yaml:"auto_allow_max,omitempty"`
+	EscalateAbove        *int64                   `yaml:"escalate_above,omitempty"`
+	HardDenyAbove        *int64                   `yaml:"hard_deny_above,omitempty"`
+	DailyLimit           *int64                   `yaml:"daily_limit,omitempty"`
+	AllowedCurrencies    []string                 `yaml:"allowed_currencies,omitempty"`
+	CurrencyLimits       map[string]CurrencyLimit `yaml:"currency_limits,omitempty"`
+	BaseCurrency         string                   `yaml:"base_currency,omitempty"`
+	FXRatesToBase        map[string]string        `yaml:"fx_rates_to_base,omitempty"`
+	MaxRequestsPerMinute int                      `yaml:"max_requests_per_minute,omitempty"`
+	AlwaysEscalate       bool                     `yaml:"always_escalate,omitempty"`
+
+	parsedFXRates map[string]FXRate // normalized in NormalizeAndValidate
 }
 
 // LoadFile reads, parses strictly (rejecting unknown YAML fields and
@@ -220,6 +285,27 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 	}
 
+	// Validate declared multi-agent principals (v0.3.0).
+	declaredAgents := make(map[string]struct{}, len(c.Agents))
+	for i := range c.Agents {
+		ag := &c.Agents[i]
+		ag.ID = strings.TrimSpace(ag.ID)
+		if !isValidAgentID(ag.ID) {
+			return fmt.Errorf("policy: agents[%d].id %q must be 1-64 chars of [a-zA-Z0-9._-]", i, ag.ID)
+		}
+		if _, dup := declaredAgents[ag.ID]; dup {
+			return fmt.Errorf("policy: duplicate agent id %q", ag.ID)
+		}
+		declaredAgents[ag.ID] = struct{}{}
+		ag.TokenSecret = strings.TrimSpace(ag.TokenSecret)
+		if ag.TokenSecret == "" {
+			return fmt.Errorf("policy: agent %q token_secret is required", ag.ID)
+		}
+		if (c.strictSecretRefs || len(c.Secrets) > 0) && !secretDeclared(c.Secrets, ag.TokenSecret) {
+			return fmt.Errorf("policy: agent %q token_secret references undeclared secret %q", ag.ID, ag.TokenSecret)
+		}
+	}
+
 	seenNames := make(map[string]struct{}, len(c.Services))
 	for i := range c.Services {
 		svc := &c.Services[i]
@@ -227,10 +313,34 @@ func (c *Config) NormalizeAndValidate() error {
 		if svc.Name == "" {
 			return fmt.Errorf("policy: services[%d].name is required", i)
 		}
+		if strings.Contains(svc.Name, "|") {
+			return fmt.Errorf("policy: service name %q cannot contain reserved delimiter '|'", svc.Name)
+		}
 		if _, dup := seenNames[svc.Name]; dup {
 			return fmt.Errorf("policy: duplicate service name %q", svc.Name)
 		}
 		seenNames[svc.Name] = struct{}{}
+
+		if len(svc.Agents) > 0 {
+			if len(c.Agents) == 0 {
+				return fmt.Errorf("policy: service %q declares agents allowlist without top-level agents configuration (fail-closed)", svc.Name)
+			}
+			seenSvcAgents := make(map[string]struct{}, len(svc.Agents))
+			for j, aid := range svc.Agents {
+				aid = strings.TrimSpace(aid)
+				if aid == "" {
+					return fmt.Errorf("policy: service %q has empty entry in agents", svc.Name)
+				}
+				if _, ok := declaredAgents[aid]; !ok {
+					return fmt.Errorf("policy: service %q references undeclared agent %q", svc.Name, aid)
+				}
+				if _, dup := seenSvcAgents[aid]; dup {
+					return fmt.Errorf("policy: service %q lists duplicate agent %q", svc.Name, aid)
+				}
+				seenSvcAgents[aid] = struct{}{}
+				svc.Agents[j] = aid
+			}
+		}
 
 		svc.Host = strings.ToLower(strings.TrimSpace(svc.Host))
 		if svc.Host == "" {
@@ -281,10 +391,34 @@ func (c *Config) NormalizeAndValidate() error {
 			return err
 		}
 
+		// Validate upstream mTLS configuration (v0.3.0).
+		if svc.TLS != nil {
+			if err := validateServiceTLS(svc); err != nil {
+				return err
+			}
+		}
+
+		// Validate proxy-side dynamic request signing configuration (v0.3.0).
+		if svc.Sign != nil {
+			if err := validateServiceSign(svc, c.Secrets, c.strictSecretRefs); err != nil {
+				return err
+			}
+		}
+
 		if svc.Extract != nil {
 			svc.Extract.Format = strings.ToLower(strings.TrimSpace(svc.Extract.Format))
-			if svc.Extract.Format != "json" && svc.Extract.Format != "form" {
-				return fmt.Errorf("policy: service %q extract.format must be 'json' or 'form', got %q", svc.Name, svc.Extract.Format)
+			if svc.Extract.Format != "json" && svc.Extract.Format != "form" && svc.Extract.Format != "graphql" {
+				return fmt.Errorf("policy: service %q extract.format must be 'json', 'form', or 'graphql', got %q", svc.Name, svc.Extract.Format)
+			}
+			if svc.Extract.Format != "graphql" && (len(svc.Extract.GraphQLOperations) > 0 || svc.Extract.GraphQLDenyMutations) {
+				return fmt.Errorf("policy: service %q graphql_* extraction options require extract.format='graphql'", svc.Name)
+			}
+			for j, op := range svc.Extract.GraphQLOperations {
+				op = strings.TrimSpace(op)
+				if op == "" {
+					return fmt.Errorf("policy: service %q extract.graphql_operations contains empty operation name", svc.Name)
+				}
+				svc.Extract.GraphQLOperations[j] = op
 			}
 			if svc.Extract.AmountScale == 0 {
 				svc.Extract.AmountScale = 1
@@ -296,6 +430,9 @@ func (c *Config) NormalizeAndValidate() error {
 				return fmt.Errorf("policy: service %q extract.minor_unit_digits must be between 0 and 9", svc.Name)
 			}
 			svc.Extract.CurrencyDefault = strings.ToUpper(strings.TrimSpace(svc.Extract.CurrencyDefault))
+			if svc.Extract.CurrencyDefault != "" && !isValidCurrencyCode(svc.Extract.CurrencyDefault) {
+				return fmt.Errorf("policy: service %q extract.currency_default %q must be 2-12 uppercase alphanumeric chars", svc.Name, svc.Extract.CurrencyDefault)
+			}
 		}
 
 		r := &svc.Rules
@@ -305,29 +442,14 @@ func (c *Config) NormalizeAndValidate() error {
 		if r.UnlistedPayeeAction != "escalate" && r.UnlistedPayeeAction != "deny" {
 			return fmt.Errorf("policy: service %q rules.unlisted_payee_action must be 'escalate' or 'deny'", svc.Name)
 		}
-		if r.AutoAllowMax != nil && *r.AutoAllowMax < 0 {
-			return fmt.Errorf("policy: service %q rules.auto_allow_max cannot be negative", svc.Name)
-		}
-		if r.EscalateAbove != nil && *r.EscalateAbove < 0 {
-			return fmt.Errorf("policy: service %q rules.escalate_above cannot be negative", svc.Name)
-		}
-		if r.HardDenyAbove != nil && *r.HardDenyAbove < 0 {
-			return fmt.Errorf("policy: service %q rules.hard_deny_above cannot be negative", svc.Name)
-		}
-		if r.DailyLimit != nil && *r.DailyLimit < 0 {
-			return fmt.Errorf("policy: service %q rules.daily_limit cannot be negative", svc.Name)
+		if err := validateLimitThresholds(svc.Name, "", r.AutoAllowMax, r.EscalateAbove, r.HardDenyAbove, r.DailyLimit); err != nil {
+			return err
 		}
 		if r.MaxRequestsPerMinute < 0 {
 			return fmt.Errorf("policy: service %q rules.max_requests_per_minute cannot be negative", svc.Name)
 		}
-		if r.AutoAllowMax != nil && r.HardDenyAbove != nil && *r.AutoAllowMax > *r.HardDenyAbove {
-			return fmt.Errorf("policy: service %q rules.auto_allow_max (%d) exceeds hard_deny_above (%d)", svc.Name, *r.AutoAllowMax, *r.HardDenyAbove)
-		}
-		if r.EscalateAbove != nil && r.HardDenyAbove != nil && *r.EscalateAbove > *r.HardDenyAbove {
-			return fmt.Errorf("policy: service %q rules.escalate_above (%d) exceeds hard_deny_above (%d)", svc.Name, *r.EscalateAbove, *r.HardDenyAbove)
-		}
-		if r.AutoAllowMax != nil && r.EscalateAbove != nil && *r.AutoAllowMax > *r.EscalateAbove {
-			return fmt.Errorf("policy: service %q rules.auto_allow_max (%d) exceeds escalate_above (%d)", svc.Name, *r.AutoAllowMax, *r.EscalateAbove)
+		if err := validateMultiCurrencyRules(svc); err != nil {
+			return err
 		}
 		if r.HasAmountRules() && (svc.Extract == nil || svc.Extract.Amount == "") {
 			return fmt.Errorf("policy: service %q configures amount rules without extract.amount", svc.Name)
@@ -347,12 +469,12 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 	}
 
-	// Reject ambiguous duplicate routes with overlapping methods and effective ports.
+	// Reject ambiguous duplicate routes with overlapping methods, effective ports, and agents.
 	for i := 0; i < len(c.Services); i++ {
 		for j := i + 1; j < len(c.Services); j++ {
 			a, b := &c.Services[i], &c.Services[j]
-			if a.Host == b.Host && a.PathPrefix == b.PathPrefix && effectivePortsOverlap(a, b) && methodsOverlap(a.Methods, b.Methods) {
-				return fmt.Errorf("policy: ambiguous overlapping services %q and %q share host=%s path_prefix=%s with overlapping ports and methods", a.Name, b.Name, a.Host, a.PathPrefix)
+			if a.Host == b.Host && a.PathPrefix == b.PathPrefix && effectivePortsOverlap(a, b) && methodsOverlap(a.Methods, b.Methods) && agentsOverlap(a.Agents, b.Agents) {
+				return fmt.Errorf("policy: ambiguous overlapping services %q and %q share host=%s path_prefix=%s with overlapping ports, methods, and agents", a.Name, b.Name, a.Host, a.PathPrefix)
 			}
 		}
 	}
@@ -387,7 +509,30 @@ func validateServiceSecretRefs(svc *ServiceRule, declared map[string]secrets.Spe
 
 // HasAmountRules reports whether any numeric spending guardrail is configured.
 func (r *GuardrailRules) HasAmountRules() bool {
-	return r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil
+	return r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil || len(r.CurrencyLimits) > 0
+}
+
+// HasDailyLimit reports whether the service configures either a single daily_limit
+// or any per-currency daily_limit.
+func (r *GuardrailRules) HasDailyLimit() bool {
+	if r.DailyLimit != nil {
+		return true
+	}
+	for _, cl := range r.CurrencyLimits {
+		if cl.DailyLimit != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// FXRateFor returns the parsed FX rate converting cur into BaseCurrency.
+func (r *GuardrailRules) FXRateFor(cur string) (FXRate, bool) {
+	if r == nil || len(r.parsedFXRates) == 0 {
+		return FXRate{}, false
+	}
+	rate, ok := r.parsedFXRates[strings.ToUpper(strings.TrimSpace(cur))]
+	return rate, ok
 }
 
 // ErrIncompatibleLedgerUnit is returned when a hot reload attempts to change
@@ -399,7 +544,7 @@ var ErrIncompatibleLedgerUnit = errors.New("policy: incompatible ledger accounti
 // ServiceAccountingUnit returns a canonical identifier describing how one minor
 // ledger unit is computed for svc. Returns "" if svc does not extract amounts.
 // Note: minor_unit_digits is display-only and intentionally excluded here; the
-// unit identity captures format, amount field, amount_scale, and currency semantics.
+// unit identity captures format, amount field, amount_scale, and currency/base semantics.
 func ServiceAccountingUnit(svc *ServiceRule) string {
 	if svc == nil || svc.Extract == nil || strings.TrimSpace(svc.Extract.Amount) == "" {
 		return ""
@@ -408,17 +553,36 @@ func ServiceAccountingUnit(svc *ServiceRule) string {
 	if scale <= 0 {
 		scale = 1
 	}
-	return fmt.Sprintf("fmt=%s|amt=%s|scale=%d|cur=%s|curdef=%s",
+	base := fmt.Sprintf("fmt=%s|amt=%s|scale=%d|cur=%s|curdef=%s",
 		strings.ToLower(strings.TrimSpace(svc.Extract.Format)),
 		strings.TrimSpace(svc.Extract.Amount),
 		scale,
 		strings.TrimSpace(svc.Extract.Currency),
 		strings.ToUpper(strings.TrimSpace(svc.Extract.CurrencyDefault)),
 	)
+	if svc.Rules.BaseCurrency != "" {
+		base += "|base=" + svc.Rules.BaseCurrency
+	}
+	return base
 }
 
-// EnforcedServiceUnits returns the map of service name -> canonical accounting
-// unit for every enforced service in cfg that configures a daily_limit.
+// ServiceCurrencyAccountingUnit returns the canonical accounting unit for a
+// specific currency bucket under rules.currency_limits.
+func ServiceCurrencyAccountingUnit(svc *ServiceRule, currency string) string {
+	base := ServiceAccountingUnit(svc)
+	if base == "" {
+		return ""
+	}
+	cur := strings.ToUpper(strings.TrimSpace(currency))
+	if cur == "" {
+		return base
+	}
+	return base + "|curval=" + cur
+}
+
+// EnforcedServiceUnits returns the map of ledger unit scope -> canonical
+// accounting unit for every enforced service in cfg that configures a daily_limit
+// (either single-currency/FX under svc.Name or per-currency under svc.Name|cur=XXX).
 func EnforcedServiceUnits(cfg *Config) map[string]string {
 	units := make(map[string]string)
 	if cfg == nil {
@@ -426,7 +590,21 @@ func EnforcedServiceUnits(cfg *Config) map[string]string {
 	}
 	for i := range cfg.Services {
 		svc := &cfg.Services[i]
-		if svc.Rules.DailyLimit == nil || svc.IsShadow() {
+		if svc.IsShadow() {
+			continue
+		}
+		if len(svc.Rules.CurrencyLimits) > 0 {
+			for cur, cl := range svc.Rules.CurrencyLimits {
+				if cl.DailyLimit == nil {
+					continue
+				}
+				if u := ServiceCurrencyAccountingUnit(svc, cur); u != "" {
+					units[FormatLedgerKey(svc.Name, "", cur)] = u
+				}
+			}
+			continue
+		}
+		if svc.Rules.DailyLimit == nil {
 			continue
 		}
 		if u := ServiceAccountingUnit(svc); u != "" {
@@ -437,41 +615,363 @@ func EnforcedServiceUnits(cfg *Config) map[string]string {
 }
 
 // CheckReloadLedgerCompatibility verifies that hot-reloading from oldCfg to
-// newCfg will not mix incompatible monetary accounting units in state for any
-// service with enforced daily spend tracking (or active persisted 24h entries).
+// newCfg will not mix incompatible monetary accounting units or silently switch
+// between single-currency and per-currency ledger schemas while active 24h
+// spend entries exist.
 func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state *StateStore) error {
 	if newCfg == nil {
 		return errors.New("policy: new config is nil")
 	}
-	oldByName := make(map[string]*ServiceRule)
-	if oldCfg != nil {
-		for i := range oldCfg.Services {
-			svc := &oldCfg.Services[i]
-			oldByName[svc.Name] = svc
-		}
-	}
+	oldUnits := EnforcedServiceUnits(oldCfg)
+	newUnits := EnforcedServiceUnits(newCfg)
 
-	for i := range newCfg.Services {
-		newSvc := &newCfg.Services[i]
-		if newSvc.Rules.DailyLimit == nil || newSvc.IsShadow() {
-			continue
-		}
-		newUnit := ServiceAccountingUnit(newSvc)
-		var oldEnforcedUnit string
-		if oldSvc, ok := oldByName[newSvc.Name]; ok && oldSvc.Rules.DailyLimit != nil && !oldSvc.IsShadow() {
-			oldEnforcedUnit = ServiceAccountingUnit(oldSvc)
-			if oldEnforcedUnit != newUnit {
-				return fmt.Errorf("%w: service %q changed accounting unit (%s -> %s); use a new service name or drain and reset state before changing units",
-					ErrIncompatibleLedgerUnit, newSvc.Name, oldEnforcedUnit, newUnit)
-			}
+	scopes := make([]string, 0, len(newUnits))
+	for scope := range newUnits {
+		scopes = append(scopes, scope)
+	}
+	sort.Strings(scopes)
+
+	for _, scope := range scopes {
+		newUnit := newUnits[scope]
+		oldUnit := oldUnits[scope]
+		if oldUnit != "" && oldUnit != newUnit {
+			return fmt.Errorf("%w: ledger scope %q changed accounting unit (%s -> %s); use a new service name or drain and reset state before changing units",
+				ErrIncompatibleLedgerUnit, scope, oldUnit, newUnit)
 		}
 		if state != nil {
-			if err := state.CheckServiceUnitCompatibility(newSvc.Name, newUnit, oldEnforcedUnit); err != nil {
+			if err := state.CheckServiceUnitCompatibility(scope, newUnit, oldUnit); err != nil {
 				return err
 			}
 		}
 	}
+
+	// Prevent silently resetting active 24h caps by switching a service between
+	// bare single-currency daily_limit ("svc") and per-currency currency_limits
+	// ("svc|cur=XXX") while active spend entries exist in state.json.
+	if state != nil {
+		enforcedSvcNames := make(map[string]struct{})
+		for scope := range newUnits {
+			svcName, _, _ := ParseLedgerKey(scope)
+			enforcedSvcNames[svcName] = struct{}{}
+		}
+		if err := state.CheckActiveLedgerScopesMatch(enforcedSvcNames, newUnits); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func secretDeclared(declared map[string]secrets.Spec, key string) bool {
+	_, ok := declared[key]
+	return ok
+}
+
+func isValidAgentID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for _, ch := range id {
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '.' && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidCurrencyCode(cur string) bool {
+	if len(cur) < 2 || len(cur) > 12 {
+		return false
+	}
+	for _, ch := range cur {
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateLimitThresholds(svcName, curLabel string, autoAllowMax, escalateAbove, hardDenyAbove, dailyLimit *int64) error {
+	prefix := fmt.Sprintf("policy: service %q rules", svcName)
+	if curLabel != "" {
+		prefix = fmt.Sprintf("policy: service %q rules.currency_limits[%q]", svcName, curLabel)
+	}
+	if autoAllowMax != nil && *autoAllowMax < 0 {
+		return fmt.Errorf("%s.auto_allow_max cannot be negative", prefix)
+	}
+	if escalateAbove != nil && *escalateAbove < 0 {
+		return fmt.Errorf("%s.escalate_above cannot be negative", prefix)
+	}
+	if hardDenyAbove != nil && *hardDenyAbove < 0 {
+		return fmt.Errorf("%s.hard_deny_above cannot be negative", prefix)
+	}
+	if dailyLimit != nil && *dailyLimit < 0 {
+		return fmt.Errorf("%s.daily_limit cannot be negative", prefix)
+	}
+	if autoAllowMax != nil && hardDenyAbove != nil && *autoAllowMax > *hardDenyAbove {
+		return fmt.Errorf("%s.auto_allow_max (%d) exceeds hard_deny_above (%d)", prefix, *autoAllowMax, *hardDenyAbove)
+	}
+	if escalateAbove != nil && hardDenyAbove != nil && *escalateAbove > *hardDenyAbove {
+		return fmt.Errorf("%s.escalate_above (%d) exceeds hard_deny_above (%d)", prefix, *escalateAbove, *hardDenyAbove)
+	}
+	if autoAllowMax != nil && escalateAbove != nil && *autoAllowMax > *escalateAbove {
+		return fmt.Errorf("%s.auto_allow_max (%d) exceeds escalate_above (%d)", prefix, *autoAllowMax, *escalateAbove)
+	}
+	return nil
+}
+
+func validateMultiCurrencyRules(svc *ServiceRule) error {
+	r := &svc.Rules
+	hasMulti := len(r.AllowedCurrencies) > 0 || len(r.CurrencyLimits) > 0 || r.BaseCurrency != "" || len(r.FXRatesToBase) > 0
+	if !hasMulti {
+		return nil
+	}
+	if svc.Extract == nil || (strings.TrimSpace(svc.Extract.Currency) == "" && strings.TrimSpace(svc.Extract.CurrencyDefault) == "") {
+		return fmt.Errorf("policy: service %q configures currency rules without extract.currency or extract.currency_default (fail-closed)", svc.Name)
+	}
+
+	if len(r.AllowedCurrencies) > 0 {
+		seen := make(map[string]struct{}, len(r.AllowedCurrencies))
+		norm := make([]string, 0, len(r.AllowedCurrencies))
+		for _, c := range r.AllowedCurrencies {
+			cu := strings.ToUpper(strings.TrimSpace(c))
+			if !isValidCurrencyCode(cu) {
+				return fmt.Errorf("policy: service %q rules.allowed_currencies invalid currency %q", svc.Name, c)
+			}
+			if _, dup := seen[cu]; !dup {
+				seen[cu] = struct{}{}
+				norm = append(norm, cu)
+			}
+		}
+		r.AllowedCurrencies = norm
+	}
+
+	if len(r.CurrencyLimits) > 0 && (r.BaseCurrency != "" || len(r.FXRatesToBase) > 0) {
+		return fmt.Errorf("policy: service %q cannot combine rules.currency_limits with rules.base_currency / rules.fx_rates_to_base", svc.Name)
+	}
+
+	if len(r.CurrencyLimits) > 0 {
+		if r.AutoAllowMax != nil || r.EscalateAbove != nil || r.HardDenyAbove != nil || r.DailyLimit != nil {
+			return fmt.Errorf("policy: service %q cannot combine top-level amount limits with rules.currency_limits", svc.Name)
+		}
+		normLimits := make(map[string]CurrencyLimit, len(r.CurrencyLimits))
+		for rawCur, cl := range r.CurrencyLimits {
+			cu := strings.ToUpper(strings.TrimSpace(rawCur))
+			if !isValidCurrencyCode(cu) {
+				return fmt.Errorf("policy: service %q rules.currency_limits invalid currency %q", svc.Name, rawCur)
+			}
+			if _, dup := normLimits[cu]; dup {
+				return fmt.Errorf("policy: service %q rules.currency_limits duplicate currency %q", svc.Name, cu)
+			}
+			if cl.AutoAllowMax == nil && cl.EscalateAbove == nil && cl.HardDenyAbove == nil && cl.DailyLimit == nil {
+				return fmt.Errorf("policy: service %q rules.currency_limits[%q] must set at least one limit", svc.Name, cu)
+			}
+			if err := validateLimitThresholds(svc.Name, cu, cl.AutoAllowMax, cl.EscalateAbove, cl.HardDenyAbove, cl.DailyLimit); err != nil {
+				return err
+			}
+			normLimits[cu] = cl
+		}
+		r.CurrencyLimits = normLimits
+	}
+
+	if r.BaseCurrency != "" || len(r.FXRatesToBase) > 0 {
+		r.BaseCurrency = strings.ToUpper(strings.TrimSpace(r.BaseCurrency))
+		if !isValidCurrencyCode(r.BaseCurrency) {
+			return fmt.Errorf("policy: service %q rules.base_currency %q must be a valid currency code when fx_rates_to_base is set", svc.Name, r.BaseCurrency)
+		}
+		if len(r.FXRatesToBase) == 0 {
+			return fmt.Errorf("policy: service %q rules.base_currency requires rules.fx_rates_to_base", svc.Name)
+		}
+		parsed := make(map[string]FXRate, len(r.FXRatesToBase)+1)
+		normRaw := make(map[string]string, len(r.FXRatesToBase)+1)
+		for rawCur, rateStr := range r.FXRatesToBase {
+			cu := strings.ToUpper(strings.TrimSpace(rawCur))
+			if !isValidCurrencyCode(cu) {
+				return fmt.Errorf("policy: service %q rules.fx_rates_to_base invalid currency %q", svc.Name, rawCur)
+			}
+			if _, dup := parsed[cu]; dup {
+				return fmt.Errorf("policy: service %q rules.fx_rates_to_base duplicate currency %q", svc.Name, cu)
+			}
+			fx, err := ParseFXRate(rateStr)
+			if err != nil {
+				return fmt.Errorf("policy: service %q rules.fx_rates_to_base[%q]: %w", svc.Name, cu, err)
+			}
+			if cu == r.BaseCurrency && !fx.IsExactOne() {
+				return fmt.Errorf("policy: service %q rules.fx_rates_to_base[%q] for base_currency must equal 1, got %q", svc.Name, cu, rateStr)
+			}
+			parsed[cu] = fx
+			normRaw[cu] = fx.Raw
+		}
+		if _, ok := parsed[r.BaseCurrency]; !ok {
+			parsed[r.BaseCurrency] = FXRate{Raw: "1", Numerator: 1, Denominator: 1}
+			normRaw[r.BaseCurrency] = "1"
+		}
+		r.FXRatesToBase = normRaw
+		r.parsedFXRates = parsed
+	}
+	return nil
+}
+
+func validateServiceTLS(svc *ServiceRule) error {
+	t := svc.TLS
+	t.ClientCertFile = strings.TrimSpace(t.ClientCertFile)
+	t.ClientKeyFile = strings.TrimSpace(t.ClientKeyFile)
+	t.CAFile = strings.TrimSpace(t.CAFile)
+	if svc.AllowInsecureHTTP {
+		return fmt.Errorf("policy: service %q cannot set tls alongside allow_insecure_http: true", svc.Name)
+	}
+	if (t.ClientCertFile == "") != (t.ClientKeyFile == "") {
+		return fmt.Errorf("policy: service %q tls must set both client_cert_file and client_key_file together", svc.Name)
+	}
+	if t.ClientCertFile == "" && t.CAFile == "" {
+		return fmt.Errorf("policy: service %q tls must configure client_cert_file/client_key_file and/or ca_file", svc.Name)
+	}
+	return nil
+}
+
+var validSignTemplateTokens = map[string]struct{}{
+	"timestamp":      {},
+	"nonce":          {},
+	"method":         {},
+	"host":           {},
+	"path":           {},
+	"query":          {},
+	"path_and_query": {},
+	"body":           {},
+	"body_sha256":    {},
+}
+
+func validateSignTemplate(tmpl string) error {
+	if tmpl == "" {
+		return errors.New("payload_template is required")
+	}
+	rest := tmpl
+	for {
+		start := strings.Index(rest, "{{")
+		if start < 0 {
+			if strings.Contains(rest, "}}") {
+				return errors.New("unmatched '}}' in payload_template")
+			}
+			return nil
+		}
+		if strings.Contains(rest[:start], "}}") {
+			return errors.New("unmatched '}}' in payload_template")
+		}
+		rest = rest[start+2:]
+		end := strings.Index(rest, "}}")
+		if end < 0 {
+			return errors.New("unclosed '{{' in payload_template")
+		}
+		tok := strings.TrimSpace(rest[:end])
+		if _, ok := validSignTemplateTokens[tok]; !ok {
+			return fmt.Errorf("unknown payload_template token {{%s}}", tok)
+		}
+		rest = rest[end+2:]
+	}
+}
+
+func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, strict bool) error {
+	sc := svc.Sign
+	sc.Type = strings.ToLower(strings.TrimSpace(sc.Type))
+	checkSec := func(field, ref string) error {
+		if !strict && len(declared) == 0 {
+			return nil
+		}
+		if !secretDeclared(declared, ref) {
+			return fmt.Errorf("policy: service %q sign.%s references undeclared secret %q", svc.Name, field, ref)
+		}
+		return nil
+	}
+
+	switch sc.Type {
+	case "hmac":
+		if sc.AccessKeySecret != "" || sc.SecretKeySecret != "" || sc.SessionTokenSecret != "" || sc.Region != "" || sc.Service != "" {
+			return fmt.Errorf("policy: service %q sign(type=hmac) cannot set aws_sigv4 fields", svc.Name)
+		}
+		sc.Secret = strings.TrimSpace(sc.Secret)
+		if sc.Secret == "" {
+			return fmt.Errorf("policy: service %q sign.secret is required for type=hmac", svc.Name)
+		}
+		if err := checkSec("secret", sc.Secret); err != nil {
+			return err
+		}
+		sc.Algorithm = strings.ToLower(strings.TrimSpace(sc.Algorithm))
+		if sc.Algorithm == "" {
+			sc.Algorithm = "sha256"
+		}
+		if sc.Algorithm != "sha256" && sc.Algorithm != "sha512" {
+			return fmt.Errorf("policy: service %q sign.algorithm must be 'sha256' or 'sha512', got %q", svc.Name, sc.Algorithm)
+		}
+		sc.Encoding = strings.ToLower(strings.TrimSpace(sc.Encoding))
+		if sc.Encoding == "" {
+			sc.Encoding = "hex"
+		}
+		if sc.Encoding != "hex" && sc.Encoding != "base64" {
+			return fmt.Errorf("policy: service %q sign.encoding must be 'hex' or 'base64', got %q", svc.Name, sc.Encoding)
+		}
+		sc.Header = strings.TrimSpace(sc.Header)
+		sc.QueryParam = strings.TrimSpace(sc.QueryParam)
+		if (sc.Header == "") == (sc.QueryParam == "") {
+			return fmt.Errorf("policy: service %q sign(type=hmac) must set exactly one of header or query_param", svc.Name)
+		}
+		sc.TimestampHeader = strings.TrimSpace(sc.TimestampHeader)
+		sc.TimestampQueryParam = strings.TrimSpace(sc.TimestampQueryParam)
+		sc.TimestampFormat = strings.ToLower(strings.TrimSpace(sc.TimestampFormat))
+		if sc.TimestampFormat == "" {
+			sc.TimestampFormat = "unix"
+		}
+		if sc.TimestampFormat != "unix" && sc.TimestampFormat != "unix_ms" && sc.TimestampFormat != "rfc3339" {
+			return fmt.Errorf("policy: service %q sign.timestamp_format must be 'unix', 'unix_ms', or 'rfc3339', got %q", svc.Name, sc.TimestampFormat)
+		}
+		sc.NonceHeader = strings.TrimSpace(sc.NonceHeader)
+		if err := validateSignTemplate(sc.PayloadTemplate); err != nil {
+			return fmt.Errorf("policy: service %q sign: %w", svc.Name, err)
+		}
+	case "aws_sigv4":
+		if sc.Secret != "" || sc.Algorithm != "" || sc.Encoding != "" || sc.Header != "" || sc.QueryParam != "" || sc.HeaderPrefix != "" || sc.TimestampHeader != "" || sc.TimestampQueryParam != "" || sc.TimestampFormat != "" || sc.NonceHeader != "" || sc.PayloadTemplate != "" {
+			return fmt.Errorf("policy: service %q sign(type=aws_sigv4) cannot set hmac-only fields", svc.Name)
+		}
+		sc.AccessKeySecret = strings.TrimSpace(sc.AccessKeySecret)
+		sc.SecretKeySecret = strings.TrimSpace(sc.SecretKeySecret)
+		sc.SessionTokenSecret = strings.TrimSpace(sc.SessionTokenSecret)
+		sc.Region = strings.TrimSpace(sc.Region)
+		sc.Service = strings.TrimSpace(sc.Service)
+		if sc.AccessKeySecret == "" || sc.SecretKeySecret == "" {
+			return fmt.Errorf("policy: service %q sign(type=aws_sigv4) requires access_key_secret and secret_key_secret", svc.Name)
+		}
+		if sc.Region == "" || sc.Service == "" {
+			return fmt.Errorf("policy: service %q sign(type=aws_sigv4) requires region and service", svc.Name)
+		}
+		if err := checkSec("access_key_secret", sc.AccessKeySecret); err != nil {
+			return err
+		}
+		if err := checkSec("secret_key_secret", sc.SecretKeySecret); err != nil {
+			return err
+		}
+		if sc.SessionTokenSecret != "" {
+			if err := checkSec("session_token_secret", sc.SessionTokenSecret); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("policy: service %q sign.type must be 'hmac' or 'aws_sigv4', got %q", svc.Name, sc.Type)
+	}
+	return nil
+}
+
+func agentsOverlap(a, b []string) bool {
+	// Empty Agents list acts as wildcard matching every principal.
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func effectivePorts(s *ServiceRule) []int {

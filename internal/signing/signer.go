@@ -1,0 +1,429 @@
+package signing
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/1vk3y/wirefuse/internal/policy"
+	"github.com/1vk3y/wirefuse/internal/secrets"
+)
+
+// SignRequest computes and attaches a dynamic cryptographic request signature
+// (generic HMAC or AWS SigV4) to req using secrets resolved strictly inside
+// WireFuse. Returns the list of secret values resolved (for response redaction).
+//
+// Callers MUST invoke SignRequest strictly AFTER policy evaluation, canonical
+// body stabilization, HITL single-use approval, and credential injection.
+func SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if req == nil || req.URL == nil {
+		return nil, errors.New("signing: request or URL is nil")
+	}
+	if store == nil {
+		return nil, errors.New("signing: secret store is nil (fail-closed)")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	switch cfg.Type {
+	case "hmac":
+		return signGenericHMAC(req, body, cfg, store, now)
+	case "aws_sigv4":
+		return signAWSSigV4(req, body, cfg, store, now)
+	default:
+		return nil, fmt.Errorf("signing: unsupported sign.type %q", cfg.Type)
+	}
+}
+
+func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	secretVal, ok := store.Resolve(cfg.Secret)
+	if !ok || secretVal == "" {
+		return nil, fmt.Errorf("signing: missing HMAC signing secret %q", cfg.Secret)
+	}
+
+	// Strip any agent-supplied signature header/query parameter before signing
+	// so callers cannot smuggle or duplicate signature values.
+	if cfg.Header != "" {
+		req.Header.Del(cfg.Header)
+	}
+	if cfg.QueryParam != "" {
+		q := req.URL.Query()
+		q.Del(cfg.QueryParam)
+		req.URL.RawQuery = q.Encode()
+	}
+
+	tsStr := formatTimestamp(now, cfg.TimestampFormat)
+	if cfg.TimestampHeader != "" {
+		req.Header.Set(cfg.TimestampHeader, tsStr)
+	}
+	if cfg.TimestampQueryParam != "" {
+		q := req.URL.Query()
+		q.Set(cfg.TimestampQueryParam, tsStr)
+		req.URL.RawQuery = q.Encode()
+	}
+
+	nonceStr := ""
+	if cfg.NonceHeader != "" || strings.Contains(cfg.PayloadTemplate, "{{nonce}}") {
+		var buf [16]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return nil, fmt.Errorf("signing: generate nonce: %w", err)
+		}
+		nonceStr = hex.EncodeToString(buf[:])
+		if cfg.NonceHeader != "" {
+			req.Header.Set(cfg.NonceHeader, nonceStr)
+		}
+	}
+
+	reqPath := req.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	rawQuery := req.URL.RawQuery
+	pathAndQuery := reqPath
+	if rawQuery != "" {
+		pathAndQuery = reqPath + "?" + rawQuery
+	}
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+
+	tokens := map[string]string{
+		"timestamp":      tsStr,
+		"nonce":          nonceStr,
+		"method":         strings.ToUpper(req.Method),
+		"host":           host,
+		"path":           reqPath,
+		"query":          rawQuery,
+		"path_and_query": pathAndQuery,
+		"body":           string(body),
+		"body_sha256":    sha256Hex(body),
+	}
+
+	payload, err := renderTemplateSinglePass(cfg.PayloadTemplate, tokens)
+	if err != nil {
+		return nil, err
+	}
+
+	var macFn func() hash.Hash
+	switch cfg.Algorithm {
+	case "", "sha256":
+		macFn = sha256.New
+	case "sha512":
+		macFn = sha512.New
+	default:
+		return nil, fmt.Errorf("signing: unsupported HMAC algorithm %q", cfg.Algorithm)
+	}
+
+	mac := hmac.New(macFn, []byte(secretVal))
+	_, _ = mac.Write([]byte(payload))
+	sum := mac.Sum(nil)
+
+	var sig string
+	switch cfg.Encoding {
+	case "", "hex":
+		sig = hex.EncodeToString(sum)
+	case "base64":
+		sig = base64.StdEncoding.EncodeToString(sum)
+	default:
+		return nil, fmt.Errorf("signing: unsupported HMAC encoding %q", cfg.Encoding)
+	}
+
+	if cfg.Header != "" {
+		req.Header.Set(cfg.Header, cfg.HeaderPrefix+sig)
+	} else if cfg.QueryParam != "" {
+		// Append signature at the END of the exact signed query string (required
+		// by Binance/Bybit-style exchange verifiers that strip trailing &signature=).
+		pair := url.QueryEscape(cfg.QueryParam) + "=" + url.QueryEscape(sig)
+		if rawQuery == "" {
+			req.URL.RawQuery = pair
+		} else {
+			req.URL.RawQuery = rawQuery + "&" + pair
+		}
+	}
+
+	return []string{secretVal}, nil
+}
+
+// renderTemplateSinglePass substitutes {{token}} placeholders in one linear
+// pass so dynamic values (such as {{body}} containing literal "{{timestamp}}")
+// are never recursively re-expanded.
+func renderTemplateSinglePass(tmpl string, tokens map[string]string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	rest := tmpl
+	for {
+		start := strings.Index(rest, "{{")
+		if start < 0 {
+			b.WriteString(rest)
+			return b.String(), nil
+		}
+		b.WriteString(rest[:start])
+		rest = rest[start+2:]
+		end := strings.Index(rest, "}}")
+		if end < 0 {
+			return "", errors.New("signing: unclosed '{{' in payload_template")
+		}
+		key := strings.TrimSpace(rest[:end])
+		val, ok := tokens[key]
+		if !ok {
+			return "", fmt.Errorf("signing: unknown payload_template token {{%s}}", key)
+		}
+		b.WriteString(val)
+		rest = rest[end+2:]
+	}
+}
+
+func formatTimestamp(now time.Time, format string) string {
+	switch format {
+	case "unix_ms":
+		return strconv.FormatInt(now.UnixMilli(), 10)
+	case "rfc3339":
+		return now.UTC().Format(time.RFC3339)
+	default:
+		return strconv.FormatInt(now.Unix(), 10)
+	}
+}
+
+// signAWSSigV4 signs req according to the AWS Signature Version 4 specification
+// (AWS4-HMAC-SHA256) using pure Go standard library crypto primitives.
+func signAWSSigV4(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	accessKey, ok := store.Resolve(cfg.AccessKeySecret)
+	if !ok || accessKey == "" {
+		return nil, fmt.Errorf("signing: missing AWS access key secret %q", cfg.AccessKeySecret)
+	}
+	secretKey, ok := store.Resolve(cfg.SecretKeySecret)
+	if !ok || secretKey == "" {
+		return nil, fmt.Errorf("signing: missing AWS secret key secret %q", cfg.SecretKeySecret)
+	}
+	usedSecrets := []string{accessKey, secretKey}
+
+	var sessionToken string
+	if cfg.SessionTokenSecret != "" {
+		st, ok := store.Resolve(cfg.SessionTokenSecret)
+		if !ok || st == "" {
+			return nil, fmt.Errorf("signing: missing AWS session token secret %q", cfg.SessionTokenSecret)
+		}
+		sessionToken = st
+		usedSecrets = append(usedSecrets, sessionToken)
+	}
+
+	// Strip any agent-supplied SigV4 auth headers so agents cannot forge or
+	// smuggle stale credentials or timestamps.
+	req.Header.Del("Authorization")
+	req.Header.Del("X-Amz-Date")
+	req.Header.Del("X-Amz-Content-Sha256")
+	req.Header.Del("X-Amz-Security-Token")
+
+	amzDate := now.UTC().Format("20060102T150405Z")
+	dateStamp := amzDate[:8]
+	payloadHash := sha256Hex(body)
+
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	if sessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", sessionToken)
+	}
+
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+	host = strings.TrimSpace(host)
+
+	canonicalURI := awsCanonicalURI(req.URL.Path, cfg.Service)
+	canonicalQuery, err := awsCanonicalQueryString(req.URL.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("signing: parse AWS query string: %w", err)
+	}
+	canonicalHeaders, signedHeaders := awsCanonicalHeaders(host, req.Header)
+
+	canonicalRequest := strings.Join([]string{
+		strings.ToUpper(req.Method),
+		canonicalURI,
+		canonicalQuery,
+		canonicalHeaders,
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	credentialScope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, cfg.Region, cfg.Service)
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		credentialScope,
+		sha256Hex([]byte(canonicalRequest)),
+	}, "\n")
+
+	signingKey := awsDeriveSigningKey(secretKey, dateStamp, cfg.Region, cfg.Service)
+	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
+
+	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		accessKey, credentialScope, signedHeaders, signature)
+	req.Header.Set("Authorization", authHeader)
+
+	return usedSecrets, nil
+}
+
+func awsCanonicalURI(reqPath, service string) string {
+	if reqPath == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	doubleEncode := !strings.EqualFold(service, "s3") && !strings.EqualFold(service, "s3-object-lambda")
+	segs := strings.Split(reqPath, "/")
+	for i, seg := range segs {
+		enc := awsURIEncode(seg, false)
+		if doubleEncode {
+			enc = awsURIEncode(enc, false)
+		}
+		segs[i] = enc
+	}
+	return strings.Join(segs, "/")
+}
+
+func awsCanonicalQueryString(rawQuery string) (string, error) {
+	if rawQuery == "" {
+		return "", nil
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return "", err
+	}
+	type kv struct{ k, v string }
+	var pairs []kv
+	for k, vv := range vals {
+		ek := awsURIEncode(k, true)
+		if len(vv) == 0 {
+			pairs = append(pairs, kv{k: ek, v: ""})
+			continue
+		}
+		for _, v := range vv {
+			pairs = append(pairs, kv{k: ek, v: awsURIEncode(v, true)})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].k != pairs[j].k {
+			return pairs[i].k < pairs[j].k
+		}
+		return pairs[i].v < pairs[j].v
+	})
+	parts := make([]string, len(pairs))
+	for i, p := range pairs {
+		parts[i] = p.k + "=" + p.v
+	}
+	return strings.Join(parts, "&"), nil
+}
+
+func awsCanonicalHeaders(host string, headers http.Header) (canonicalHeaders, signedHeaders string) {
+	collected := make(map[string][]string)
+	collected["host"] = []string{collapseSpaces(host)}
+
+	for k, vv := range headers {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		// Deterministically sign host, content-type, and all x-amz-* headers.
+		if lk == "content-type" || strings.HasPrefix(lk, "x-amz-") {
+			for _, v := range vv {
+				collected[lk] = append(collected[lk], collapseSpaces(v))
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(collected))
+	for k := range collected {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte(':')
+		b.WriteString(strings.Join(collected[k], ","))
+		b.WriteByte('\n')
+	}
+	return b.String(), strings.Join(keys, ";")
+}
+
+func collapseSpaces(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// awsURIEncode implements strict RFC 3986 percent-encoding required by AWS SigV4:
+// A-Z a-z 0-9 - _ . ~ are left unencoded; '/' is preserved only when encodeSlash is false.
+func awsURIEncode(s string, encodeSlash bool) string {
+	const hexChars = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isUnreserved := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~'
+		if isUnreserved || (!encodeSlash && c == '/') {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexChars[c>>4])
+			b.WriteByte(hexChars[c&0x0F])
+		}
+	}
+	return b.String()
+}
+
+func awsDeriveSigningKey(secretKey, dateStamp, region, service string) []byte {
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
+	return hmacSHA256(kService, "aws4_request")
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	h := hmac.New(sha256.New, key)
+	_, _ = h.Write([]byte(data))
+	return h.Sum(nil)
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}

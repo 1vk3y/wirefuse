@@ -831,6 +831,9 @@ func paginatePendingTelegram(pending []Ticket) []string {
 			escapeAndCapHTML(t.Method, 16),
 			escapeAndCapHTML(t.Host, 96),
 			escapeAndCapHTML(t.Path, 160)))
+		if t.AgentID != "" {
+			line.WriteString(" | agent=" + escapeAndCapHTML(t.AgentID, 64))
+		}
 		if t.AmountDisplay != "" {
 			line.WriteString(" | amt=" + escapeAndCapHTML(FormatAmountWithCurrency(t.AmountDisplay, t.Currency), 96))
 		}
@@ -1050,6 +1053,9 @@ func formatTicketCard(t Ticket) string {
 	sb.WriteString("🚨 <b>WireFuse Approval Required</b>\n")
 	sb.WriteString(fmt.Sprintf("<b>Ticket:</b> <code>%s</code>\n", escapeAndCapHTML(t.ID, 64)))
 	sb.WriteString(fmt.Sprintf("<b>Service:</b> %s\n", escapeAndCapHTML(t.Service, 128)))
+	if t.AgentID != "" {
+		sb.WriteString(fmt.Sprintf("<b>Agent:</b> <code>%s</code>\n", escapeAndCapHTML(t.AgentID, 64)))
+	}
 	sb.WriteString(fmt.Sprintf("<b>Request:</b> <code>%s %s%s</code>\n",
 		escapeAndCapHTML(t.Method, 16),
 		escapeAndCapHTML(t.Host, 128),

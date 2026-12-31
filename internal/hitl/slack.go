@@ -1077,6 +1077,12 @@ func buildSlackTicketBlocks(t Ticket, finalStatus string) []map[string]any {
 		{"type": "mrkdwn", "text": fmt.Sprintf("*Ticket:*\n`%s`", escapeAndCapSlackMrkdwn(t.ID, 64))},
 		{"type": "mrkdwn", "text": fmt.Sprintf("*Service:*\n%s", escapeAndCapSlackMrkdwn(t.Service, 128))},
 	}
+	if t.AgentID != "" {
+		fields = append(fields, map[string]any{
+			"type": "mrkdwn",
+			"text": fmt.Sprintf("*Agent:*\n`%s`", escapeAndCapSlackMrkdwn(t.AgentID, 64)),
+		})
+	}
 	if t.AmountDisplay != "" {
 		// FormatAmountWithCurrency caps Currency independently so the actual amount is never cut off.
 		amtStr := escapeAndCapSlackMrkdwn(FormatAmountWithCurrency(t.AmountDisplay, t.Currency), 128)

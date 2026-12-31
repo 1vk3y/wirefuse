@@ -34,6 +34,7 @@ type Event struct {
 	Seq                 uint64 `json:"seq"`
 	Timestamp           string `json:"ts"`
 	RequestID           string `json:"request_id,omitempty"`
+	AgentID             string `json:"agent_id,omitempty"`
 	EventType           string `json:"event"`
 	Service             string `json:"service,omitempty"`
 	Method              string `json:"method,omitempty"`

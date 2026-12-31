@@ -71,6 +71,7 @@ type holdWaiter struct {
 type Ticket struct {
 	ID                  string     `json:"id"`
 	RequestID           string     `json:"request_id,omitempty"`
+	AgentID             string     `json:"agent_id,omitempty"`
 	Service             string     `json:"service"`
 	Method              string     `json:"method"`
 	Host                string     `json:"host"`
@@ -248,6 +249,7 @@ type DecisionListener func(ticket Ticket)
 // Request describes an escalated call entering the HITL gate.
 type Request struct {
 	RequestID     string
+	AgentID       string
 	Service       string
 	Method        string
 	Host          string
@@ -781,6 +783,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		ticket := &Ticket{
 			ID:            newTicketID(),
 			RequestID:     req.RequestID,
+			AgentID:       req.AgentID,
 			Service:       req.Service,
 			Method:        req.Method,
 			Host:          req.Host,

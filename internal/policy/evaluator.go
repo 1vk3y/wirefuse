@@ -22,6 +22,7 @@ const (
 // EvalInput encapsulates all request attributes inspected by Engine.
 type EvalInput struct {
 	RequestID string
+	AgentID   string
 	Method    string
 	Host      string
 	Port      int
@@ -39,6 +40,9 @@ type EvalResult struct {
 	ReasonCode          string
 	Message             string
 	Service             *ServiceRule
+	AgentID             string
+	LedgerKey           string
+	LedgerAmountMinor   *int64
 	Passthrough         bool
 	StateError          bool
 	Shadow              bool
@@ -206,28 +210,53 @@ func newShadowTracker(cfg *Config, prev *Engine) *shadowTracker {
 	if cfg == nil {
 		return st
 	}
-	var prevByName map[string]*ServiceRule
-	if prev != nil && prev.cfg != nil && prev.shadow != nil {
-		prevByName = make(map[string]*ServiceRule, len(prev.cfg.Services))
-		for i := range prev.cfg.Services {
-			s := &prev.cfg.Services[i]
-			prevByName[s.Name] = s
-		}
-	}
+	newByName := make(map[string]*ServiceRule, len(cfg.Services))
 	for i := range cfg.Services {
 		svc := &cfg.Services[i]
 		if !svc.IsShadow() {
 			continue
 		}
-		unit := ServiceAccountingUnit(svc)
-		if prevSvc, ok := prevByName[svc.Name]; ok && prevSvc.IsShadow() && ServiceAccountingUnit(prevSvc) == unit {
-			if existing := prev.shadow.getExisting(svc.Name); existing != nil {
-				st.services[svc.Name] = existing
+		newByName[svc.Name] = svc
+		st.services[svc.Name] = newShadowServiceWindow(ServiceAccountingUnit(svc))
+	}
+	if prev == nil || prev.cfg == nil || prev.shadow == nil {
+		return st
+	}
+	prevByName := make(map[string]*ServiceRule, len(prev.cfg.Services))
+	for i := range prev.cfg.Services {
+		s := &prev.cfg.Services[i]
+		prevByName[s.Name] = s
+	}
+
+	prev.shadow.mu.RLock()
+	for key, existing := range prev.shadow.services {
+		baseSvc, _, cur := ParseLedgerKey(key)
+		newSvc, okNew := newByName[baseSvc]
+		oldSvc, okOld := prevByName[baseSvc]
+		if !okNew || !okOld || !oldSvc.IsShadow() {
+			continue
+		}
+		if cur != "" {
+			if len(newSvc.Rules.CurrencyLimits) == 0 || len(oldSvc.Rules.CurrencyLimits) == 0 {
 				continue
 			}
+			if _, ok := newSvc.Rules.CurrencyLimits[cur]; !ok {
+				continue
+			}
+			if ServiceCurrencyAccountingUnit(newSvc, cur) != ServiceCurrencyAccountingUnit(oldSvc, cur) {
+				continue
+			}
+			st.services[key] = existing
+			continue
 		}
-		st.services[svc.Name] = newShadowServiceWindow(unit)
+		if (len(newSvc.Rules.CurrencyLimits) > 0) != (len(oldSvc.Rules.CurrencyLimits) > 0) {
+			continue
+		}
+		if ServiceAccountingUnit(newSvc) == ServiceAccountingUnit(oldSvc) {
+			st.services[key] = existing
+		}
 	}
+	prev.shadow.mu.RUnlock()
 	return st
 }
 
@@ -338,13 +367,14 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	}
 
 	upperMethod := strings.ToUpper(strings.TrimSpace(in.Method))
-	svc, methodMatched, enforceUnmatchedMethod := e.matchService(in.Host, in.Port, normPath, upperMethod, in.UseTLS)
+	svc, methodMatched, enforceUnmatchedMethod, agentDenied := e.matchService(in.Host, in.Port, normPath, upperMethod, in.UseTLS, in.AgentID)
 	if svc == nil {
 		if e.cfg.Defaults.UnmatchedHost == "passthrough" {
 			return &EvalResult{
 				Decision:       DecisionAllow,
 				ReasonCode:     "UNMATCHED_PASSTHROUGH",
 				Message:        "host not matched; passthrough explicitly enabled",
+				AgentID:        in.AgentID,
 				Passthrough:    true,
 				NormalizedPath: normPath,
 			}
@@ -353,6 +383,18 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			Decision:       DecisionDeny,
 			ReasonCode:     "EGRESS_DENIED",
 			Message:        fmt.Sprintf("host %q (port %d, path %q) is not allowed by WireFuse egress policy", in.Host, in.Port, normPath),
+			AgentID:        in.AgentID,
+			NormalizedPath: normPath,
+		}
+	}
+
+	if agentDenied {
+		return &EvalResult{
+			Decision:       DecisionDeny,
+			ReasonCode:     "AGENT_DENIED",
+			Message:        fmt.Sprintf("agent %q is not authorized to access service %q (%s %s)", in.AgentID, svc.Name, upperMethod, normPath),
+			Service:        svc,
+			AgentID:        in.AgentID,
 			NormalizedPath: normPath,
 		}
 	}
@@ -364,12 +406,14 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			ReasonCode:     "INSECURE_SCHEME_DENIED",
 			Message:        fmt.Sprintf("cleartext HTTP is forbidden for protected service %q (use HTTPS or set allow_insecure_http: true)", svc.Name),
 			Service:        svc,
+			AgentID:        in.AgentID,
 			NormalizedPath: normPath,
 		}
 	}
 
 	shadow := svc.IsShadow()
 	finalize := func(res *EvalResult) *EvalResult {
+		res.AgentID = in.AgentID
 		if !shadow {
 			return res
 		}
@@ -392,6 +436,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 				ReasonCode:     "STATE_PERSISTENCE_ERROR",
 				Message:        fmt.Sprintf("state store unavailable (fail-closed): %v", err),
 				Service:        svc,
+				AgentID:        in.AgentID,
 				StateError:     true,
 				NormalizedPath: normPath,
 			}
@@ -404,6 +449,7 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			ReasonCode:     "METHOD_DENIED",
 			Message:        fmt.Sprintf("HTTP method %s is not permitted for service %q", upperMethod, svc.Name),
 			Service:        svc,
+			AgentID:        in.AgentID,
 			NormalizedPath: normPath,
 		}
 		// When equal-rank route candidates mix enforce and shadow services and
@@ -415,19 +461,21 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		return finalize(denyRes)
 	}
 
+	velKey := FormatLedgerKey(svc.Name, in.AgentID, "")
 	if svc.Rules.MaxRequestsPerMinute > 0 {
 		var allowed bool
 		if shadow {
-			allowed = e.shadow.checkAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute, e.now)
+			allowed = e.shadow.checkAndRecordVelocity(velKey, svc.Rules.MaxRequestsPerMinute, e.now)
 		} else {
 			var verr error
-			allowed, verr = e.state.CheckAndRecordVelocity(svc.Name, svc.Rules.MaxRequestsPerMinute)
+			allowed, verr = e.state.CheckAndRecordVelocity(velKey, svc.Rules.MaxRequestsPerMinute)
 			if verr != nil {
 				return &EvalResult{
 					Decision:       DecisionDeny,
 					ReasonCode:     "STATE_PERSISTENCE_ERROR",
 					Message:        fmt.Sprintf("velocity state persistence failed (fail-closed): %v", verr),
 					Service:        svc,
+					AgentID:        in.AgentID,
 					StateError:     true,
 					NormalizedPath: normPath,
 				}
@@ -444,11 +492,20 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		}
 	}
 
-	intent, err := ExtractAndHash(upperMethod, in.Host, normPath, in.RawQuery, in.Body, svc.Extract)
+	intent, err := ExtractAndHashForAgent(in.AgentID, upperMethod, in.Host, normPath, in.RawQuery, in.Body, svc.Extract)
 	if err != nil {
+		reason := "PAYLOAD_INVALID"
+		switch {
+		case errors.Is(err, ErrGraphQLOperationDenied):
+			reason = "GRAPHQL_OPERATION_DENIED"
+		case errors.Is(err, ErrGraphQLBatchDenied):
+			reason = "GRAPHQL_BATCH_MUTATION_DENIED"
+		case errors.Is(err, ErrGraphQLInlineLiteralDenied):
+			reason = "GRAPHQL_INLINE_LITERAL_DENIED"
+		}
 		return finalize(&EvalResult{
 			Decision:       DecisionDeny,
-			ReasonCode:     "PAYLOAD_INVALID",
+			ReasonCode:     reason,
 			Message:        err.Error(),
 			Service:        svc,
 			NormalizedPath: normPath,
@@ -471,6 +528,94 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		})
 	}
 
+	// 0. Multi-currency allowlist and per-currency / FX resolution (v0.3.0).
+	if len(rules.AllowedCurrencies) > 0 {
+		curAllowed := false
+		for _, c := range rules.AllowedCurrencies {
+			if intent.Currency != "" && intent.Currency == c {
+				curAllowed = true
+				break
+			}
+		}
+		if !curAllowed {
+			return finalize(&EvalResult{
+				Decision:       DecisionDeny,
+				ReasonCode:     "CURRENCY_DENIED",
+				Message:        fmt.Sprintf("currency %q is not in allowed_currencies for service %q", intent.Currency, svc.Name),
+				Service:        svc,
+				NormalizedPath: normPath,
+				Intent:         intent,
+			})
+		}
+	}
+
+	effAutoAllow := rules.AutoAllowMax
+	effEscalate := rules.EscalateAbove
+	effHardDeny := rules.HardDenyAbove
+	effDailyLimit := rules.DailyLimit
+	spendLedgerKey := FormatLedgerKey(svc.Name, in.AgentID, "")
+	spendUnit := ServiceAccountingUnit(svc)
+	var effAmountMinor *int64
+	if intent.AmountMinor != nil {
+		v := *intent.AmountMinor
+		effAmountMinor = &v
+	}
+	fxSuffix := ""
+
+	if len(rules.CurrencyLimits) > 0 {
+		cl, ok := rules.CurrencyLimits[intent.Currency]
+		if !ok {
+			return finalize(&EvalResult{
+				Decision:       DecisionDeny,
+				ReasonCode:     "CURRENCY_DENIED",
+				Message:        fmt.Sprintf("currency %q has no configured entry in currency_limits for service %q", intent.Currency, svc.Name),
+				Service:        svc,
+				NormalizedPath: normPath,
+				Intent:         intent,
+			})
+		}
+		effAutoAllow = cl.AutoAllowMax
+		effEscalate = cl.EscalateAbove
+		effHardDeny = cl.HardDenyAbove
+		effDailyLimit = cl.DailyLimit
+		spendLedgerKey = FormatLedgerKey(svc.Name, in.AgentID, intent.Currency)
+		spendUnit = ServiceCurrencyAccountingUnit(svc, intent.Currency)
+	} else if rules.BaseCurrency != "" {
+		fx, ok := rules.FXRateFor(intent.Currency)
+		if !ok {
+			return finalize(&EvalResult{
+				Decision:       DecisionDeny,
+				ReasonCode:     "CURRENCY_DENIED",
+				Message:        fmt.Sprintf("currency %q has no configured FX rate in fx_rates_to_base for service %q", intent.Currency, svc.Name),
+				Service:        svc,
+				NormalizedPath: normPath,
+				Intent:         intent,
+			})
+		}
+		if effAmountMinor != nil {
+			converted, cerr := fx.ConvertToBaseMinorCeil(*effAmountMinor)
+			if cerr != nil {
+				reason := "AMOUNT_OVERFLOW"
+				if !errors.Is(cerr, ErrAmountOverflow) {
+					reason = "PAYLOAD_INVALID"
+				}
+				return finalize(&EvalResult{
+					Decision:       DecisionDeny,
+					ReasonCode:     reason,
+					Message:        fmt.Sprintf("FX conversion failed for %s -> %s: %v", intent.Currency, rules.BaseCurrency, cerr),
+					Service:        svc,
+					NormalizedPath: normPath,
+					Intent:         intent,
+				})
+			}
+			effAmountMinor = &converted
+			if intent.Currency != rules.BaseCurrency {
+				scale, minorDigits := extractDisplaySpec(svc.Extract)
+				fxSuffix = fmt.Sprintf(" (~%s %s at FX %s)", FormatAmountDisplay(converted, scale, minorDigits), rules.BaseCurrency, fx.Raw)
+			}
+		}
+	}
+
 	// 1. Payee denylist (hard deny, overrides everything)
 	if len(rules.PayeeDenylist) > 0 && intent.Payee != "" && matchesAnyGlob(intent.Payee, rules.PayeeDenylist) {
 		return finalize(&EvalResult{
@@ -484,12 +629,12 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	}
 
 	// 2. Hard amount ceiling (cannot even be overridden by HITL)
-	if rules.HardDenyAbove != nil && intent.AmountMinor != nil && *intent.AmountMinor > *rules.HardDenyAbove {
+	if effHardDeny != nil && effAmountMinor != nil && *effAmountMinor > *effHardDeny {
 		scale, minorDigits := extractDisplaySpec(svc.Extract)
 		return finalize(&EvalResult{
 			Decision:       DecisionDeny,
 			ReasonCode:     "HARD_AMOUNT_LIMIT_EXCEEDED",
-			Message:        fmt.Sprintf("amount %s exceeds hard_deny_above (%s) for service %q", intent.AmountDisplay, FormatAmountDisplay(*rules.HardDenyAbove, scale, minorDigits), svc.Name),
+			Message:        fmt.Sprintf("amount %s%s exceeds hard_deny_above (%s) for service %q", intent.AmountDisplay, fxSuffix, FormatAmountDisplay(*effHardDeny, scale, minorDigits), svc.Name),
 			Service:        svc,
 			NormalizedPath: normPath,
 			Intent:         intent,
@@ -516,52 +661,56 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 
 	// 4. Rolling 24h daily spend limit (durable atomic reservation in enforce mode;
 	// isolated in-memory rolling simulation in shadow mode so state.json is untouched).
-	// Note: In shadow mode, requests that subsequently qualify for HITL escalation
-	// are modeled optimistically as approved against the simulated 24h cap (providing
-	// a conservative upper bound for dry-run cap alerting).
 	var reserveID string
 	var dailyAfter int64
-	if rules.DailyLimit != nil && intent.AmountMinor != nil {
+	if effDailyLimit != nil && effAmountMinor != nil {
 		if shadow {
 			var ok, overflow bool
-			dailyAfter, ok, overflow = e.shadow.checkAndRecordSpend(svc.Name, *intent.AmountMinor, *rules.DailyLimit, e.now)
+			dailyAfter, ok, overflow = e.shadow.checkAndRecordSpend(spendLedgerKey, *effAmountMinor, *effDailyLimit, e.now)
 			if overflow {
 				return finalize(&EvalResult{
-					Decision:        DecisionDeny,
-					ReasonCode:      "AMOUNT_OVERFLOW",
-					Message:         fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
-					Service:         svc,
-					NormalizedPath:  normPath,
-					Intent:          intent,
-					DailySpendAfter: dailyAfter,
+					Decision:          DecisionDeny,
+					ReasonCode:        "AMOUNT_OVERFLOW",
+					Message:           fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
+					Service:           svc,
+					LedgerKey:         spendLedgerKey,
+					LedgerAmountMinor: effAmountMinor,
+					NormalizedPath:    normPath,
+					Intent:            intent,
+					DailySpendAfter:   dailyAfter,
 				})
 			}
 			if !ok {
 				scale, minorDigits := extractDisplaySpec(svc.Extract)
 				return finalize(&EvalResult{
-					Decision:        DecisionDeny,
-					ReasonCode:      "DAILY_LIMIT_EXCEEDED",
-					Message:         fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s)", FormatAmountDisplay(*rules.DailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay),
-					Service:         svc,
-					NormalizedPath:  normPath,
-					Intent:          intent,
-					DailySpendAfter: dailyAfter,
+					Decision:          DecisionDeny,
+					ReasonCode:        "DAILY_LIMIT_EXCEEDED",
+					Message:           fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s%s)", FormatAmountDisplay(*effDailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay, fxSuffix),
+					Service:           svc,
+					LedgerKey:         spendLedgerKey,
+					LedgerAmountMinor: effAmountMinor,
+					NormalizedPath:    normPath,
+					Intent:            intent,
+					DailySpendAfter:   dailyAfter,
 				})
 			}
 		} else {
 			var ok bool
 			var serr error
-			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpendWithUnit(svc.Name, in.RequestID, ServiceAccountingUnit(svc), *intent.AmountMinor, *rules.DailyLimit)
+			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpendWithUnit(spendLedgerKey, in.RequestID, spendUnit, *effAmountMinor, *effDailyLimit)
 			if serr != nil {
 				if errors.Is(serr, ErrAmountOverflow) {
 					return &EvalResult{
-						Decision:        DecisionDeny,
-						ReasonCode:      "AMOUNT_OVERFLOW",
-						Message:         fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
-						Service:         svc,
-						NormalizedPath:  normPath,
-						Intent:          intent,
-						DailySpendAfter: dailyAfter,
+						Decision:          DecisionDeny,
+						ReasonCode:        "AMOUNT_OVERFLOW",
+						Message:           fmt.Sprintf("rolling 24h spend arithmetic overflow for service %q", svc.Name),
+						Service:           svc,
+						AgentID:           in.AgentID,
+						LedgerKey:         spendLedgerKey,
+						LedgerAmountMinor: effAmountMinor,
+						NormalizedPath:    normPath,
+						Intent:            intent,
+						DailySpendAfter:   dailyAfter,
 					}
 				}
 				reason := "STATE_PERSISTENCE_ERROR"
@@ -573,6 +722,8 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 					ReasonCode:     reason,
 					Message:        fmt.Sprintf("daily spend reservation failed (fail-closed): %v", serr),
 					Service:        svc,
+					AgentID:        in.AgentID,
+					LedgerKey:      spendLedgerKey,
 					StateError:     true,
 					NormalizedPath: normPath,
 					Intent:         intent,
@@ -581,12 +732,15 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 			if !ok {
 				scale, minorDigits := extractDisplaySpec(svc.Extract)
 				return &EvalResult{
-					Decision:       DecisionDeny,
-					ReasonCode:     "DAILY_LIMIT_EXCEEDED",
-					Message:        fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s)", FormatAmountDisplay(*rules.DailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay),
-					Service:        svc,
-					NormalizedPath: normPath,
-					Intent:         intent,
+					Decision:          DecisionDeny,
+					ReasonCode:        "DAILY_LIMIT_EXCEEDED",
+					Message:           fmt.Sprintf("rolling 24h spend limit (%s) exceeded for service %q (current=%s, requested=%s%s)", FormatAmountDisplay(*effDailyLimit, scale, minorDigits), svc.Name, FormatAmountDisplay(dailyAfter, scale, minorDigits), intent.AmountDisplay, fxSuffix),
+					Service:           svc,
+					AgentID:           in.AgentID,
+					LedgerKey:         spendLedgerKey,
+					LedgerAmountMinor: effAmountMinor,
+					NormalizedPath:    normPath,
+					Intent:            intent,
 				}
 			}
 		}
@@ -595,61 +749,69 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 	// 5. Escalation checks (single-use per-intent HITL required)
 	if rules.AlwaysEscalate {
 		return finalize(&EvalResult{
-			Decision:        DecisionEscalate,
-			ReasonCode:      "ALWAYS_ESCALATE",
-			Message:         fmt.Sprintf("service %q requires human approval for every request", svc.Name),
-			Service:         svc,
-			NormalizedPath:  normPath,
-			Intent:          intent,
-			SpendReserveID:  reserveID,
-			DailySpendAfter: dailyAfter,
+			Decision:          DecisionEscalate,
+			ReasonCode:        "ALWAYS_ESCALATE",
+			Message:           fmt.Sprintf("service %q requires human approval for every request", svc.Name),
+			Service:           svc,
+			LedgerKey:         spendLedgerKey,
+			LedgerAmountMinor: effAmountMinor,
+			NormalizedPath:    normPath,
+			Intent:            intent,
+			SpendReserveID:    reserveID,
+			DailySpendAfter:   dailyAfter,
 		})
 	}
 
-	escalateThreshold := rules.EscalateAbove
+	escalateThreshold := effEscalate
 	if escalateThreshold == nil {
-		escalateThreshold = rules.AutoAllowMax
+		escalateThreshold = effAutoAllow
 	}
-	if escalateThreshold != nil && intent.AmountMinor != nil && *intent.AmountMinor > *escalateThreshold {
+	if escalateThreshold != nil && effAmountMinor != nil && *effAmountMinor > *escalateThreshold {
 		scale, minorDigits := extractDisplaySpec(svc.Extract)
-		reason := fmt.Sprintf("amount %s exceeds auto-allow threshold (%s)", intent.AmountDisplay, FormatAmountDisplay(*escalateThreshold, scale, minorDigits))
+		reason := fmt.Sprintf("amount %s%s exceeds auto-allow threshold (%s)", intent.AmountDisplay, fxSuffix, FormatAmountDisplay(*escalateThreshold, scale, minorDigits))
 		if payeeUnlisted {
 			reason += fmt.Sprintf(" and payee %q is not in allowlist", intent.Payee)
 		}
 		return finalize(&EvalResult{
-			Decision:        DecisionEscalate,
-			ReasonCode:      "AMOUNT_REQUIRES_APPROVAL",
-			Message:         reason,
-			Service:         svc,
-			NormalizedPath:  normPath,
-			Intent:          intent,
-			SpendReserveID:  reserveID,
-			DailySpendAfter: dailyAfter,
+			Decision:          DecisionEscalate,
+			ReasonCode:        "AMOUNT_REQUIRES_APPROVAL",
+			Message:           reason,
+			Service:           svc,
+			LedgerKey:         spendLedgerKey,
+			LedgerAmountMinor: effAmountMinor,
+			NormalizedPath:    normPath,
+			Intent:            intent,
+			SpendReserveID:    reserveID,
+			DailySpendAfter:   dailyAfter,
 		})
 	}
 
 	if payeeUnlisted {
 		return finalize(&EvalResult{
-			Decision:        DecisionEscalate,
-			ReasonCode:      "PAYEE_REQUIRES_APPROVAL",
-			Message:         fmt.Sprintf("payee %q is not in allowlist for service %q", intent.Payee, svc.Name),
-			Service:         svc,
-			NormalizedPath:  normPath,
-			Intent:          intent,
-			SpendReserveID:  reserveID,
-			DailySpendAfter: dailyAfter,
+			Decision:          DecisionEscalate,
+			ReasonCode:        "PAYEE_REQUIRES_APPROVAL",
+			Message:           fmt.Sprintf("payee %q is not in allowlist for service %q", intent.Payee, svc.Name),
+			Service:           svc,
+			LedgerKey:         spendLedgerKey,
+			LedgerAmountMinor: effAmountMinor,
+			NormalizedPath:    normPath,
+			Intent:            intent,
+			SpendReserveID:    reserveID,
+			DailySpendAfter:   dailyAfter,
 		})
 	}
 
 	return finalize(&EvalResult{
-		Decision:        DecisionAllow,
-		ReasonCode:      "POLICY_AUTO_ALLOW",
-		Message:         "request satisfied all policy guardrails",
-		Service:         svc,
-		NormalizedPath:  normPath,
-		Intent:          intent,
-		SpendReserveID:  reserveID,
-		DailySpendAfter: dailyAfter,
+		Decision:          DecisionAllow,
+		ReasonCode:        "POLICY_AUTO_ALLOW",
+		Message:           "request satisfied all policy guardrails",
+		Service:           svc,
+		LedgerKey:         spendLedgerKey,
+		LedgerAmountMinor: effAmountMinor,
+		NormalizedPath:    normPath,
+		Intent:            intent,
+		SpendReserveID:    reserveID,
+		DailySpendAfter:   dailyAfter,
 	})
 }
 
@@ -658,6 +820,8 @@ func isSensitiveService(svc *ServiceRule) bool {
 		return false
 	}
 	return svc.HasInject() ||
+		svc.TLS != nil ||
+		svc.Sign != nil ||
 		svc.Rules.HasAmountRules() ||
 		len(svc.Rules.PayeeAllowlist) > 0 ||
 		len(svc.Rules.PayeeDenylist) > 0 ||
@@ -675,7 +839,22 @@ func extractDisplaySpec(ext *ExtractConfig) (int64, *int) {
 	return scale, ext.MinorUnitDigits
 }
 
-func (e *Engine) matchService(host string, port int, reqPath, upperMethod string, useTLS bool) (svc *ServiceRule, methodMatched bool, enforceUnmatchedMethod bool) {
+func svcAllowsAgent(svc *ServiceRule, agentID string) bool {
+	if svc == nil || len(svc.Agents) == 0 {
+		return true
+	}
+	if agentID == "" {
+		return false
+	}
+	for _, a := range svc.Agents {
+		if a == agentID {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) matchService(host string, port int, reqPath, upperMethod string, useTLS bool, agentID string) (svc *ServiceRule, methodMatched bool, enforceUnmatchedMethod bool, agentDenied bool) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if reqPath == "" {
 		reqPath = "/"
@@ -718,21 +897,41 @@ func (e *Engine) matchService(host string, port int, reqPath, upperMethod string
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, false, false
+		return nil, false, false, false
 	}
 
-	// 1. Prefer the exact method-matching rule among equal-rank path candidates.
+	// Filter equal-rank candidates by agent principal authorization.
+	// If the endpoint IS defined by WireFuse policy, but ONLY for other agents,
+	// fail closed with AGENT_DENIED rather than falling back to passthrough.
+	eligible := make([]*ServiceRule, 0, len(candidates))
 	for _, c := range candidates {
+		if svcAllowsAgent(c, agentID) {
+			eligible = append(eligible, c)
+		}
+	}
+	if len(eligible) == 0 {
+		rep := candidates[0]
+		for _, c := range candidates[1:] {
+			if c.Name < rep.Name {
+				rep = c
+			}
+		}
+		return rep, false, false, true
+	}
+
+	// 1. Prefer the exact method-matching rule among eligible equal-rank candidates.
+	for _, c := range eligible {
 		if methodAllowed(upperMethod, c.Methods) {
-			return c, true, false
+			return c, true, false, false
 		}
 	}
 
-	// 2. No equal-rank candidate declared this method. Pick deterministically
-	// (independent of YAML ordering): if ANY candidate is enforce, treat the
-	// undeclared method as strictly enforced METHOD_DENIED.
+	// 2. No eligible equal-rank candidate declared this method. Pick
+	// deterministically (independent of YAML ordering): if ANY eligible
+	// candidate is enforce, treat the undeclared method as strictly enforced
+	// METHOD_DENIED.
 	var repEnforce, repShadow *ServiceRule
-	for _, c := range candidates {
+	for _, c := range eligible {
 		if !c.IsShadow() {
 			if repEnforce == nil || c.Name < repEnforce.Name {
 				repEnforce = c
@@ -744,9 +943,9 @@ func (e *Engine) matchService(host string, port int, reqPath, upperMethod string
 		}
 	}
 	if repEnforce != nil {
-		return repEnforce, false, true
+		return repEnforce, false, true, false
 	}
-	return repShadow, false, false
+	return repShadow, false, false, false
 }
 
 func matchHost(actual, pattern string) (exact bool, ok bool) {
