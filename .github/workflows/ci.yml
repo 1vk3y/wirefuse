@@ -96,6 +96,13 @@ jobs:
         shell: bash
         run: CGO_ENABLED=0 go test -timeout=180s -shuffle=on -count=1 ./...
 
+      - name: Verify native Windows NTFS DACL and WAL rotation evidence (verbose)
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: |
+          CGO_ENABLED=0 go test -v -count=1 -run '^TestV040WindowsNativeDACLEnforcementAndRestriction$' ./internal/secrets
+          CGO_ENABLED=0 go test -v -count=1 -run '^TestV040R2P101ExternalWALRotationAndReplacementFailClosed$' ./internal/policy
+
       - name: Run Go race detector tests
         if: ${{ matrix.race }}
         shell: bash

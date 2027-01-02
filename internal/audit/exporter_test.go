@@ -4,7 +4,9 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type memSecondaryExporter struct {
@@ -320,4 +322,96 @@ func TestV040R2P102P103P203MultiExporterHardening(t *testing.T) {
 		}
 	}
 	orderSec.mu.Unlock()
+}
+
+// TestV040R3P203ConcurrentDualCloseWaitsAndPropagatesError reproduces Codex's
+// Round 2 Section 3.3 finding: a second concurrent Close() MUST block until
+// the in-flight drain and single underlying close finish, and MUST receive the
+// exact same aggregated close error as the first caller (closing V040-P2-03).
+func TestV040R3P203ConcurrentDualCloseWaitsAndPropagatesError(t *testing.T) {
+	errCloseBoom := errors.New("simulated secondary close failure")
+	p, err := Open("")
+	if err != nil {
+		t.Fatalf("Open primary: %v", err)
+	}
+
+	inSecondary := make(chan struct{})
+	releaseSecondary := make(chan struct{})
+	var closeCalls atomic.Int32
+	sec := &hookSecondaryExporter{
+		onRec: func(_ Event) error {
+			close(inSecondary)
+			<-releaseSecondary
+			return nil
+		},
+		closeFn: func() error {
+			closeCalls.Add(1)
+			return errCloseBoom
+		},
+	}
+
+	multi := &MultiExporter{
+		Primary:     p,
+		Secondaries: []AuditExporter{sec},
+	}
+
+	recDone := make(chan error, 1)
+	go func() {
+		_, rerr := multi.Record(Event{EventType: "IN_FLIGHT"})
+		recDone <- rerr
+	}()
+	<-inSecondary
+
+	close1Done := make(chan error, 1)
+	go func() {
+		close1Done <- multi.Close()
+	}()
+
+	// Wait until first Close() has entered closing/drain state under multi.mu.
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+		multi.mu.Lock()
+		isClosing := multi.closing
+		multi.mu.Unlock()
+		if isClosing {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Start second concurrent Close() while first Close() is still draining!
+	close2Done := make(chan error, 1)
+	go func() {
+		close2Done <- multi.Close()
+	}()
+
+	// Verify NEITHER Close() returns before the in-flight Record finishes!
+	select {
+	case err := <-close2Done:
+		t.Fatalf("V040-P2-03 REGRESSION: second concurrent Close() returned early before drain finished: err=%v", err)
+	case err := <-close1Done:
+		t.Fatalf("V040-P2-03 REGRESSION: first Close() returned early before drain finished: err=%v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// BrokenErr remains non-blocking during drain!
+	if berr := multi.BrokenErr(); berr != nil {
+		t.Fatalf("unexpected BrokenErr during healthy drain: %v", berr)
+	}
+
+	close(releaseSecondary)
+	if err := <-recDone; err != nil {
+		t.Fatalf("in-flight Record failed during drain: %v", err)
+	}
+	err1 := <-close1Done
+	err2 := <-close2Done
+	if !errors.Is(err1, errCloseBoom) || !errors.Is(err2, errCloseBoom) {
+		t.Fatalf("V040-P2-03 REGRESSION: expected both concurrent Close() callers to receive errCloseBoom, got err1=%v err2=%v", err1, err2)
+	}
+	if got := closeCalls.Load(); got != 1 {
+		t.Fatalf("expected underlying secondary Close() called exactly once, got %d", got)
+	}
+	// A subsequent third Close() returns the same aggregated error immediately without re-closing.
+	if err3 := multi.Close(); !errors.Is(err3, errCloseBoom) || closeCalls.Load() != 1 {
+		t.Fatalf("third Close() mismatch: err=%v closeCalls=%d", err3, closeCalls.Load())
+	}
 }

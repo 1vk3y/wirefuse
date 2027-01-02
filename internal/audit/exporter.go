@@ -76,19 +76,25 @@ func (m *misconfiguredExporter) Close() error           { return nil }
 //     must be non-nil (including typed-nil rejection); misconfiguration fails
 //     both Record() and BrokenErr() consistently with ErrAuditMisconfigured.
 //   - Close() rejects new Record() calls immediately, waits for all in-flight
-//     Record() calls to finish draining, and then closes Primary and all
-//     non-nil Secondaries while aggregating errors.
+//     Record() calls to finish draining, and closes Primary and all non-nil
+//     Secondaries exactly once while aggregating errors. Concurrent Close()
+//     callers block until the drain and underlying closes complete and receive
+//     the same final aggregated close error (fixes V040-P2-03).
+//   - BrokenErr() remains non-blocking during drain and reflects configuration
+//     and underlying exporter health.
 type MultiExporter struct {
 	Primary             AuditExporter
 	Secondaries         []AuditExporter
 	FailClosedSecondary bool
 	OnSecondaryError    func(idx int, ev Event, err error)
 
-	mu       sync.Mutex
-	cond     *sync.Cond
-	closed   bool
-	inFlight int
-	recordMu sync.Mutex
+	mu        sync.Mutex
+	cond      *sync.Cond
+	closing   bool
+	closeDone chan struct{}
+	closeErr  error
+	inFlight  int
+	recordMu  sync.Mutex
 }
 
 var _ AuditExporter = (*MultiExporter)(nil)
@@ -128,7 +134,7 @@ func (m *MultiExporter) Record(ev Event) (Event, error) {
 		return Event{}, fmt.Errorf("%w: MultiExporter is nil", ErrAuditMisconfigured)
 	}
 	m.mu.Lock()
-	if m.closed {
+	if m.closing {
 		m.mu.Unlock()
 		return Event{}, ErrClosed
 	}
@@ -224,11 +230,15 @@ func (m *MultiExporter) Close() error {
 		return nil
 	}
 	m.mu.Lock()
-	if m.closed {
+	if m.closing {
+		done := m.closeDone
 		m.mu.Unlock()
-		return nil
+		<-done
+		return m.closeErr
 	}
-	m.closed = true
+	m.closing = true
+	done := make(chan struct{})
+	m.closeDone = done
 	if m.inFlight > 0 {
 		if m.cond == nil {
 			m.cond = sync.NewCond(&m.mu)
@@ -252,5 +262,7 @@ func (m *MultiExporter) Close() error {
 			}
 		}
 	}
-	return errors.Join(errs...)
+	m.closeErr = errors.Join(errs...)
+	close(done)
+	return m.closeErr
 }

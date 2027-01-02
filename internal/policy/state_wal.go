@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -106,6 +107,23 @@ func decodeAndVerifyWALLine(line []byte) (walRecord, error) {
 	return rec, nil
 }
 
+// statByOpenHandle opens path read-only and calls File.Stat() on the live OS
+// handle so Windows eagerly populates volume/file-index identity (avoiding
+// Go's lazy path-based SameFile lookup on os.Stat results) while Unix obtains
+// exact dev/ino atomically from the opened descriptor.
+func statByOpenHandle(path string) (os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	fi, serr := f.Stat()
+	_ = f.Close()
+	if serr != nil {
+		return nil, serr
+	}
+	return fi, nil
+}
+
 // replayWALFile strictly validates and replays <statePath>.wal on startup.
 // Any corrupt JSON, missing trailing newline, CRC32 mismatch, future epoch,
 // sequence gap or out-of-order LSN, duplicate reservation, or invalid state
@@ -115,19 +133,33 @@ func decodeAndVerifyWALLine(line []byte) (walRecord, error) {
 // before removing the old WAL (epoch=E), replayWALFile verifies EVERY line in
 // that strictly-older WAL (valid CRC32, uniform epoch < checkpointEpoch,
 // positive contiguous seqs <= checkpointSeq) before unlinking it cleanly.
-func replayWALFile(walPath string, hasCheckpoint bool, checkpointEpoch, checkpointSeq uint64, reqs map[string][]int64, spends map[string][]spendEntry) (replayedOps int, lastSeq uint64, maxSpendSeq uint64, walBytes int64, err error) {
-	raw, err := os.ReadFile(walPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, checkpointSeq, 0, 0, nil
+func replayWALFile(walPath string, hasCheckpoint bool, checkpointEpoch, checkpointSeq uint64, reqs map[string][]int64, spends map[string][]spendEntry) (replayedOps int, lastSeq uint64, maxSpendSeq uint64, maxTS int64, walBytes int64, walInfo os.FileInfo, err error) {
+	f, oerr := os.Open(walPath)
+	if oerr != nil {
+		if errors.Is(oerr, os.ErrNotExist) {
+			return 0, checkpointSeq, 0, 0, 0, nil, nil
 		}
-		return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: read WAL %s: %w", walPath, err)
+		return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: open WAL %s: %w", walPath, oerr)
+	}
+	fi, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: stat WAL %s: %w", walPath, serr)
+	}
+	if fi.IsDir() {
+		_ = f.Close()
+		return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: WAL path %s is a directory", walPath)
+	}
+	raw, rerr := io.ReadAll(f)
+	_ = f.Close()
+	if rerr != nil {
+		return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: read WAL %s: %w", walPath, rerr)
 	}
 	if len(raw) == 0 {
-		return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt empty (0-byte) WAL file %s", walPath)
+		return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt empty (0-byte) WAL file %s", walPath)
 	}
 	if raw[len(raw)-1] != '\n' {
-		return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s: missing trailing newline (truncated write)", walPath)
+		return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s: missing trailing newline (truncated write)", walPath)
 	}
 
 	lines := bytes.Split(raw[:len(raw)-1], []byte{'\n'})
@@ -138,61 +170,67 @@ func replayWALFile(walPath string, hasCheckpoint bool, checkpointEpoch, checkpoi
 
 	for i, line := range lines {
 		if len(line) == 0 {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s line %d: empty line", walPath, i+1)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s line %d: empty line", walPath, i+1)
 		}
 		rec, derr := decodeAndVerifyWALLine(line)
 		if derr != nil {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s line %d: %w", walPath, i+1, derr)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s line %d: %w", walPath, i+1, derr)
 		}
 		if i == 0 {
 			firstEpoch = rec.Epoch
 			if rec.Epoch > checkpointEpoch {
-				return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s: WAL epoch %d exceeds checkpoint epoch %d", walPath, rec.Epoch, checkpointEpoch)
+				return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s: WAL epoch %d exceeds checkpoint epoch %d", walPath, rec.Epoch, checkpointEpoch)
 			}
 			if rec.Epoch < checkpointEpoch {
 				if !hasCheckpoint {
-					return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s: older epoch %d without checkpoint", walPath, rec.Epoch)
+					return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s: older epoch %d without checkpoint", walPath, rec.Epoch)
 				}
 				superseded = true
 			}
 		} else if rec.Epoch != firstEpoch {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s line %d: mixed epoch %d (expected %d)", walPath, i+1, rec.Epoch, firstEpoch)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s line %d: mixed epoch %d (expected %d)", walPath, i+1, rec.Epoch, firstEpoch)
 		}
 		if superseded {
 			// Every line of a superseded older-epoch WAL must have a positive,
 			// strictly contiguous sequence number that never exceeds checkpointSeq
 			// (fixes V040-P2-01).
 			if rec.Seq == 0 {
-				return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt superseded WAL %s line %d: non-positive seq %d", walPath, i+1, rec.Seq)
+				return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt superseded WAL %s line %d: non-positive seq %d", walPath, i+1, rec.Seq)
 			}
 			if i > 0 {
 				if supersededPrevSeq == math.MaxUint64 {
-					return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt superseded WAL %s line %d: seq overflow", walPath, i+1)
+					return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt superseded WAL %s line %d: seq overflow", walPath, i+1)
 				}
 				if rec.Seq != supersededPrevSeq+1 {
-					return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt superseded WAL %s line %d: sequence gap or out-of-order seq %d (expected %d)", walPath, i+1, rec.Seq, supersededPrevSeq+1)
+					return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt superseded WAL %s line %d: sequence gap or out-of-order seq %d (expected %d)", walPath, i+1, rec.Seq, supersededPrevSeq+1)
 				}
 			}
 			if rec.Seq > checkpointSeq {
-				return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt superseded WAL %s line %d: seq %d exceeds checkpoint seq %d", walPath, i+1, rec.Seq, checkpointSeq)
+				return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt superseded WAL %s line %d: seq %d exceeds checkpoint seq %d", walPath, i+1, rec.Seq, checkpointSeq)
 			}
 			supersededPrevSeq = rec.Seq
 			continue
 		}
 		if prevSeq == math.MaxUint64 {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s line %d: sequence overflow", walPath, i+1)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s line %d: sequence overflow", walPath, i+1)
 		}
 		expectedSeq := prevSeq + 1
 		if rec.Seq != expectedSeq {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: corrupt WAL %s line %d: sequence gap or out-of-order seq %d (expected %d)", walPath, i+1, rec.Seq, expectedSeq)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: corrupt WAL %s line %d: sequence gap or out-of-order seq %d (expected %d)", walPath, i+1, rec.Seq, expectedSeq)
+		}
+		if rec.Timestamp > maxTS {
+			maxTS = rec.Timestamp
 		}
 		if rec.Op == walOpReserve && rec.Entry != nil {
 			if parsed := parseTrailingSeq(rec.Entry.ID); parsed > maxSpendSeq {
 				maxSpendSeq = parsed
 			}
+			if ts := rec.Entry.effectiveTimestamp(); ts > maxTS {
+				maxTS = ts
+			}
 		}
 		if err := applyWALRecordLocked(rec, reqs, spends); err != nil {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: replay WAL %s line %d: %w", walPath, i+1, err)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: replay WAL %s line %d: %w", walPath, i+1, err)
 		}
 		prevSeq = rec.Seq
 		replayedOps++
@@ -202,14 +240,14 @@ func replayWALFile(walPath string, hasCheckpoint bool, checkpointEpoch, checkpoi
 		// contiguous seqs <= checkpointSeq (crash between checkpoint Rename and
 		// WAL unlink): remove superseded WAL cleanly.
 		if rerr := os.Remove(walPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return 0, checkpointSeq, 0, 0, fmt.Errorf("policy: remove superseded WAL %s: %w", walPath, rerr)
+			return 0, checkpointSeq, 0, 0, 0, nil, fmt.Errorf("policy: remove superseded WAL %s: %w", walPath, rerr)
 		}
 		if serr := syncDirectory(filepath.Dir(walPath)); serr != nil {
-			return 0, checkpointSeq, 0, 0, serr
+			return 0, checkpointSeq, 0, 0, 0, nil, serr
 		}
-		return 0, checkpointSeq, 0, 0, nil
+		return 0, checkpointSeq, 0, 0, 0, nil, nil
 	}
-	return replayedOps, prevSeq, maxSpendSeq, int64(len(raw)), nil
+	return replayedOps, prevSeq, maxSpendSeq, maxTS, int64(len(raw)), fi, nil
 }
 
 func applyWALRecordLocked(rec walRecord, reqs map[string][]int64, spends map[string][]spendEntry) error {
@@ -381,13 +419,69 @@ func (s *StateStore) Compact() error {
 		}
 		return err
 	}
-	prunedReqs, prunedSpends := s.pruneForCheckpointLocked(s.requests, s.spends, s.now().UnixNano())
-	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, prunedReqs, prunedSpends, s.pendingMigration); err != nil {
+	now := s.effectiveNowLocked()
+	prunedReqs, prunedSpends := s.pruneForCheckpointLocked(s.requests, s.spends, now)
+	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, now, prunedReqs, prunedSpends, s.pendingMigration); err != nil {
 		return err
 	}
+	s.maxLogicalTS = now
 	s.requests = prunedReqs
 	s.spends = prunedSpends
 	return nil
+}
+
+// verifyActiveWALLocked is the shared lock-held WAL integrity gate called
+// before appends, before checkpoint compaction, and before removing an
+// obsolete WAL (fixes V040-P1-01 across append, auto-compact, Compact, and Close).
+func (s *StateStore) verifyActiveWALLocked() (os.FileInfo, error) {
+	if s.path == "" {
+		return nil, nil
+	}
+	wp := s.walPath()
+	if s.walOps == 0 {
+		if s.walFile != nil {
+			return nil, fmt.Errorf("policy: unexpected open WAL handle for %s while walOps=0 (fail-closed)", wp)
+		}
+		if _, statErr := os.Stat(wp); statErr == nil {
+			return nil, fmt.Errorf("policy: unexpected existing WAL file %s while walOps=0 (fail-closed)", wp)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("policy: stat WAL %s: %w", wp, statErr)
+		}
+		return nil, nil
+	}
+
+	pathInfo, statErr := statByOpenHandle(wp)
+	if statErr != nil {
+		return nil, fmt.Errorf("policy: active WAL %s missing or inaccessible (walOps=%d, fail-closed): %w", wp, s.walOps, statErr)
+	}
+	if pathInfo.IsDir() {
+		return nil, fmt.Errorf("policy: active WAL path %s is a directory", wp)
+	}
+	if pathInfo.Size() != s.walBytes {
+		return nil, fmt.Errorf("policy: active WAL %s size mismatch (got %d want %d)", wp, pathInfo.Size(), s.walBytes)
+	}
+	if s.walFileInfo == nil {
+		return nil, fmt.Errorf("policy: active WAL %s missing cached file identity (walOps=%d, fail-closed)", wp, s.walOps)
+	}
+	if !os.SameFile(s.walFileInfo, pathInfo) {
+		return nil, fmt.Errorf("policy: active WAL %s was replaced or rotated externally (inode/file identity changed)", wp)
+	}
+	if s.walFile != nil {
+		if s.walOpenedPath != wp {
+			return nil, fmt.Errorf("policy: active WAL path changed from %q to %q", s.walOpenedPath, wp)
+		}
+		fdInfo, ferr := s.walFile.Stat()
+		if ferr != nil {
+			return nil, fmt.Errorf("policy: stat open WAL descriptor %s: %w", wp, ferr)
+		}
+		if !os.SameFile(fdInfo, pathInfo) {
+			return nil, fmt.Errorf("policy: active WAL %s was rotated or unlinked externally (open fd no longer matches path)", wp)
+		}
+		if fdInfo.Size() != s.walBytes {
+			return nil, fmt.Errorf("policy: open WAL descriptor %s size mismatch (got %d want %d)", wp, fdInfo.Size(), s.walBytes)
+		}
+	}
+	return pathInfo, nil
 }
 
 func (s *StateStore) pruneForCheckpointLocked(reqs map[string][]int64, spends map[string][]spendEntry, now int64) (map[string][]int64, map[string][]spendEntry) {
@@ -413,7 +507,7 @@ func (s *StateStore) pruneForCheckpointLocked(reqs map[string][]int64, spends ma
 // single atomic checkpoint compaction (never double-syncing and never leaving
 // half-applied state on error). Returns the committed in-memory maps (pruned
 // identically to the checkpoint when compaction ran).
-func (s *StateStore) persistMutationLocked(rec walRecord, nextSpendSeq uint64, nextReqs map[string][]int64, nextSpends map[string][]spendEntry, nextPM *PendingMigration) (map[string][]int64, map[string][]spendEntry, error) {
+func (s *StateStore) persistMutationLocked(rec walRecord, nextSpendSeq uint64, opNow int64, nextReqs map[string][]int64, nextSpends map[string][]spendEntry, nextPM *PendingMigration) (map[string][]int64, map[string][]spendEntry, error) {
 	if s.walSeq == math.MaxUint64 {
 		err := errors.New("policy: WAL sequence overflow")
 		if s.brokenErr == nil {
@@ -454,8 +548,8 @@ func (s *StateStore) persistMutationLocked(rec walRecord, nextSpendSeq uint64, n
 			}
 			return nil, nil, err
 		}
-		prunedReqs, prunedSpends := s.pruneForCheckpointLocked(nextReqs, nextSpends, s.now().UnixNano())
-		if err := s.writeCheckpointLocked(s.walEpoch+1, nextSeq, nextSpendSeq, prunedReqs, prunedSpends, nextPM); err != nil {
+		prunedReqs, prunedSpends := s.pruneForCheckpointLocked(nextReqs, nextSpends, opNow)
+		if err := s.writeCheckpointLocked(s.walEpoch+1, nextSeq, nextSpendSeq, opNow, prunedReqs, prunedSpends, nextPM); err != nil {
 			return nil, nil, err
 		}
 		return prunedReqs, prunedSpends, nil
@@ -487,25 +581,18 @@ func (s *StateStore) appendWALLocked(line []byte, nextSeq uint64) (err error) {
 		}
 	}
 
-	// Case A: Starting a fresh WAL after startup or compaction (walOps == 0).
-	// No WAL file should exist on disk; create atomically via temp+rename so a
-	// crash can never leave a 0-byte WAL file behind.
-	if s.walOps == 0 {
-		if s.walFile != nil {
-			_ = s.walFile.Close()
-			s.walFile = nil
-			s.walOpenedPath = ""
-		}
-		s.walFileInfo = nil
+	pathInfo, verr := s.verifyActiveWALLocked()
+	if verr != nil {
+		return verr
+	}
 
+	// Case A: Starting a fresh WAL after startup or compaction (walOps == 0).
+	// Create atomically via temp+sync+stat+close+rename so a crash can never
+	// leave a 0-byte WAL file behind and Windows captures handle-backed file ID.
+	if s.walOps == 0 {
 		dir := filepath.Dir(s.path)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("policy: create state dir for WAL: %w", err)
-		}
-		if _, statErr := os.Stat(wp); statErr == nil {
-			return fmt.Errorf("policy: unexpected existing WAL file %s while walOps=0 (fail-closed)", wp)
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("policy: stat WAL %s: %w", wp, statErr)
 		}
 
 		tmpFile, cerr := os.CreateTemp(dir, ".wirefuse-wal-*.tmp")
@@ -534,6 +621,11 @@ func (s *StateStore) appendWALLocked(line []byte, nextSeq uint64) (err error) {
 			cleanupTmp()
 			return fmt.Errorf("policy: sync temp WAL file: %w", serr)
 		}
+		tmpInfo, serr := tmpFile.Stat()
+		if serr != nil {
+			cleanupTmp()
+			return fmt.Errorf("policy: stat temp WAL file: %w", serr)
+		}
 		if cerr := tmpFile.Close(); cerr != nil {
 			_ = os.Remove(tmpPath)
 			return fmt.Errorf("policy: close temp WAL file: %w", cerr)
@@ -545,55 +637,22 @@ func (s *StateStore) appendWALLocked(line []byte, nextSeq uint64) (err error) {
 		if serr := syncDirectory(dir); serr != nil {
 			return serr
 		}
-		pathInfo, serr := os.Stat(wp)
+		createdInfo, serr := statByOpenHandle(wp)
 		if serr != nil {
 			return fmt.Errorf("policy: verify created WAL %s: %w", wp, serr)
 		}
-		if pathInfo.Size() != int64(len(line)) {
-			return fmt.Errorf("policy: created WAL %s size mismatch (got %d want %d)", wp, pathInfo.Size(), len(line))
+		if !os.SameFile(tmpInfo, createdInfo) || createdInfo.Size() != int64(len(line)) {
+			return fmt.Errorf("policy: created WAL %s identity or size mismatch (got %d want %d)", wp, createdInfo.Size(), len(line))
 		}
 		s.walSeq = nextSeq
 		s.walOps = 1
 		s.walBytes = int64(len(line))
-		s.walFileInfo = pathInfo
+		s.walFileInfo = createdInfo
 		return nil
 	}
 
 	// Case B: Appending to an already-active WAL (walOps > 0).
-	// Verify file presence, OS file identity (SameFile), and exact expected
-	// byte length both before and after sync so external log rotation,
-	// unlinking, truncation, or replacement fails closed immediately instead
-	// of writing to an orphaned descriptor or silently starting a new WAL
-	// (fixes V040-P1-01).
-	pathInfo, statErr := os.Stat(wp)
-	if statErr != nil {
-		return fmt.Errorf("policy: active WAL %s missing or inaccessible (walOps=%d, fail-closed): %w", wp, s.walOps, statErr)
-	}
-	if pathInfo.IsDir() {
-		return fmt.Errorf("policy: active WAL path %s is a directory", wp)
-	}
-	if pathInfo.Size() != s.walBytes {
-		return fmt.Errorf("policy: active WAL %s size mismatch before append (got %d want %d)", wp, pathInfo.Size(), s.walBytes)
-	}
-	if s.walFileInfo != nil && !os.SameFile(s.walFileInfo, pathInfo) {
-		return fmt.Errorf("policy: active WAL %s was replaced or rotated externally (inode/file identity changed)", wp)
-	}
-
-	if s.walFile != nil {
-		if s.walOpenedPath != wp {
-			return fmt.Errorf("policy: active WAL path changed from %q to %q", s.walOpenedPath, wp)
-		}
-		fdInfo, ferr := s.walFile.Stat()
-		if ferr != nil {
-			return fmt.Errorf("policy: stat open WAL descriptor %s: %w", wp, ferr)
-		}
-		if !os.SameFile(fdInfo, pathInfo) {
-			return fmt.Errorf("policy: active WAL %s was rotated or unlinked externally (open fd no longer matches path)", wp)
-		}
-		if fdInfo.Size() != s.walBytes {
-			return fmt.Errorf("policy: open WAL descriptor %s size mismatch (got %d want %d)", wp, fdInfo.Size(), s.walBytes)
-		}
-	} else {
+	if s.walFile == nil {
 		f, oerr := os.OpenFile(wp, os.O_WRONLY|os.O_APPEND, 0o600)
 		if oerr != nil {
 			return fmt.Errorf("policy: open active WAL %s: %w", wp, oerr)
@@ -632,7 +691,7 @@ func (s *StateStore) appendWALLocked(line []byte, nextSeq uint64) (err error) {
 	if ferr != nil {
 		return fmt.Errorf("policy: post-sync stat WAL descriptor %s: %w", wp, ferr)
 	}
-	pathAfter, perr := os.Stat(wp)
+	pathAfter, perr := statByOpenHandle(wp)
 	if perr != nil {
 		return fmt.Errorf("policy: post-sync stat WAL path %s: %w", wp, perr)
 	}
@@ -648,9 +707,10 @@ func (s *StateStore) appendWALLocked(line []byte, nextSeq uint64) (err error) {
 }
 
 // writeCheckpointLocked atomically writes a compacted snapshot to <statePath>
-// with the specified epoch/seq/spendSeq, then closes and removes any superseded
-// WAL file.
-func (s *StateStore) writeCheckpointLocked(nextEpoch, nextSeq, spendSeq uint64, reqs map[string][]int64, spends map[string][]spendEntry, pm *PendingMigration) (err error) {
+// with the specified epoch/seq/spendSeq/maxTS, verifying active WAL file
+// identity both before writing the checkpoint and before removing the old WAL
+// (fixes V040-P1-01 across auto-compaction, Compact, and Close).
+func (s *StateStore) writeCheckpointLocked(nextEpoch, nextSeq, spendSeq uint64, maxTS int64, reqs map[string][]int64, spends map[string][]spendEntry, pm *PendingMigration) (err error) {
 	if s.path == "" && s.persistHook == nil {
 		s.walEpoch = nextEpoch
 		s.walSeq = nextSeq
@@ -671,6 +731,7 @@ func (s *StateStore) writeCheckpointLocked(nextEpoch, nextSeq, spendSeq uint64, 
 		WALEpoch:         nextEpoch,
 		WALSeq:           nextSeq,
 		LastSpendSeq:     spendSeq,
+		MaxLogicalTS:     maxTS,
 		Requests:         reqs,
 		Spends:           spends,
 		PendingMigration: pm,
@@ -692,6 +753,14 @@ func (s *StateStore) writeCheckpointLocked(nextEpoch, nextSeq, spendSeq uint64, 
 			return nil
 		}
 	}
+
+	// Verify active WAL presence, size, and OS file identity BEFORE replacing
+	// the checkpoint so an externally rotated or replaced WAL fails closed
+	// before any state mutation commits (fixes V040-P1-01).
+	if _, verr := s.verifyActiveWALLocked(); verr != nil {
+		return verr
+	}
+	hadActiveWAL := s.walOps > 0
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -731,24 +800,36 @@ func (s *StateStore) writeCheckpointLocked(nextEpoch, nextSeq, spendSeq uint64, 
 		return err
 	}
 
-	// Close WAL handle BEFORE unlinking (required on Windows, clean on Unix).
-	if s.walFile != nil {
-		if cerr := s.walFile.Close(); cerr != nil {
+	// Only unlink <statePath>.wal when this store actually owned an active WAL,
+	// and re-verify file identity right before unlinking so a concurrent
+	// replacement file is preserved untouched and reconciliation is triggered.
+	if hadActiveWAL {
+		if _, verr := s.verifyActiveWALLocked(); verr != nil {
+			if s.walFile != nil {
+				_ = s.walFile.Close()
+				s.walFile = nil
+				s.walOpenedPath = ""
+			}
+			return fmt.Errorf("policy: checkpoint committed (epoch=%d seq=%d) but active WAL changed before cleanup (reconcile on restart): %w", nextEpoch, nextSeq, verr)
+		}
+		// Close WAL handle BEFORE unlinking (required on Windows, clean on Unix).
+		if s.walFile != nil {
+			if cerr := s.walFile.Close(); cerr != nil {
+				s.walFile = nil
+				s.walOpenedPath = ""
+				return fmt.Errorf("policy: checkpoint committed (epoch=%d seq=%d) but close compacted WAL failed (reconcile on restart): %w", nextEpoch, nextSeq, cerr)
+			}
 			s.walFile = nil
 			s.walOpenedPath = ""
-			s.walFileInfo = nil
-			return fmt.Errorf("policy: close compacted WAL: %w", cerr)
 		}
-		s.walFile = nil
-		s.walOpenedPath = ""
-	}
-	s.walFileInfo = nil
-	wp := s.walPath()
-	if rerr := os.Remove(wp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		return fmt.Errorf("policy: remove compacted WAL %s: %w", wp, rerr)
-	}
-	if err := syncDirectory(dir); err != nil {
-		return err
+		wp := s.walPath()
+		if rerr := os.Remove(wp); rerr != nil {
+			return fmt.Errorf("policy: checkpoint committed (epoch=%d seq=%d) but remove compacted WAL %s failed (reconcile on restart): %w", nextEpoch, nextSeq, wp, rerr)
+		}
+		if err := syncDirectory(dir); err != nil {
+			return err
+		}
+		s.walFileInfo = nil
 	}
 
 	s.walEpoch = nextEpoch

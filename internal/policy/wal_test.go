@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -797,9 +798,36 @@ func TestV040R2P002AndP201WALContiguousSequenceFencing(t *testing.T) {
 
 // TestV040R2P101ExternalWALRotationAndReplacementFailClosed verifies that moving,
 // deleting, or replacing an active <state>.wal externally triggers immediate
-// Fail-Closed BrokenErr rather than writing to an orphaned fd or silently
-// creating a fresh replacement WAL (closing V040-P1-01).
+// Fail-Closed BrokenErr across ALL persistence paths (normal append, default
+// 511->512 auto-compaction, byte-threshold auto-compaction, manual Compact(),
+// Close(), and reopened uncached-fd stores), preserving replacement files intact
+// and cleanly releasing locks on Close() (closing V040-P1-01).
 func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
+	// Helper: replace walPath with a distinct file holding identical bytes.
+	// On Windows while an open handle exists without FILE_SHARE_DELETE, NTFS
+	// itself may block external rename/replacement (osBlocked=true); in that
+	// case callers verify the OS prevented external tampering while uncached-fd
+	// subtests always verify WireFuse's handle-backed SameFile enforcement.
+	rotateOrReplace := func(t *testing.T, walPath string, replaceSameBytes bool) (origBytes []byte, osBlocked bool) {
+		t.Helper()
+		raw, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatalf("read WAL before rotate/replace: %v", err)
+		}
+		if err := os.Rename(walPath, walPath+".rotated"); err != nil {
+			if runtime.GOOS == "windows" {
+				return raw, true
+			}
+			t.Fatalf("rename WAL: %v", err)
+		}
+		if replaceSameBytes {
+			if err := os.WriteFile(walPath, raw, 0o600); err != nil {
+				t.Fatalf("write replacement WAL: %v", err)
+			}
+		}
+		return raw, false
+	}
+
 	t.Run("rotated_after_cached_fd", func(t *testing.T) {
 		statePath := filepath.Join(t.TempDir(), "state.json")
 		walPath := statePath + ".wal"
@@ -809,7 +837,6 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		// 2 ops so s.walFile handle is open and cached.
 		_, _ = st.CheckAndRecordVelocity("bank", 10)
 		id, _, _, err := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 45, 100)
 		if err != nil {
@@ -819,9 +846,13 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 			t.Fatal("expected cached open WAL fd after 2nd op")
 		}
 
-		// Simulate external log rotation moving state.json.wal -> state.json.wal.1.
-		if err := os.Rename(walPath, walPath+".1"); err != nil {
-			t.Fatalf("rename WAL: %v", err)
+		_, osBlocked := rotateOrReplace(t, walPath, false)
+		if osBlocked {
+			// NTFS sharing lock blocked external rename: original WAL and store stay intact.
+			if err := st.MarkDispatched("bank", id); err != nil {
+				t.Fatalf("expected healthy store after OS-blocked rename, got %v", err)
+			}
+			return
 		}
 		if err := st.MarkDispatched("bank", id); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: append succeeded after active WAL was rotated away")
@@ -840,14 +871,13 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		// Op 1 creates WAL atomically without keeping s.walFile open.
+		// Op 1 creates WAL atomically without keeping s.walFile open (rename works on Unix AND Windows).
 		if _, err := st.CheckAndRecordVelocity("bank", 10); err != nil {
 			t.Fatalf("op 1 velocity: %v", err)
 		}
 		if err := os.Rename(walPath, walPath+".1"); err != nil {
-			t.Fatalf("rename WAL: %v", err)
+			t.Fatalf("rename uncached WAL: %v", err)
 		}
-		// Op 2 MUST fail closed instead of silently creating a brand-new WAL file!
 		if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: op 2 silently recreated missing active WAL")
 		}
@@ -856,6 +886,47 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 		}
 		if st.BrokenErr() == nil {
 			t.Fatal("expected BrokenErr set after missing active WAL")
+		}
+	})
+
+	t.Run("replaced_after_first_atomic_op_and_after_reopen_no_cached_fd", func(t *testing.T) {
+		// Runs identically on Unix AND Windows (no open WAL handle cached),
+		// exercising eager handle-backed File.Stat() identity from both atomic
+		// creation and replayWALFile!
+		for _, afterReopen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("afterReopen=%v", afterReopen), func(t *testing.T) {
+				statePath := filepath.Join(t.TempDir(), "state.json")
+				walPath := statePath + ".wal"
+				st, err := OpenState(statePath)
+				if err != nil {
+					t.Fatalf("OpenState: %v", err)
+				}
+				if _, err := st.CheckAndRecordVelocity("bank", 10); err != nil {
+					t.Fatalf("op 1 velocity: %v", err)
+				}
+				if afterReopen {
+					abortWithoutCompactionForTest(st)
+					st, err = OpenState(statePath)
+					if err != nil {
+						t.Fatalf("reopen OpenState: %v", err)
+					}
+				}
+				defer func() { _ = st.Close() }()
+
+				origBytes, osBlocked := rotateOrReplace(t, walPath, true)
+				if osBlocked {
+					t.Fatal("expected uncached WAL replacement to succeed even on Windows")
+				}
+				if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
+					t.Fatal("V040-P1-01 REGRESSION: append succeeded after uncached WAL was replaced with equal-size file")
+				}
+				if st.BrokenErr() == nil {
+					t.Fatal("expected BrokenErr after equal-size WAL replacement")
+				}
+				if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, origBytes) {
+					t.Fatalf("replacement WAL was not preserved byte-for-byte: err=%v", err)
+				}
+			})
 		}
 	})
 
@@ -870,23 +941,167 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 
 		_, _ = st.CheckAndRecordVelocity("bank", 10)
 		_, _ = st.CheckAndRecordVelocity("bank", 10)
-		raw, err := os.ReadFile(walPath)
-		if err != nil {
-			t.Fatalf("read WAL: %v", err)
-		}
-		// Replace file with a brand-new inode having identical bytes/size!
-		tmp := walPath + ".copy"
-		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-			t.Fatalf("write copy: %v", err)
-		}
-		if err := os.Rename(tmp, walPath); err != nil {
-			t.Fatalf("replace WAL: %v", err)
+		origBytes, osBlocked := rotateOrReplace(t, walPath, true)
+		if osBlocked {
+			if _, err := st.CheckAndRecordVelocity("bank", 10); err != nil {
+				t.Fatalf("expected healthy store after OS-blocked replace, got %v", err)
+			}
+			return
 		}
 		if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: append succeeded after active WAL inode was replaced")
 		}
 		if st.BrokenErr() == nil {
 			t.Fatal("expected BrokenErr after WAL inode replacement")
+		}
+		if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, origBytes) {
+			t.Fatalf("replacement WAL should remain intact on disk: err=%v", err)
+		}
+	})
+
+	// Round 2 Section 3.1 Experiment B: default 512-op threshold (511 -> 512 MarkDispatched)!
+	t.Run("default_511_to_512_dispatch_compaction_after_replacement", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		walPath := statePath + ".wal"
+		fixed := time.Now().UTC().Truncate(time.Second)
+		st, err := OpenStateWithClock(statePath, func() time.Time { return fixed })
+		if err != nil {
+			t.Fatalf("OpenStateWithClock: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		id70, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r70", "u1", 70, 200)
+		if err != nil || !ok {
+			t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+		}
+		_ = st.MarkDispatched("bank", id70)
+		_ = st.MarkCommitted("bank", id70)
+		for i := 0; i < 507; i++ {
+			if ok, err := st.CheckAndRecordVelocity("vel-svc", 1000); err != nil || !ok {
+				t.Fatalf("velocity %d: ok=%v err=%v", i, ok, err)
+			}
+		}
+		id20, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r20", "u1", 20, 200)
+		if err != nil || !ok {
+			t.Fatalf("reserve 20: ok=%v err=%v", ok, err)
+		}
+		if stats := st.WALStats(); stats.PendingOps != 511 {
+			t.Fatalf("expected PendingOps=511 before dispatch compaction, got %d", stats.PendingOps)
+		}
+
+		origBytes, osBlocked := rotateOrReplace(t, walPath, true)
+		if osBlocked {
+			if err := st.MarkDispatched("bank", id20); err != nil {
+				t.Fatalf("expected healthy store after OS-blocked replace, got %v", err)
+			}
+			return
+		}
+		// Op #512 (MarkDispatched) triggers auto-compaction -> MUST fail closed and preserve replacement file!
+		if err := st.MarkDispatched("bank", id20); err == nil {
+			t.Fatal("V040-P1-01 REGRESSION: 511->512 auto-compaction MarkDispatched succeeded after WAL replacement")
+		}
+		if st.BrokenErr() == nil || !errors.Is(st.CheckWritable(), ErrStateBroken) {
+			t.Fatalf("expected ErrStateBroken after compaction WAL replacement check, got %v", st.BrokenErr())
+		}
+		if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, origBytes) {
+			t.Fatalf("V040-P1-01 REGRESSION: replacement WAL was deleted or mutated during failed compaction: err=%v", err)
+		}
+	})
+
+	// Round 2 Section 3.1 Experiment A: ops-threshold, byte-threshold, Compact(), Close() after missing/replaced WAL!
+	for _, replace := range []bool{false, true} {
+		mode := "missing"
+		if replace {
+			mode = "replaced"
+		}
+		for _, op := range []string{"auto_ops", "auto_bytes", "manual_compact", "close"} {
+			t.Run(op+"_"+mode, func(t *testing.T) {
+				statePath := filepath.Join(t.TempDir(), "state.json")
+				walPath := statePath + ".wal"
+				st, err := OpenState(statePath)
+				if err != nil {
+					t.Fatalf("OpenState: %v", err)
+				}
+				switch op {
+				case "auto_ops":
+					st.SetCompactionThresholds(4, 1024*1024)
+				case "auto_bytes":
+					st.SetCompactionThresholds(512, 350) // 3 records (~310 bytes) stay in WAL, 4th triggers byte compaction
+				}
+				id, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 70, 200)
+				if err != nil || !ok {
+					t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+				}
+				_ = st.MarkDispatched("bank", id)
+				_ = st.MarkCommitted("bank", id)
+				if st.WALStats().PendingOps == 0 {
+					t.Fatalf("%s setup compacted too early", op)
+				}
+
+				origBytes, osBlocked := rotateOrReplace(t, walPath, replace)
+				if osBlocked {
+					_ = st.Close()
+					return
+				}
+
+				var opErr error
+				switch op {
+				case "auto_ops", "auto_bytes":
+					_, _, _, opErr = st.ReserveDailySpendWithUnit("bank", "r2", "u1", 20, 200)
+				case "manual_compact":
+					opErr = st.Compact()
+				case "close":
+					opErr = st.Close()
+				}
+				if opErr == nil {
+					t.Fatalf("V040-P1-01 REGRESSION (%s/%s): expected error after WAL %s", op, mode, mode)
+				}
+				if st.BrokenErr() == nil {
+					t.Fatalf("expected BrokenErr set for %s/%s", op, mode)
+				}
+				if replace {
+					if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, origBytes) {
+						t.Fatalf("V040-P1-01 REGRESSION (%s/%s): replacement WAL deleted/mutated: err=%v", op, mode, err)
+					}
+				}
+				if op == "close" {
+					// Verify Close() still released the exclusive file lock even when compaction failed!
+					_ = os.Remove(walPath)
+					_ = os.Rename(walPath+".rotated", walPath)
+					reopened, rerr := OpenState(statePath)
+					if rerr != nil {
+						t.Fatalf("expected lock released after failed Close(), got %v", rerr)
+					}
+					_ = reopened.Close()
+				} else {
+					_ = st.Close()
+				}
+			})
+		}
+	}
+
+	// Unexpected WAL appearing while walOps==0 MUST fail closed and NEVER be deleted by Compact()!
+	t.Run("unexpected_wal_while_walOps_zero_preserved", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		walPath := statePath + ".wal"
+		st, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		_, _ = st.CheckAndRecordVelocity("bank", 10)
+		if err := st.Compact(); err != nil {
+			t.Fatalf("initial Compact: %v", err)
+		}
+		foreign := []byte("foreign-unexpected-wal\n")
+		if err := os.WriteFile(walPath, foreign, 0o600); err != nil {
+			t.Fatalf("plant foreign WAL: %v", err)
+		}
+		if err := st.Compact(); err == nil {
+			t.Fatal("Compact() must fail closed when unexpected WAL exists while walOps=0")
+		}
+		if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, foreign) {
+			t.Fatalf("unexpected WAL was deleted or mutated when walOps=0: err=%v", err)
 		}
 	})
 }
@@ -1095,11 +1310,10 @@ func TestV040R2P301LegacyUpgradeSpendSeqHighWaterMark(t *testing.T) {
 		t.Fatalf("write legacy state: %v", err)
 	}
 
-	st, err := OpenState(statePath)
+	st, err := OpenStateWithClock(statePath, func() time.Time { return fixed })
 	if err != nil {
 		t.Fatalf("OpenState: %v", err)
 	}
-	st.now = func() time.Time { return fixed }
 
 	id988, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 10, 100)
 	if err != nil || !ok {
@@ -1117,11 +1331,10 @@ func TestV040R2P301LegacyUpgradeSpendSeqHighWaterMark(t *testing.T) {
 	}
 
 	// Reopen with identical frozen nanosecond clock -> MUST allocate 989, never reuse 988!
-	st2, err := OpenState(statePath)
+	st2, err := OpenStateWithClock(statePath, func() time.Time { return fixed })
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	st2.now = func() time.Time { return fixed }
 	id989, _, ok, err := st2.ReserveDailySpendWithUnit("bank", "r2", "u1", 10, 100)
 	if err != nil || !ok {
 		t.Fatalf("reserve 2: ok=%v err=%v", ok, err)
@@ -1133,12 +1346,11 @@ func TestV040R2P301LegacyUpgradeSpendSeqHighWaterMark(t *testing.T) {
 	// Crash while 989 is RESERVED in WAL -> recovery discards 989 but MUST advance high-water mark to >= 989!
 	abortWithoutCompactionForTest(st2)
 
-	st3, err := OpenState(statePath)
+	st3, err := OpenStateWithClock(statePath, func() time.Time { return fixed })
 	if err != nil {
 		t.Fatalf("reopen after crash: %v", err)
 	}
 	defer func() { _ = st3.Close() }()
-	st3.now = func() time.Time { return fixed }
 	id990, _, ok, err := st3.ReserveDailySpendWithUnit("bank", "r3", "u1", 10, 100)
 	if err != nil || !ok {
 		t.Fatalf("reserve 3: ok=%v err=%v", ok, err)
@@ -1146,5 +1358,174 @@ func TestV040R2P301LegacyUpgradeSpendSeqHighWaterMark(t *testing.T) {
 	want990 := fmt.Sprintf("bank-%d-990", fixedNano)
 	if id990 != want990 {
 		t.Fatalf("V040-P3-01 REGRESSION after crash discard: got %q want %q", id990, want990)
+	}
+}
+
+// TestV040R3P202StartupPruneAndCrossBucketRewindConsistency reproduces Codex's
+// Round 2 Section 3.2 Experiment A (startup pruning followed by clock rewind)
+// and Experiment B (cross-bucket write at T+31s followed by clock rewind, with
+// and without intermediate reopen), confirming identical spend/velocity counts
+// and next-request decisions across live vs reopened and maxOps=1 vs 512.
+func TestV040R3P202StartupPruneAndCrossBucketRewindConsistency(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+
+	copySyncedMirror := func(t *testing.T, srcState, dstState string) {
+		t.Helper()
+		for _, suffix := range []string{"", ".wal"} {
+			b, err := os.ReadFile(srcState + suffix)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				t.Fatalf("read mirror %s: %v", srcState+suffix, err)
+			}
+			if err := os.WriteFile(dstState+suffix, b, 0o600); err != nil {
+				t.Fatalf("write mirror %s: %v", dstState+suffix, err)
+			}
+		}
+	}
+
+	// Experiment A: checkpoint old 70 + vel, reopen at T+31s (pruned to 0/0),
+	// rewind to T, commit 40 + vel, compare live vs reopened mirror at T!
+	for _, maxOps := range []int{1, 512} {
+		t.Run(fmt.Sprintf("startup_prune_then_rewind_maxOps=%d", maxOps), func(t *testing.T) {
+			tmp := t.TempDir()
+			statePath := filepath.Join(tmp, "state.json")
+			cur := base
+			nowFn := func() time.Time { return cur }
+
+			seed, err := OpenStateWithClock(statePath, nowFn)
+			if err != nil {
+				t.Fatalf("seed OpenState: %v", err)
+			}
+			cur = base.Add(-24*time.Hour + 30*time.Second)
+			id70, _, ok, err := seed.ReserveDailySpendWithUnit("bank", "old70", "u1", 70, 100)
+			if err != nil || !ok {
+				t.Fatalf("seed 70: ok=%v err=%v", ok, err)
+			}
+			_ = seed.MarkDispatched("bank", id70)
+			_ = seed.MarkCommitted("bank", id70)
+			cur = base.Add(-30 * time.Second)
+			if ok, err := seed.CheckAndRecordVelocity("bank", 2); err != nil || !ok {
+				t.Fatalf("seed vel: ok=%v err=%v", ok, err)
+			}
+			if err := seed.Close(); err != nil {
+				t.Fatalf("seed Close: %v", err)
+			}
+
+			// Reopen at T+31s: startup filters old 70 & vel -> MUST persist pruned checkpoint!
+			cur = base.Add(31 * time.Second)
+			live, err := OpenStateWithClock(statePath, nowFn)
+			if err != nil {
+				t.Fatalf("reopen at T+31s: %v", err)
+			}
+			live.SetCompactionThresholds(maxOps, 1024*1024)
+			if got := live.DailySpendSnapshot("bank"); got != 0 {
+				t.Fatalf("expected 0 spend after startup prune at T+31s, got %d", got)
+			}
+
+			// Rewind clock back to T, commit 40 + 1 velocity!
+			cur = base
+			id40, _, ok, err := live.ReserveDailySpendWithUnit("bank", "new40", "u1", 40, 100)
+			if err != nil || !ok {
+				t.Fatalf("reserve 40 at T: ok=%v err=%v", ok, err)
+			}
+			_ = live.MarkDispatched("bank", id40)
+			_ = live.MarkCommitted("bank", id40)
+			if ok, err := live.CheckAndRecordVelocity("bank", 1); err != nil || !ok {
+				t.Fatalf("vel at T: ok=%v err=%v", ok, err)
+			}
+
+			// Mirror synced files to simulate abrupt crash and reopen at T!
+			mirrorPath := filepath.Join(tmp, "mirror.json")
+			copySyncedMirror(t, statePath, mirrorPath)
+			reopened, err := OpenStateWithClock(mirrorPath, nowFn)
+			if err != nil {
+				t.Fatalf("reopen mirror at T: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			defer func() { _ = live.Close() }()
+
+			liveSpend := live.DailySpendSnapshot("bank")
+			reopenSpend := reopened.DailySpendSnapshot("bank")
+			if liveSpend != 40 || reopenSpend != 40 {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): spend live=%d reopened=%d want 40/40", maxOps, liveSpend, reopenSpend)
+			}
+			// Next $1 reserve MUST be allowed identically on both live and reopened (40+1 <= 100, NOT 110+1)!
+			_, _, liveOK, err1 := live.ReserveDailySpendWithUnit("bank", "next1-live", "u1", 1, 100)
+			_, _, reopenOK, err2 := reopened.ReserveDailySpendWithUnit("bank", "next1-reopen", "u1", 1, 100)
+			if err1 != nil || err2 != nil || !liveOK || !reopenOK {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): next $1 live=(%v,%v) reopened=(%v,%v) want true/true", maxOps, liveOK, err1, reopenOK, err2)
+			}
+		})
+	}
+
+	// Experiment B: cross-bucket write to "other" at T+31s (with and without reopen at T+31s),
+	// then rewind to T -> "bank" MUST consistently see 0 spend & allow 40 across maxOps=1 and 512!
+	for _, withReopen := range []bool{false, true} {
+		for _, maxOps := range []int{1, 512} {
+			t.Run(fmt.Sprintf("cross_bucket_reopen=%v_maxOps=%d", withReopen, maxOps), func(t *testing.T) {
+				tmp := t.TempDir()
+				statePath := filepath.Join(tmp, "state.json")
+				cur := base
+				nowFn := func() time.Time { return cur }
+
+				st, err := OpenStateWithClock(statePath, nowFn)
+				if err != nil {
+					t.Fatalf("OpenState: %v", err)
+				}
+				st.SetCompactionThresholds(maxOps, 1024*1024)
+
+				cur = base.Add(-24*time.Hour + 30*time.Second)
+				id70, _, ok, err := st.ReserveDailySpendWithUnit("bank", "old70", "u1", 70, 100)
+				if err != nil || !ok {
+					t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+				}
+				_ = st.MarkDispatched("bank", id70)
+				_ = st.MarkCommitted("bank", id70)
+				cur = base.Add(-30 * time.Second)
+				if ok, err := st.CheckAndRecordVelocity("bank", 2); err != nil || !ok {
+					t.Fatalf("vel bank: ok=%v err=%v", ok, err)
+				}
+
+				cur = base.Add(31 * time.Second)
+				if withReopen {
+					if err := st.Close(); err != nil {
+						t.Fatalf("Close before T+31s reopen: %v", err)
+					}
+					st, err = OpenStateWithClock(statePath, nowFn)
+					if err != nil {
+						t.Fatalf("reopen at T+31s: %v", err)
+					}
+					st.SetCompactionThresholds(maxOps, 1024*1024)
+				}
+				// Write ONLY to "other" bucket at T+31s.
+				if ok, err := st.CheckAndRecordVelocity("other", 5); err != nil || !ok {
+					t.Fatalf("vel other at T+31s: ok=%v err=%v", ok, err)
+				}
+
+				// Rewind back to T and mirror to test reopened instance too!
+				cur = base
+				mirrorPath := filepath.Join(tmp, "mirror.json")
+				copySyncedMirror(t, statePath, mirrorPath)
+				reopened, err := OpenStateWithClock(mirrorPath, nowFn)
+				if err != nil {
+					t.Fatalf("reopen mirror: %v", err)
+				}
+				defer func() { _ = reopened.Close() }()
+				defer func() { _ = st.Close() }()
+
+				if st.DailySpendSnapshot("bank") != 0 || reopened.DailySpendSnapshot("bank") != 0 {
+					t.Fatalf("V040-P2-02 REGRESSION (reopen=%v maxOps=%d): expected bank=0/0, got live=%d reopened=%d",
+						withReopen, maxOps, st.DailySpendSnapshot("bank"), reopened.DailySpendSnapshot("bank"))
+				}
+				_, _, liveOK, err1 := st.ReserveDailySpendWithUnit("bank", "r40-live", "u1", 40, 100)
+				_, _, reopenOK, err2 := reopened.ReserveDailySpendWithUnit("bank", "r40-reopen", "u1", 40, 100)
+				if err1 != nil || err2 != nil || !liveOK || !reopenOK {
+					t.Fatalf("V040-P2-02 REGRESSION (reopen=%v maxOps=%d): $40 live=(%v,%v) reopened=(%v,%v) want true/true",
+						withReopen, maxOps, liveOK, err1, reopenOK, err2)
+				}
+			})
+		}
 	}
 }

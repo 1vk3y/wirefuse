@@ -270,6 +270,10 @@ func (c *Config) NormalizeAndValidateWithOptions(opts ParseOptions) error {
 	if c == nil {
 		return errors.New("policy: config is nil")
 	}
+	normSignValidators, err := normalizeCustomSignValidators(opts.CustomSignValidators)
+	if err != nil {
+		return err
+	}
 	if c.Version == 0 {
 		c.Version = 1
 	}
@@ -437,7 +441,7 @@ func (c *Config) NormalizeAndValidateWithOptions(opts ParseOptions) error {
 
 		// Validate proxy-side dynamic request signing configuration (v0.3.0 / v0.4.0).
 		if svc.Sign != nil {
-			if err := validateServiceSign(svc, c.Secrets, c.strictSecretRefs, opts.CustomSignValidators); err != nil {
+			if err := validateServiceSign(svc, c.Secrets, c.strictSecretRefs, normSignValidators); err != nil {
 				return err
 			}
 		}
@@ -1023,6 +1027,43 @@ func ParseSignTemplateTokens(tmpl string) (map[string]bool, error) {
 	}
 }
 
+// normalizeCustomSignValidators defensively copies and canonicalizes caller
+// CustomSignValidators once upfront, rejecting empty keys, built-in overrides,
+// nil functions, and distinct keys that collide after TrimSpace+ToLower so
+// policy parsing is 100% deterministic (fixes V040-P2-05).
+func normalizeCustomSignValidators(raw map[string]SignTypeValidator) (map[string]SignTypeValidator, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	norm := make(map[string]SignTypeValidator, len(raw))
+	seenOrig := make(map[string]string, len(raw))
+	for _, origKey := range keys {
+		canon := strings.ToLower(strings.TrimSpace(origKey))
+		if canon == "" {
+			return nil, errors.New("policy: CustomSignValidators contains empty sign type key")
+		}
+		if canon == "hmac" || canon == "aws_sigv4" {
+			return nil, fmt.Errorf("policy: CustomSignValidators cannot override built-in sign type %q", canon)
+		}
+		fn := raw[origKey]
+		if fn == nil {
+			return nil, fmt.Errorf("policy: CustomSignValidators[%q] has nil validator function", origKey)
+		}
+		if prev, dup := seenOrig[canon]; dup {
+			return nil, fmt.Errorf("policy: duplicate CustomSignValidators keys %q and %q normalize to %q", prev, origKey, canon)
+		}
+		seenOrig[canon] = origKey
+		norm[canon] = fn
+	}
+	return norm, nil
+}
+
 func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, strict bool, customValidators map[string]SignTypeValidator) error {
 	sc := svc.Sign
 	sc.Type = strings.ToLower(strings.TrimSpace(sc.Type))
@@ -1168,13 +1209,7 @@ func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, str
 		if sc.Type == "" {
 			return fmt.Errorf("policy: service %q sign.type must be 'hmac' or 'aws_sigv4', got %q", svc.Name, sc.Type)
 		}
-		var validator SignTypeValidator
-		for k, fn := range customValidators {
-			if strings.ToLower(strings.TrimSpace(k)) == sc.Type {
-				validator = fn
-				break
-			}
-		}
+		validator := customValidators[sc.Type]
 		if validator == nil {
 			return fmt.Errorf("policy: service %q sign.type must be 'hmac' or 'aws_sigv4', got %q", svc.Name, sc.Type)
 		}

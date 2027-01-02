@@ -215,6 +215,7 @@ type persistedState struct {
 	WALEpoch         uint64                  `json:"wal_epoch,omitempty"`
 	WALSeq           uint64                  `json:"wal_seq,omitempty"`
 	LastSpendSeq     uint64                  `json:"last_spend_seq,omitempty"`
+	MaxLogicalTS     int64                   `json:"max_logical_ts,omitempty"`
 	Requests         map[string][]int64      `json:"requests,omitempty"`
 	Spends           map[string][]spendEntry `json:"spends,omitempty"`
 	PendingMigration *PendingMigration       `json:"pending_migration,omitempty"`
@@ -290,6 +291,7 @@ type StateStore struct {
 	closed           bool
 	brokenErr        error
 	now              func() time.Time
+	maxLogicalTS     int64                        // monotonic rolling-window logical clock persisted across restarts (fixes V040-P2-02)
 	requests         map[string][]int64           // ledgerKey -> unix nano timestamps (1m window)
 	spends           map[string][]spendEntry      // ledgerKey -> spend entries (24h window)
 	activeUnits      map[string]string            // unitScope -> authoritative enforced accounting unit
@@ -348,6 +350,7 @@ func OpenStateWithClock(path string, nowFn func() time.Time) (*StateStore, error
 	rawSpends := make(map[string][]spendEntry)
 	hasCheckpoint := false
 	var checkpointEpoch, checkpointSeq, checkpointSpendSeq uint64
+	var maxObservedTS int64
 
 	info, statErr := os.Stat(path)
 	if statErr == nil {
@@ -380,21 +383,40 @@ func OpenStateWithClock(path string, nowFn func() time.Time) (*StateStore, error
 		checkpointEpoch = ps.WALEpoch
 		checkpointSeq = ps.WALSeq
 		checkpointSpendSeq = ps.LastSpendSeq
+		if ps.MaxLogicalTS > maxObservedTS {
+			maxObservedTS = ps.MaxLogicalTS
+		}
 		for svc, tsList := range ps.Requests {
 			rawReqs[svc] = append([]int64(nil), tsList...)
+			for _, ts := range tsList {
+				if ts > maxObservedTS {
+					maxObservedTS = ts
+				}
+			}
 		}
 		for svc, entries := range ps.Spends {
 			rawSpends[svc] = append([]spendEntry(nil), entries...)
+			for _, e := range entries {
+				if ts := e.effectiveTimestamp(); ts > maxObservedTS {
+					maxObservedTS = ts
+				}
+				if e.Timestamp > maxObservedTS {
+					maxObservedTS = e.Timestamp
+				}
+			}
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		_ = fl.Close()
 		return nil, fmt.Errorf("policy: stat state file %s: %w", path, statErr)
 	}
 
-	replayedOps, lastSeq, maxWALSpendSeq, walBytes, walErr := replayWALFile(st.walPath(), hasCheckpoint, checkpointEpoch, checkpointSeq, rawReqs, rawSpends)
+	replayedOps, lastSeq, maxWALSpendSeq, maxWALTS, walBytes, walInfo, walErr := replayWALFile(st.walPath(), hasCheckpoint, checkpointEpoch, checkpointSeq, rawReqs, rawSpends)
 	if walErr != nil {
 		_ = fl.Close()
 		return nil, walErr
+	}
+	if maxWALTS > maxObservedTS {
+		maxObservedTS = maxWALTS
 	}
 	st.walEpoch = checkpointEpoch
 	st.walSeq = lastSeq
@@ -408,22 +430,22 @@ func OpenStateWithClock(path string, nowFn func() time.Time) (*StateStore, error
 	st.seq = maxLoadedSpendSeq(minSpendSeq, rawSpends)
 	st.walOps = replayedOps
 	st.walBytes = walBytes
-	if replayedOps > 0 {
-		if fi, serr := os.Stat(st.walPath()); serr == nil {
-			st.walFileInfo = fi
-		}
-	}
+	st.walFileInfo = walInfo
+	st.maxLogicalTS = maxObservedTS
 
 	if hasCheckpoint || replayedOps > 0 {
-		now := st.now().UnixNano()
+		now := st.effectiveNowLocked()
 		reqCutoff := now - int64(time.Minute)
 		spendCutoff := now - int64(24*time.Hour)
 
+		needsRecoveryPersist := false
 		for svc, tsList := range rawReqs {
 			var kept []int64
 			for _, ts := range tsList {
 				if ts >= reqCutoff {
 					kept = append(kept, ts)
+				} else {
+					needsRecoveryPersist = true
 				}
 			}
 			if len(kept) > 0 {
@@ -431,7 +453,6 @@ func OpenStateWithClock(path string, nowFn func() time.Time) (*StateStore, error
 			}
 		}
 
-		needsRecoveryPersist := false
 		for svc, entries := range rawSpends {
 			var kept []spendEntry
 			var sum int64
@@ -470,6 +491,8 @@ func OpenStateWithClock(path string, nowFn func() time.Time) (*StateStore, error
 						return nil, fmt.Errorf("policy: corrupt state file %s: cumulative spend overflow for service %q", path, svc)
 					}
 					kept = append(kept, e)
+				} else {
+					needsRecoveryPersist = true
 				}
 			}
 			if len(kept) > 0 {
@@ -481,7 +504,10 @@ func OpenStateWithClock(path string, nowFn func() time.Time) (*StateStore, error
 				_ = fl.Close()
 				return nil, fmt.Errorf("policy: WAL epoch overflow during recovery of %s", path)
 			}
-			if err := st.writeCheckpointLocked(st.walEpoch+1, st.walSeq, st.seq, st.requests, st.spends, st.pendingMigration); err != nil {
+			if now > st.maxLogicalTS {
+				st.maxLogicalTS = now
+			}
+			if err := st.writeCheckpointLocked(st.walEpoch+1, st.walSeq, st.seq, st.maxLogicalTS, st.requests, st.spends, st.pendingMigration); err != nil {
 				_ = fl.Close()
 				return nil, fmt.Errorf("policy: persist recovered state %s: %w", path, err)
 			}
@@ -508,10 +534,12 @@ func (s *StateStore) Close() error {
 		if s.walEpoch == math.MaxUint64 {
 			errs = append(errs, errors.New("policy: WAL epoch overflow on close compaction"))
 		} else {
-			prunedReqs, prunedSpends := s.pruneForCheckpointLocked(s.requests, s.spends, s.now().UnixNano())
-			if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, prunedReqs, prunedSpends, s.pendingMigration); err != nil {
+			now := s.effectiveNowLocked()
+			prunedReqs, prunedSpends := s.pruneForCheckpointLocked(s.requests, s.spends, now)
+			if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, now, prunedReqs, prunedSpends, s.pendingMigration); err != nil {
 				errs = append(errs, err)
 			} else {
+				s.maxLogicalTS = now
 				s.requests = prunedReqs
 				s.spends = prunedSpends
 			}
@@ -561,7 +589,7 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 			ErrIncompatibleLedgerUnit, baseSvc)
 	}
 
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	kept := pruneVelocityBucket(s.requests[service], now)
 	if len(kept) >= maxPerMin {
 		return false, nil
@@ -573,10 +601,11 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 		Op:        walOpVelocity,
 		Service:   service,
 		Timestamp: now,
-	}, s.seq, nextReqs, s.spends, s.pendingMigration)
+	}, s.seq, now, nextReqs, s.spends, s.pendingMigration)
 	if err != nil {
 		return false, err
 	}
+	s.maxLogicalTS = now
 	s.requests = outReqs
 	s.spends = outSpends
 	return true, nil
@@ -613,7 +642,7 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
 	}
 
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 
 	// Write-boundary unit & schema invariant #1 (V020-P0-02-A, V030-P0-01, V030-P1-02):
 	// Under s.mu, validate the target ledger key against BOTH the service-level
@@ -717,10 +746,11 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 		Service:   service,
 		Timestamp: now,
 		Entry:     &entry,
-	}, nextSeq, s.requests, nextSpends, s.pendingMigration)
+	}, nextSeq, now, s.requests, nextSpends, s.pendingMigration)
 	if err != nil {
 		return "", current, false, err
 	}
+	s.maxLogicalTS = now
 	s.seq = nextSeq
 	s.requests = outReqs
 	s.spends = outSpends
@@ -738,7 +768,7 @@ func (s *StateStore) CheckServiceUnitCompatibility(service, expectedUnit, legacy
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.checkServiceUnitCompatibilityLocked(service, expectedUnit, legacyKnownUnit, s.now().UnixNano())
+	return s.checkServiceUnitCompatibilityLocked(service, expectedUnit, legacyKnownUnit, s.effectiveNowLocked())
 }
 
 func (s *StateStore) checkServiceUnitCompatibilityLocked(unitScope, expectedUnit, legacyKnownUnit string, now int64) error {
@@ -780,7 +810,7 @@ func (s *StateStore) CheckActiveLedgerScopesMatch(enforcedServices map[string]st
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.checkActiveLedgerScopesMatchLocked(enforcedServices, expectedUnits, s.now().UnixNano())
+	return s.checkActiveLedgerScopesMatchLocked(enforcedServices, expectedUnits, s.effectiveNowLocked())
 }
 
 func (s *StateStore) checkActiveLedgerScopesMatchLocked(enforcedServices map[string]struct{}, expectedUnits map[string]string, now int64) error {
@@ -840,9 +870,11 @@ func (s *StateStore) ClearPendingMigration(migrationID string) error {
 	if s.walEpoch == math.MaxUint64 {
 		return errors.New("policy: WAL epoch overflow clearing pending migration")
 	}
-	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, s.requests, s.spends, nil); err != nil {
+	now := s.effectiveNowLocked()
+	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, now, s.requests, s.spends, nil); err != nil {
 		return err
 	}
+	s.maxLogicalTS = now
 	s.pendingMigration = nil
 	return nil
 }
@@ -864,7 +896,7 @@ func (s *StateStore) ValidateNoActiveLegacyUnits() error {
 		return fmt.Errorf("%w: pending legacy migration %s has not completed audit reconciliation",
 			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
 	}
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	svcs := make([]string, 0, len(s.spends))
 	for svc := range s.spends {
 		svcs = append(svcs, svc)
@@ -890,7 +922,7 @@ func (s *StateStore) CheckSpecsCompatibility(specs map[string]ServiceLedgerSpec,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return validateSpecsAgainstStateLocked(s.spends, s.requests, specs, legacyKnownUnits, s.now().UnixNano())
+	return validateSpecsAgainstStateLocked(s.spends, s.requests, specs, legacyKnownUnits, s.effectiveNowLocked())
 }
 
 // validateSpecsAgainstStateLocked validates every active spend entry and
@@ -1007,7 +1039,7 @@ func (s *StateStore) bindEnforcedSpecs(specs map[string]ServiceLedgerSpec, stric
 		return fmt.Errorf("%w: pending legacy migration %s has not completed audit reconciliation",
 			ErrIncompatibleLedgerUnit, s.pendingMigration.ID)
 	}
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	if err := validateSpecsAgainstStateLocked(s.spends, s.requests, specs, nil, now); err != nil {
 		return err
 	}
@@ -1059,7 +1091,7 @@ func (s *StateStore) MigrateLegacyUnitsWithSpecs(specs map[string]ServiceLedgerS
 		}
 	}
 
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	svcs := make([]string, 0, len(s.spends))
 	for svc := range s.spends {
 		svcs = append(svcs, svc)
@@ -1134,9 +1166,10 @@ func (s *StateStore) MigrateLegacyUnitsWithSpecs(specs map[string]ServiceLedgerS
 	if s.walEpoch == math.MaxUint64 {
 		return nil, errors.New("policy: WAL epoch overflow during legacy migration")
 	}
-	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, s.requests, nextSpends, pm); err != nil {
+	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, now, s.requests, nextSpends, pm); err != nil {
 		return nil, err
 	}
+	s.maxLogicalTS = now
 	s.spends = nextSpends
 	s.pendingMigration = pm
 	return clonePendingMigration(pm), nil
@@ -1205,7 +1238,7 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 
 	updated := make([]spendEntry, len(existing))
 	copy(updated, existing)
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	updated[idx].Status = nextStatus
 	updated[idx].Timestamp = now
 	switch nextStatus {
@@ -1222,10 +1255,11 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 		Timestamp:     now,
 		ReservationID: reservationID,
 		Status:        nextStatus,
-	}, s.seq, s.requests, nextSpends, s.pendingMigration)
+	}, s.seq, now, s.requests, nextSpends, s.pendingMigration)
 	if err != nil {
 		return err
 	}
+	s.maxLogicalTS = now
 	s.requests = outReqs
 	s.spends = outSpends
 	return nil
@@ -1263,15 +1297,18 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 	updated = append(updated, existing[:idx]...)
 	updated = append(updated, existing[idx+1:]...)
 
+	now := s.effectiveNowLocked()
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
 	outReqs, outSpends, err := s.persistMutationLocked(walRecord{
 		Op:            walOpRelease,
 		Service:       service,
+		Timestamp:     now,
 		ReservationID: reservationID,
-	}, s.seq, s.requests, nextSpends, s.pendingMigration)
+	}, s.seq, now, s.requests, nextSpends, s.pendingMigration)
 	if err != nil {
 		return err
 	}
+	s.maxLogicalTS = now
 	s.requests = outReqs
 	s.spends = outSpends
 	return nil
@@ -1285,7 +1322,7 @@ func (s *StateStore) DailySpendSnapshot(service string) int64 {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	var sum int64
 	for _, e := range s.spends[service] {
 		if isSpendEntryActive(e, now) {
@@ -1309,7 +1346,7 @@ func (s *StateStore) ActiveSpendSnapshots() map[string]int64 {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now().UnixNano()
+	now := s.effectiveNowLocked()
 	for key, entries := range s.spends {
 		var sum int64
 		for _, e := range entries {
@@ -1376,11 +1413,27 @@ func (s *StateStore) checkWritableLocked() error {
 	return nil
 }
 
+// effectiveNowLocked returns the monotonic logical clock max(wall, maxLogicalTS)
+// so wall-clock rewinds never resurrect expired rolling-window entries or cause
+// divergence across buckets, compaction thresholds, or restarts (fixes V040-P2-02).
+func (s *StateStore) effectiveNowLocked() int64 {
+	wall := s.now().UnixNano()
+	if wall > s.maxLogicalTS {
+		return wall
+	}
+	return s.maxLogicalTS
+}
+
 func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry, pm *PendingMigration) error {
 	if s.walEpoch == math.MaxUint64 {
 		return errors.New("policy: WAL epoch overflow during snapshot persist")
 	}
-	return s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, reqs, spends, pm)
+	now := s.effectiveNowLocked()
+	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, now, reqs, spends, pm); err != nil {
+		return err
+	}
+	s.maxLogicalTS = now
+	return nil
 }
 
 func cloneRequestsWith(src map[string][]int64, svc string, entries []int64) map[string][]int64 {

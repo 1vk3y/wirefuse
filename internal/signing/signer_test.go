@@ -568,3 +568,68 @@ services:
 		t.Fatalf("expected secret returned for redaction, got %v", used)
 	}
 }
+
+// TestV040R3P205DeterministicCustomSignValidatorRejection verifies that
+// CustomSignValidators deterministically rejects normalized duplicate keys,
+// empty keys, nil validators, and built-in sign.type overrides BEFORE invoking
+// any validator function (closing V040-P2-05).
+func TestV040R3P205DeterministicCustomSignValidatorRejection(t *testing.T) {
+	rawPolicy := []byte(`version: 1
+secrets:
+  K:
+    from_env: K
+services:
+  - name: "bank-review"
+    host: "bank.example.com"
+    port: 443
+    path_prefix: "/wire"
+    methods: ["POST"]
+    sign:
+      type: review
+      secret: "K"
+`)
+
+	acceptCalls := 0
+	rejectCalls := 0
+	dupOpts := policy.ParseOptions{
+		CustomSignValidators: map[string]policy.SignTypeValidator{
+			"review": func(_ string, _ *policy.SignConfig, _ map[string]secrets.Spec, _ bool) error {
+				acceptCalls++
+				return nil
+			},
+			" ReView ": func(_ string, _ *policy.SignConfig, _ map[string]secrets.Spec, _ bool) error {
+				rejectCalls++
+				return http.ErrNoCookie
+			},
+		},
+	}
+
+	// Repeat 256 times to guarantee 100% deterministic rejection regardless of Go map iteration order!
+	for i := 0; i < 256; i++ {
+		if _, err := policy.ParseWithOptions(rawPolicy, dupOpts); err == nil || !strings.Contains(err.Error(), "duplicate CustomSignValidators") {
+			t.Fatalf("V040-P2-05 REGRESSION iter %d: expected deterministic duplicate validator error, got %v", i, err)
+		}
+	}
+	if acceptCalls != 0 || rejectCalls != 0 {
+		t.Fatalf("validator functions must not run when duplicate keys exist: accept=%d reject=%d", acceptCalls, rejectCalls)
+	}
+
+	// Empty key, nil validator, and built-in overrides must all fail deterministically upfront.
+	noop := func(_ string, _ *policy.SignConfig, _ map[string]secrets.Spec, _ bool) error { return nil }
+	badOpts := []struct {
+		name string
+		opts policy.ParseOptions
+	}{
+		{"empty_key", policy.ParseOptions{CustomSignValidators: map[string]policy.SignTypeValidator{"   ": noop}}},
+		{"nil_fn", policy.ParseOptions{CustomSignValidators: map[string]policy.SignTypeValidator{"review": nil}}},
+		{"override_hmac", policy.ParseOptions{CustomSignValidators: map[string]policy.SignTypeValidator{"HMAC": noop}}},
+		{"override_aws_sigv4", policy.ParseOptions{CustomSignValidators: map[string]policy.SignTypeValidator{" aws_sigv4 ": noop}}},
+	}
+	for _, tc := range badOpts {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := policy.ParseWithOptions(rawPolicy, tc.opts); err == nil {
+				t.Fatalf("expected ParseWithOptions(%s) to fail", tc.name)
+			}
+		})
+	}
+}
