@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -104,6 +105,18 @@ Usage:
 `)
 }
 
+type serveHooks struct {
+	// Optional pre-bound listeners for deterministic tests.
+	proxyListener net.Listener
+	adminListener net.Listener
+	// Optional hook invoked only in deterministic readiness tests while adminSrv
+	// is serving and proxyReady is still false (before proxy listener binds).
+	beforeProxyReady func(adminAddr string)
+	// Optional hook invoked once both proxy and admin listeners are bound and
+	// serving with proxyReady == true.
+	onReady func(proxyAddr, adminAddr string)
+}
+
 func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -111,6 +124,10 @@ func runServe(args []string) error {
 }
 
 func runServeContext(runCtx context.Context, args []string) error {
+	return runServeWithHooks(runCtx, args, serveHooks{})
+}
+
+func runServeWithHooks(runCtx context.Context, args []string, hooks serveHooks) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "path to policy.yaml (required)")
 	listenAddr := fs.String("listen", "127.0.0.1:8080", "proxy listen address")
@@ -409,6 +426,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 
 	var (
 		reloadMu     sync.Mutex
+		proxyReady   atomic.Bool
 		shuttingDown atomic.Bool
 	)
 	type reloadReport struct {
@@ -608,6 +626,10 @@ func runServeContext(runCtx context.Context, args []string) error {
 		if closing {
 			errs = append(errs, "proxy: shutting down")
 		}
+		proxyOK := proxyReady.Load() && !closing
+		if !closing && !proxyOK {
+			errs = append(errs, "proxy: listener not ready")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if len(errs) > 0 {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -616,6 +638,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 					"status":    "not_ready",
 					"ledger_ok": ledgerOK,
 					"audit_ok":  auditOK,
+					"proxy_ok":  proxyOK,
 					"closing":   closing,
 					"errors":    errs,
 				})
@@ -628,6 +651,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 				"status":    "ready",
 				"ledger_ok": true,
 				"audit_ok":  true,
+				"proxy_ok":  true,
 			})
 		}
 	})
@@ -845,19 +869,110 @@ func runServeContext(runCtx context.Context, args []string) error {
 	readyTimer.Stop()
 
 	errCh := make(chan error, 2)
-	go func() {
-		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("admin server: %w", err)
+	cleanupBeforeServe := func(lns ...net.Listener) []error {
+		botsOwnedByShutdown = true
+		proxyReady.Store(false)
+		shuttingDown.Store(true)
+		var errs []error
+		for _, ln := range lns {
+			if ln != nil {
+				_ = ln.Close()
+			}
 		}
-	}()
-	go func() {
-		if err := proxySrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("proxy server: %w", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		errs = append(errs, shutdownChannelsAndStores(ctx)...)
+		return errs
+	}
+
+	var (
+		proxyLn net.Listener
+		adminLn net.Listener
+		lerr    error
+	)
+	if hooks.beforeProxyReady != nil {
+		// Deterministic test hook path: bind and serve adminSrv first while
+		// proxyReady is still false so tests can assert /readyz returns 503
+		// before proxy listener binds, then bind proxy and flip proxyReady.
+		if hooks.adminListener != nil {
+			adminLn = hooks.adminListener
+		} else {
+			adminLn, lerr = net.Listen("tcp", *adminAddr)
+			if lerr != nil {
+				cleanupErrs := cleanupBeforeServe(hooks.proxyListener)
+				return errors.Join(append([]error{fmt.Errorf("admin server listen %s: %w", *adminAddr, lerr)}, cleanupErrs...)...)
+			}
 		}
-	}()
+		go func() {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin server: %w", err)
+			}
+		}()
+		hooks.beforeProxyReady(adminLn.Addr().String())
+		if hooks.proxyListener != nil {
+			proxyLn = hooks.proxyListener
+		} else {
+			proxyLn, lerr = net.Listen("tcp", *listenAddr)
+			if lerr != nil {
+				botsOwnedByShutdown = true
+				proxyReady.Store(false)
+				shuttingDown.Store(true)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = adminSrv.Shutdown(ctx)
+				cleanupErrs := shutdownChannelsAndStores(ctx)
+				return errors.Join(append([]error{fmt.Errorf("proxy server listen %s: %w", *listenAddr, lerr)}, cleanupErrs...)...)
+			}
+		}
+		go func() {
+			if err := proxySrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("proxy server: %w", err)
+			}
+		}()
+		proxyReady.Store(true)
+	} else {
+		// Production startup order (fixes R4-P2-01): synchronously bind BOTH
+		// listeners (proxy first, then admin) BEFORE starting adminSrv or
+		// reporting ready, guaranteeing /readyz never returns 200 before the
+		// proxy TCP listen socket is accepting connections.
+		if hooks.proxyListener != nil {
+			proxyLn = hooks.proxyListener
+		} else {
+			proxyLn, lerr = net.Listen("tcp", *listenAddr)
+			if lerr != nil {
+				cleanupErrs := cleanupBeforeServe(hooks.adminListener)
+				return errors.Join(append([]error{fmt.Errorf("proxy server listen %s: %w", *listenAddr, lerr)}, cleanupErrs...)...)
+			}
+		}
+		if hooks.adminListener != nil {
+			adminLn = hooks.adminListener
+		} else {
+			adminLn, lerr = net.Listen("tcp", *adminAddr)
+			if lerr != nil {
+				cleanupErrs := cleanupBeforeServe(proxyLn)
+				return errors.Join(append([]error{fmt.Errorf("admin server listen %s: %w", *adminAddr, lerr)}, cleanupErrs...)...)
+			}
+		}
+		if runCtx.Err() != nil {
+			logger.Info("shutting down before serving listeners", "reason", runCtx.Err().Error())
+			return errors.Join(cleanupBeforeServe(proxyLn, adminLn)...)
+		}
+		proxyReady.Store(true)
+		go func() {
+			if err := proxySrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("proxy server: %w", err)
+			}
+		}()
+		go func() {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin server: %w", err)
+			}
+		}()
+	}
 
 	shutdownAll := func() error {
 		botsOwnedByShutdown = true
+		proxyReady.Store(false)
 		shuttingDown.Store(true)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -875,10 +990,12 @@ func runServeContext(runCtx context.Context, args []string) error {
 		return errors.Join(errs...)
 	}
 
+	actualProxyAddr := proxyLn.Addr().String()
+	actualAdminAddr := adminLn.Addr().String()
 	absCA, _ := filepath.Abs(filepath.Join(*caDir, "ca.crt"))
-	fmt.Fprintf(os.Stderr, "WireFuse %s listening on http://%s (admin: http://%s)\n", version, *listenAddr, *adminAddr)
-	fmt.Fprintf(os.Stderr, "Approval UI   : http://%s/ui\n", *adminAddr)
-	fmt.Fprintf(os.Stderr, "Observability : http://%s/metrics | /healthz | /readyz\n", *adminAddr)
+	fmt.Fprintf(os.Stderr, "WireFuse %s listening on http://%s (admin: http://%s)\n", version, actualProxyAddr, actualAdminAddr)
+	fmt.Fprintf(os.Stderr, "Approval UI   : http://%s/ui\n", actualAdminAddr)
+	fmt.Fprintf(os.Stderr, "Observability : http://%s/metrics | /healthz | /readyz\n", actualAdminAddr)
 	fmt.Fprintf(os.Stderr, "Admin token   : %s\n", token)
 	fmt.Fprintf(os.Stderr, "Audit chain   : %s\n", *auditPath)
 	if slackBot != nil {
@@ -894,7 +1011,10 @@ func runServeContext(runCtx context.Context, args []string) error {
 	if tgBot != nil {
 		fmt.Fprintf(os.Stderr, "Telegram HITL : enabled (long-polling, %s)\n", tgReadyStatus)
 	}
-	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", *listenAddr, *listenAddr, absCA, absCA)
+	fmt.Fprintf(os.Stderr, "Agent exports :\n  export HTTPS_PROXY=http://%s\n  export HTTP_PROXY=http://%s\n  export SSL_CERT_FILE=%s\n  export NODE_EXTRA_CA_CERTS=%s\n", actualProxyAddr, actualProxyAddr, absCA, absCA)
+	if hooks.onReady != nil {
+		hooks.onReady(actualProxyAddr, actualAdminAddr)
+	}
 
 	reloadSigCh, stopReloadSig := watchReloadSignal()
 	defer stopReloadSig()

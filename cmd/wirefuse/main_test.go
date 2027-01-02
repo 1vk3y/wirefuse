@@ -1724,12 +1724,21 @@ services:
 
 	startServeAndVerifyReady := func(t *testing.T, policyPath, caDir, auditPath, statePath string) {
 		t.Helper()
-		proxyAddr := freeLocalAddr(t)
-		adminAddr := freeLocalAddr(t)
+		proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("pre-bind proxy listener: %v", err)
+		}
+		adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = proxyLn.Close()
+			t.Fatalf("pre-bind admin listener: %v", err)
+		}
+		proxyAddr := proxyLn.Addr().String()
+		adminAddr := adminLn.Addr().String()
 		serveCtx, serveCancel := context.WithCancel(context.Background())
 		serveDone := make(chan error, 1)
 		go func() {
-			serveDone <- runServeContext(serveCtx, []string{
+			serveDone <- runServeWithHooks(serveCtx, []string{
 				"-c", policyPath,
 				"--listen", proxyAddr,
 				"--admin", adminAddr,
@@ -1738,6 +1747,9 @@ services:
 				"--audit", auditPath,
 				"--state", statePath,
 				"--allow-private-upstream",
+			}, serveHooks{
+				proxyListener: proxyLn,
+				adminListener: adminLn,
 			})
 		}()
 
@@ -2985,4 +2997,283 @@ services:
 		t.Fatalf("state lock not released after early cancel: %v", err)
 	}
 	_ = st.Close()
+}
+
+// TestV040R5P201StartupReadinessSequencing verifies R4-P2-01 deterministically
+// and under 120 real runServeContext launches:
+//  1. While admin is serving before proxy binds, /readyz returns 503 with proxy_ok=false;
+//     once both listeners bind, /readyz returns 200 with proxy_ok=true and the
+//     very first proxy connection + HTTP request succeed immediately.
+//  2. Proxy bind failure or admin bind failure cleans up any already-bound
+//     listener and releases the exclusive state file lock cleanly.
+//  3. Across 120 real runServeContext launches (matching Codex R4 Appendix A),
+//     the first TCP dial to proxy right after /readyz returns 200 succeeds 120/120.
+func TestV040R5P201StartupReadinessSequencing(t *testing.T) {
+	base := t.TempDir()
+	bankSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer bankSrv.Close()
+	bankURL, _ := url.Parse(bankSrv.URL)
+	bankPort, _ := strconv.Atoi(bankURL.Port())
+
+	policyPath := filepath.Join(base, "policy.yaml")
+	if err := os.WriteFile(policyPath, []byte(fmt.Sprintf(`version: 1
+defaults:
+  unmatched_host: deny
+services:
+  - name: unit
+    host: "%s"
+    port: %d
+    allow_insecure_http: true
+    path_prefix: "/v1/transfer"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 100
+      hard_deny_above: 100
+      daily_limit: 100
+`, bankURL.Hostname(), bankPort)), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+	caDir := filepath.Join(base, "ca")
+
+	// 1. Deterministic hook test: 503 before proxy binds -> 200 after proxy binds -> first call succeeds -> shutdown cleans up!
+	t.Run("deterministic_not_ready_before_proxy_then_ready", func(t *testing.T) {
+		dir := t.TempDir()
+		adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("bind adminLn: %v", err)
+		}
+
+		client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+		defer client.CloseIdleConnections()
+
+		sawPreReady503 := false
+		readyCh := make(chan [2]string, 1)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- runServeWithHooks(ctx, []string{
+				"-c", policyPath,
+				"--listen", "127.0.0.1:0",
+				"--admin", adminLn.Addr().String(),
+				"--admin-token", "r5-tok",
+				"--ca-dir", caDir,
+				"--audit", filepath.Join(dir, "audit.jsonl"),
+				"--state", filepath.Join(dir, "state.json"),
+				"--allow-private-upstream",
+			}, serveHooks{
+				adminListener: adminLn,
+				beforeProxyReady: func(adminAddr string) {
+					for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); {
+						resp, gerr := client.Get("http://" + adminAddr + "/readyz")
+						if gerr == nil {
+							body, _ := io.ReadAll(resp.Body)
+							_ = resp.Body.Close()
+							if resp.StatusCode != http.StatusServiceUnavailable {
+								t.Errorf("R4-P2-01 REGRESSION: expected 503 before proxy ready, got %d body=%s", resp.StatusCode, string(body))
+								return
+							}
+							if !strings.Contains(string(body), `"proxy_ok":false`) || !strings.Contains(string(body), "proxy: listener not ready") {
+								t.Errorf("expected proxy_ok=false in pre-ready /readyz body, got %s", string(body))
+								return
+							}
+							sawPreReady503 = true
+							return
+						}
+						time.Sleep(time.Millisecond)
+					}
+					t.Error("timed out polling /readyz before proxy ready")
+				},
+				onReady: func(pAddr, aAddr string) {
+					readyCh <- [2]string{pAddr, aAddr}
+				},
+			})
+		}()
+
+		var addrs [2]string
+		select {
+		case addrs = <-readyCh:
+		case err := <-done:
+			t.Fatalf("runServeWithHooks exited early: %v", err)
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for onReady")
+		}
+		if !sawPreReady503 {
+			cancel()
+			t.Fatal("beforeProxyReady did not observe 503")
+		}
+
+		// Now /readyz MUST return 200 with proxy_ok=true AND first proxy call MUST succeed!
+		resp, err := client.Get("http://" + addrs[1] + "/readyz")
+		if err != nil {
+			cancel()
+			t.Fatalf("GET /readyz after ready: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"proxy_ok":true`) {
+			cancel()
+			t.Fatalf("expected 200 with proxy_ok=true, got %d body=%s", resp.StatusCode, string(body))
+		}
+
+		pURL, _ := url.Parse("http://" + addrs[0])
+		agentClient := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true},
+		}
+		postResp, err := agentClient.Post(bankSrv.URL+"/v1/transfer", "application/json", strings.NewReader(`{"amount":25}`))
+		if err != nil {
+			cancel()
+			t.Fatalf("first proxy POST failed right after /readyz 200: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, postResp.Body)
+		_ = postResp.Body.Close()
+		if postResp.StatusCode != http.StatusOK {
+			cancel()
+			t.Fatalf("expected 200 on first proxy POST, got %d", postResp.StatusCode)
+		}
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("shutdown failed: %v", err)
+		}
+		// State lock released on shutdown.
+		st, err := policy.OpenState(filepath.Join(dir, "state.json"))
+		if err != nil {
+			t.Fatalf("state lock not released: %v", err)
+		}
+		_ = st.Close()
+	})
+
+	// 2. Proxy bind failure cleans up and releases state lock.
+	t.Run("proxy_bind_failure_cleans_up", func(t *testing.T) {
+		dir := t.TempDir()
+		occupied, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("occupy port: %v", err)
+		}
+		defer func() { _ = occupied.Close() }()
+
+		statePath := filepath.Join(dir, "state.json")
+		if err := runServeContext(context.Background(), []string{
+			"-c", policyPath,
+			"--listen", occupied.Addr().String(),
+			"--admin", "127.0.0.1:0",
+			"--admin-token", "r5-tok",
+			"--ca-dir", caDir,
+			"--audit", filepath.Join(dir, "audit.jsonl"),
+			"--state", statePath,
+		}); err == nil {
+			t.Fatal("expected error when proxy listen address is already in use")
+		}
+		st, err := policy.OpenState(statePath)
+		if err != nil {
+			t.Fatalf("state lock leaked after proxy bind failure: %v", err)
+		}
+		_ = st.Close()
+	})
+
+	// 3. Admin bind failure closes the already-bound proxy listener and releases state lock.
+	t.Run("admin_bind_failure_closes_proxy_listener_and_releases_lock", func(t *testing.T) {
+		dir := t.TempDir()
+		occupiedAdmin, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("occupy admin port: %v", err)
+		}
+		defer func() { _ = occupiedAdmin.Close() }()
+
+		proxyAddr := freeLocalAddr(t)
+		statePath := filepath.Join(dir, "state.json")
+		if err := runServeContext(context.Background(), []string{
+			"-c", policyPath,
+			"--listen", proxyAddr,
+			"--admin", occupiedAdmin.Addr().String(),
+			"--admin-token", "r5-tok",
+			"--ca-dir", caDir,
+			"--audit", filepath.Join(dir, "audit.jsonl"),
+			"--state", statePath,
+		}); err == nil {
+			t.Fatal("expected error when admin listen address is already in use")
+		}
+		// Proxy listener MUST have been closed cleanly so proxyAddr is immediately re-bindable!
+		rebind, err := net.Listen("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("proxy listener leaked after admin bind failure: %v", err)
+		}
+		_ = rebind.Close()
+
+		st, err := policy.OpenState(statePath)
+		if err != nil {
+			t.Fatalf("state lock leaked after admin bind failure: %v", err)
+		}
+		_ = st.Close()
+	})
+
+	// 4. Real 120-launch readiness probe (Codex Round 4 Appendix A): first TCP
+	// dial to proxy immediately after /readyz returns 200 MUST succeed 120/120!
+	t.Run("ready_probe_120_real_launches_zero_refused", func(t *testing.T) {
+		client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+		defer client.CloseIdleConnections()
+
+		const launches = 120
+		for i := 0; i < launches; i++ {
+			dir := t.TempDir()
+			proxyAddr, adminAddr := freeLocalAddr(t), freeLocalAddr(t)
+			for proxyAddr == adminAddr {
+				adminAddr = freeLocalAddr(t)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- runServeContext(ctx, []string{
+					"-c", policyPath,
+					"--listen", proxyAddr,
+					"--admin", adminAddr,
+					"--admin-token", "r5-tok",
+					"--ca-dir", caDir,
+					"--audit", filepath.Join(dir, "audit.jsonl"),
+					"--state", filepath.Join(dir, "state.json"),
+					"--allow-private-upstream",
+				})
+			}()
+
+			ready := false
+			for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); {
+				res, gerr := client.Get("http://" + adminAddr + "/readyz")
+				if gerr == nil {
+					_, _ = io.Copy(io.Discard, res.Body)
+					_ = res.Body.Close()
+					if res.StatusCode == http.StatusOK {
+						ready = true
+						break
+					}
+				}
+				time.Sleep(250 * time.Microsecond)
+			}
+			if !ready {
+				cancel()
+				t.Fatalf("launch %d/%d never became ready: err=%v", i+1, launches, <-done)
+			}
+			conn, derr := net.DialTimeout("tcp", proxyAddr, 250*time.Millisecond)
+			if derr != nil {
+				cancel()
+				<-done
+				t.Fatalf("R4-P2-01 REGRESSION launch %d/%d: /readyz returned 200 but immediate proxy dial failed: %v", i+1, launches, derr)
+			}
+			_ = conn.Close()
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("launch %d/%d shutdown error: %v", i+1, launches, err)
+			}
+		}
+	})
 }
