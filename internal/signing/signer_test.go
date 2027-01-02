@@ -469,3 +469,102 @@ func TestV040CustomRequestSignerRegistry(t *testing.T) {
 		t.Fatal("expected fail-closed error for unknown sign.type")
 	}
 }
+
+type customNilSigner struct{}
+
+func (c *customNilSigner) SignRequest(_ *http.Request, _ []byte, _ *policy.SignConfig, _ *secrets.Store, _ time.Time) ([]string, error) {
+	if c == nil {
+		panic("nil customNilSigner")
+	}
+	return nil, nil
+}
+
+// TestV040R2P106AndP205SignerNilGuardsAndCustomPolicyType verifies that
+// typed-nil signers and zero-value SignerRegistries never panic (V040-P1-06),
+// and that custom sign.type entries validate cleanly via policy.ParseWithOptions
+// while default policy.Parse keeps its strict built-in allowlist (V040-P2-05).
+func TestV040R2P106AndP205SignerNilGuardsAndCustomPolicyType(t *testing.T) {
+	store := secrets.NewFromMap(map[string]string{"K": "secret-val"})
+	req, _ := http.NewRequest(http.MethodPost, "https://bank.example.com/wire", nil)
+
+	// 1. Typed-nil RequestSignerFunc and nil SignerRegistry return errors without panicking.
+	var nilFn RequestSignerFunc
+	if _, err := nilFn.SignRequest(req, nil, &policy.SignConfig{Type: "hmac"}, store, time.Now()); err == nil {
+		t.Fatal("expected error calling nil RequestSignerFunc")
+	}
+	var nilReg *SignerRegistry
+	if err := nilReg.Register("custom", RequestSignerFunc(func(_ *http.Request, _ []byte, _ *policy.SignConfig, _ *secrets.Store, _ time.Time) ([]string, error) {
+		return nil, nil
+	})); err == nil {
+		t.Fatal("expected error registering on nil SignerRegistry")
+	}
+	if _, err := nilReg.SignRequest(req, nil, &policy.SignConfig{Type: "hmac"}, store, time.Now()); err == nil {
+		t.Fatal("expected error signing on nil SignerRegistry")
+	}
+
+	// 2. Zero-value SignerRegistry accepts Register without panicking and rejects all nil/typed-nil signers.
+	var zeroReg SignerRegistry
+	var nilCustom *customNilSigner
+	for _, bad := range []RequestSigner{nil, nilFn, nilReg, nilCustom} {
+		if err := zeroReg.Register("bad_algo", bad); err == nil {
+			t.Fatalf("expected Register to reject nil/typed-nil signer %T", bad)
+		}
+	}
+	if err := zeroReg.Register("custom_ed25519", RequestSignerFunc(func(r *http.Request, body []byte, cfg *policy.SignConfig, st *secrets.Store, _ time.Time) ([]string, error) {
+		v, _ := st.Resolve(cfg.Secret)
+		r.Header.Set("X-Ed25519-KeyID", cfg.Params["key_id"])
+		r.Header.Set("X-Ed25519-Sig", "ed:"+v+":"+string(body))
+		return []string{v}, nil
+	})); err != nil {
+		t.Fatalf("zero-value SignerRegistry.Register failed: %v", err)
+	}
+
+	// 3. P2-05: default policy.Parse rejects unknown sign.type, while ParseWithOptions validates custom_ed25519!
+	rawPolicy := []byte(`version: 1
+secrets:
+  K:
+    from_env: K
+services:
+  - name: "bank-ed"
+    host: "bank.example.com"
+    port: 443
+    path_prefix: "/wire"
+    methods: ["POST"]
+    sign:
+      type: custom_ed25519
+      secret: "K"
+      params:
+        key_id: "kid-01"
+`)
+	if _, err := policy.Parse(rawPolicy); err == nil {
+		t.Fatal("default policy.Parse must keep strict allowlist and reject custom_ed25519")
+	}
+	cfg, err := policy.ParseWithOptions(rawPolicy, policy.ParseOptions{
+		CustomSignValidators: map[string]policy.SignTypeValidator{
+			"custom_ed25519": func(svcName string, sc *policy.SignConfig, declared map[string]secrets.Spec, strict bool) error {
+				if sc.Secret == "" || sc.Params["key_id"] == "" {
+					return http.ErrNoCookie
+				}
+				if strict {
+					if _, ok := declared[sc.Secret]; !ok {
+						return http.ErrNoCookie
+					}
+				}
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ParseWithOptions(custom_ed25519) failed: %v", err)
+	}
+	used, err := zeroReg.SignRequest(req, []byte("payload"), cfg.Services[0].Sign, store, time.Now())
+	if err != nil {
+		t.Fatalf("SignRequest custom_ed25519: %v", err)
+	}
+	if req.Header.Get("X-Ed25519-KeyID") != "kid-01" || req.Header.Get("X-Ed25519-Sig") != "ed:secret-val:payload" {
+		t.Fatalf("unexpected custom_ed25519 headers: kid=%q sig=%q", req.Header.Get("X-Ed25519-KeyID"), req.Header.Get("X-Ed25519-Sig"))
+	}
+	if len(used) != 1 || used[0] != "secret-val" {
+		t.Fatalf("expected secret returned for redaction, got %v", used)
+	}
+}

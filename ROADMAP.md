@@ -56,12 +56,12 @@ Every open-source release preserves four core guarantees:
 
 *Focus: removing single-file snapshot throughput limits and formalizing clean Go extension interfaces.*
 
-- **Append-Only WAL Ledger + Compaction**: Upgrade local `StateStore` from full-snapshot JSON rewrites under a global lock to CRC32-verified append-only WAL (`<state>.wal`) + automatic/explicit atomic epoch-fenced compaction while preserving identical crash recovery (`RESERVED` discard, `DISPATCHING -> UNKNOWN`) and fail-closed invariants.
-- **Clean Core Extension Interfaces**: Stabilize pluggable Go interfaces inside the Apache-2.0 core without adding external dependencies:
+- **Append-Only WAL Ledger + Compaction**: Upgrade local `StateStore` from full-snapshot JSON rewrites under a global lock to CRC32-verified, strictly contiguous-sequence append-only WAL (`<state>.wal`, `O(1)` append I/O + `fsync` per steady-state mutation; peak throughput remains bounded by per-bucket scans, the single-writer mutex, and `fsync` latency) + automatic/explicit atomic epoch-fenced compaction, preserving process-crash recovery (`RESERVED` discard, `DISPATCHING -> UNKNOWN`) and fail-closed invariants (note: exclude `.wal` from external log rotation, back up checkpoint + `.wal` together, and compact cleanly before downgrading to `v0.3.x`; Windows directory sync is a no-op).
+- **Clean Core Extension Interfaces**: Stabilize pluggable Go-level extension interfaces inside the Apache-2.0 core without adding external dependencies:
   - `policy.StateBackend` (default: local WAL file-locked `*StateStore`)
   - `hitl.ApprovalChannel` / `RunnableApprovalChannel` / `ReadyApprovalChannel` (default: Slack, Telegram)
-  - `signing.RequestSigner` & `SignerRegistry` (default: generic HMAC, AWS SigV4)
-  - `audit.AuditExporter` & `MultiExporter` (default: local SHA-256 JSONL hash chain)
+  - `signing.RequestSigner` & `SignerRegistry` (default: generic HMAC, AWS SigV4; custom `sign.type` schemas via `policy.ParseWithOptions`)
+  - `audit.AuditExporter` & `MultiExporter` (default: local SHA-256 JSONL hash chain with primary-first ordered fan-out, deep-copied `Event` snapshots, and draining `Close()`)
 - **Windows Hardening**: Native Win32 DACL permission verification (`advapi32.dll`, pure stdlib, zero CGO) enforcing owner/SYSTEM/Administrators-only NTFS ACLs on secret files, mTLS client keys, and Root CA keys on multi-user Windows hosts.
 - **Ticket Snapshot Isolation**: Deep-copy exported `hitl.Ticket` snapshots across `Authorize`, `Peek`, `Get`, `ListPending`, `Approve`/`Deny`, audit sinks, and decision listeners.
 

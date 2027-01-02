@@ -377,6 +377,14 @@ func TestV020P101ShadowMatchesEnforceWindowAndBoundarySemantics(t *testing.T) {
 	for i, step := range spendSteps {
 		curTime = base.Add(step.offset)
 		re := engEnfSp.EvaluateRequest(EvalInput{Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(step.body)})
+		if re.Decision == DecisionAllow && re.SpendReserveID != "" {
+			if err := stEnfSp.MarkDispatched(re.LedgerKey, re.SpendReserveID); err != nil {
+				t.Fatalf("spend step %d MarkDispatched: %v", i, err)
+			}
+			if err := stEnfSp.MarkCommitted(re.LedgerKey, re.SpendReserveID); err != nil {
+				t.Fatalf("spend step %d MarkCommitted: %v", i, err)
+			}
+		}
 		rs := engShSp.EvaluateRequest(EvalInput{Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true, Path: "/v1/transfer", Body: []byte(step.body)})
 		if re.Decision != step.want {
 			t.Fatalf("spend step %d (%s @ %v): enforce=%s want=%s", i, step.body, step.offset, re.Decision, step.want)

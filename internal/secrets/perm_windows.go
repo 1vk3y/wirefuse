@@ -148,8 +148,18 @@ func checkSecretFilePermissions(name, path string, info os.FileInfo) error {
 		}
 		switch hdr.AceType {
 		case winAceTypeAccessAllowed, winAceTypeAccessDenied:
-			if int(hdr.AceSize) < int(unsafe.Offsetof(winAccessACE{}.SidStart))+8 {
+			// Verify fixed header, AccessMask, 8-byte SID header, and full
+			// variable-length SID (8 + 4*SubAuthorityCount, max 15 sub-authorities)
+			// all fit within hdr.AceSize before dereferencing (V040-P3-02).
+			const sidMinBytes = 8
+			const sidMaxSubAuthorities = 15
+			sidOffset := int(unsafe.Offsetof(winAccessACE{}.SidStart))
+			if int(hdr.AceSize) < sidOffset+sidMinBytes {
 				return fmt.Errorf("secrets: malformed Windows ACE %d (size=%d) on %q", i, hdr.AceSize, path)
+			}
+			subAuthCount := int(*(*byte)(unsafe.Add(acePtr, sidOffset+1)))
+			if subAuthCount > sidMaxSubAuthorities || int(hdr.AceSize) < sidOffset+sidMinBytes+4*subAuthCount {
+				return fmt.Errorf("secrets: truncated Windows ACE %d SID (size=%d, subAuthorities=%d) on %q", i, hdr.AceSize, subAuthCount, path)
 			}
 			ace := (*winAccessACE)(acePtr)
 			entry.Mask = ace.Mask

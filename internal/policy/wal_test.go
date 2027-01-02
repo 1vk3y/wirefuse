@@ -309,11 +309,11 @@ func TestV040WALCorruptionAndFencingFailClosed(t *testing.T) {
 	t.Run("non_monotonic_seq_fails_closed", func(t *testing.T) {
 		statePath := filepath.Join(t.TempDir(), "state.json")
 		now := time.Now().UnixNano()
-		l1, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 2, Op: walOpVelocity, Service: "bank", Timestamp: now})
-		l2, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 2, Op: walOpVelocity, Service: "bank", Timestamp: now + 1})
+		l1, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 1, Op: walOpVelocity, Service: "bank", Timestamp: now})
+		l2, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 1, Op: walOpVelocity, Service: "bank", Timestamp: now + 1})
 		_ = os.WriteFile(statePath+".wal", append(l1, l2...), 0o600)
-		if _, err := OpenState(statePath); err == nil || !strings.Contains(err.Error(), "non-monotonic seq") {
-			t.Fatalf("expected non-monotonic seq error, got %v", err)
+		if _, err := OpenState(statePath); err == nil || !strings.Contains(err.Error(), "sequence gap or out-of-order seq 1 (expected 2)") {
+			t.Fatalf("expected sequence gap/out-of-order error, got %v", err)
 		}
 	})
 
@@ -586,5 +586,565 @@ services:
 	}
 	if be.reserveCalls != 2 {
 		t.Fatalf("expected 2 ReserveDailySpendWithUnit calls on custom backend, got %d", be.reserveCalls)
+	}
+}
+
+// TestV040R2P001PendingReservationRemainsCountedPast24h verifies that still-executable
+// RESERVED and DISPATCHING entries remain counted against the rolling 24h daily_limit
+// and snapshots even after 24h + 1ns (closing V040-P0-01 under both WAL and compaction).
+func TestV040R2P001PendingReservationRemainsCountedPast24h(t *testing.T) {
+	for _, maxOps := range []int{1, 512} {
+		t.Run(fmt.Sprintf("compactMaxOps=%d", maxOps), func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			base := time.Now().UTC().Truncate(time.Second)
+			cur := base
+			st, err := OpenState(statePath)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			st.now = func() time.Time { return cur }
+			st.SetCompactionThresholds(maxOps, 1024*1024)
+
+			res70, after, ok, err := st.ReserveDailySpendWithUnit("bank", "req-70", "u1", 70, 100)
+			if err != nil || !ok || after != 70 {
+				t.Fatalf("reserve 70 failed: id=%q after=%d ok=%v err=%v", res70, after, ok, err)
+			}
+
+			// Exact 24h boundary: 40 denied.
+			cur = base.Add(24 * time.Hour)
+			if _, _, ok, err := st.ReserveDailySpendWithUnit("bank", "req-40-at24h", "u1", 40, 100); err != nil || ok {
+				t.Fatalf("at 24h expected deny for 40 while 70 reserved, got ok=%v err=%v", ok, err)
+			}
+
+			// 24h + 1ns: RESERVED 70 is STILL executable -> MUST still block 40 and appear in snapshots!
+			cur = base.Add(24*time.Hour + time.Nanosecond)
+			if got := st.DailySpendSnapshot("bank"); got != 70 {
+				t.Fatalf("V040-P0-01 REGRESSION: DailySpendSnapshot at 24h+1ns=%d want 70", got)
+			}
+			if snaps := st.ActiveSpendSnapshots(); snaps["bank"] != 70 {
+				t.Fatalf("V040-P0-01 REGRESSION: ActiveSpendSnapshots at 24h+1ns=%d want 70", snaps["bank"])
+			}
+			if _, _, ok, err := st.ReserveDailySpendWithUnit("bank", "req-40-past24h", "u1", 40, 100); err != nil || ok {
+				t.Fatalf("V040-P0-01 REGRESSION: 40 allowed at 24h+1ns while 70 still RESERVED (ok=%v err=%v)", ok, err)
+			}
+
+			// Also verify DISPATCHING past 24h+1ns remains counted and commits as 70 (not double-counted).
+			if err := st.MarkDispatched("bank", res70); err != nil {
+				t.Fatalf("MarkDispatched: %v", err)
+			}
+			cur = cur.Add(24*time.Hour + time.Nanosecond)
+			if _, _, ok, err := st.ReserveDailySpendWithUnit("bank", "req-40-disp", "u1", 40, 100); err != nil || ok {
+				t.Fatalf("V040-P0-01 REGRESSION: 40 allowed while 70 DISPATCHING past 24h (ok=%v err=%v)", ok, err)
+			}
+			if err := st.MarkCommitted("bank", res70); err != nil {
+				t.Fatalf("MarkCommitted: %v", err)
+			}
+			if got := st.DailySpendSnapshot("bank"); got != 70 {
+				t.Fatalf("expected committed snapshot=70 (single counted), got %d", got)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Separate store: releasing a >24h RESERVED entry immediately frees capacity!
+			st2, err := OpenState(filepath.Join(t.TempDir(), "state2.json"))
+			if err != nil {
+				t.Fatalf("OpenState 2: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			cur2 := base
+			st2.now = func() time.Time { return cur2 }
+			st2.SetCompactionThresholds(maxOps, 1024*1024)
+			rID, _, ok, err := st2.ReserveDailySpendWithUnit("bank", "req-rel", "u1", 70, 100)
+			if err != nil || !ok {
+				t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+			}
+			cur2 = base.Add(24*time.Hour + time.Nanosecond)
+			if err := st2.ReleaseSpend("bank", rID); err != nil {
+				t.Fatalf("ReleaseSpend past 24h: %v", err)
+			}
+			if _, after2, ok, err := st2.ReserveDailySpendWithUnit("bank", "req-after-rel", "u1", 40, 100); err != nil || !ok || after2 != 40 {
+				t.Fatalf("after releasing 70, 40 should succeed: after=%d ok=%v err=%v", after2, ok, err)
+			}
+		})
+	}
+}
+
+// TestV040R2P002AndP201WALContiguousSequenceFencing verifies strict contiguous
+// sequence fencing for both active-epoch WAL replay (closing V040-P0-02) and
+// superseded older-epoch WAL cleanup (closing V040-P2-01), preserving files and
+// releasing file locks on failure.
+func TestV040R2P002AndP201WALContiguousSequenceFencing(t *testing.T) {
+	// 1. Missing middle records (committed 70 dropped from middle) MUST fail closed
+	// both with and without an existing checkpoint!
+	for _, withCheckpoint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active_middle_gap_ckpt=%v", withCheckpoint), func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			walPath := statePath + ".wal"
+			st, err := OpenState(statePath)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			if withCheckpoint {
+				_, _ = st.CheckAndRecordVelocity("other", 10)
+				_ = st.Compact() // epoch=1, seq=1
+			}
+			_, _ = st.CheckAndRecordVelocity("bank", 10)                             // seq +1
+			id, _, _, _ := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 70, 100) // seq +2
+			_ = st.MarkDispatched("bank", id)                                        // seq +3
+			_ = st.MarkCommitted("bank", id)                                         // seq +4
+			_, _ = st.CheckAndRecordVelocity("bank", 10)                             // seq +5
+			abortWithoutCompactionForTest(st)
+
+			raw, err := os.ReadFile(walPath)
+			if err != nil {
+				t.Fatalf("read WAL: %v", err)
+			}
+			lines := bytes.Split(raw[:len(raw)-1], []byte{'\n'})
+			if len(lines) != 5 {
+				t.Fatalf("expected 5 WAL lines, got %d", len(lines))
+			}
+
+			// Drop middle 3 lines (the entire 70 reserve/dispatch/commit!), keeping lines 0 and 4.
+			gapped := append(append([]byte(nil), lines[0]...), '\n')
+			gapped = append(gapped, lines[4]...)
+			gapped = append(gapped, '\n')
+			if err := os.WriteFile(walPath, gapped, 0o600); err != nil {
+				t.Fatalf("write gapped WAL: %v", err)
+			}
+			if _, err := OpenState(statePath); err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "expected") {
+				t.Fatalf("V040-P0-02 REGRESSION: middle-gapped WAL opened instead of failing closed: err=%v", err)
+			}
+			// Original file must remain intact on disk.
+			if got, _ := os.ReadFile(walPath); !bytes.Equal(got, gapped) {
+				t.Fatal("failed OpenState mutated WAL file on disk")
+			}
+
+			// Drop first line (missing checkpointSeq+1).
+			missingFirst := append(append([]byte(nil), lines[1]...), '\n')
+			if err := os.WriteFile(walPath, missingFirst, 0o600); err != nil {
+				t.Fatalf("write missing-first WAL: %v", err)
+			}
+			if _, err := OpenState(statePath); err == nil || !strings.Contains(err.Error(), "line 1") {
+				t.Fatalf("V040-P0-02 REGRESSION: missing-first WAL opened: err=%v", err)
+			}
+
+			// Restoring intact copy proves lock was properly released on previous failures!
+			if err := os.WriteFile(walPath, raw, 0o600); err != nil {
+				t.Fatalf("restore WAL: %v", err)
+			}
+			reopened, err := OpenState(statePath)
+			if err != nil {
+				t.Fatalf("reopen intact WAL after failed opens: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			if got := reopened.DailySpendSnapshot("bank"); got != 70 {
+				t.Fatalf("expected restored spend=70, got %d", got)
+			}
+		})
+	}
+
+	// 2. Superseded older-epoch WAL: out-of-order, duplicate, or gapped old lines MUST fail closed
+	// and preserve file; valid contiguous old lines (both manual Compact and auto-compaction) clean up!
+	t.Run("superseded_wal_contiguous_vs_corrupt", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		walPath := statePath + ".wal"
+		st, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		id, _, _, _ := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 70, 100)
+		_ = st.MarkDispatched("bank", id)
+		_ = st.MarkCommitted("bank", id)
+		_ = st.Compact() // epoch=1, seq=3
+		_ = st.Close()
+
+		now := time.Now().UnixNano()
+		// Out-of-order superseded WAL (seq 2 then seq 1) -> MUST fail closed and NOT remove file!
+		l2, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 2, Op: walOpVelocity, Service: "bank", Timestamp: now})
+		l1, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 1, Op: walOpVelocity, Service: "bank", Timestamp: now + 1})
+		_ = os.WriteFile(walPath, append(l2, l1...), 0o600)
+		if _, err := OpenState(statePath); err == nil {
+			t.Fatal("V040-P2-01 REGRESSION: out-of-order superseded WAL was silently cleaned up")
+		}
+		if _, err := os.Stat(walPath); err != nil {
+			t.Fatalf("corrupt superseded WAL should have been preserved on disk: %v", err)
+		}
+
+		// Duplicate seq in superseded WAL (seq 1, seq 1) -> MUST fail closed!
+		_ = os.WriteFile(walPath, append(l1, l1...), 0o600)
+		if _, err := OpenState(statePath); err == nil {
+			t.Fatal("V040-P2-01 REGRESSION: duplicate-seq superseded WAL was silently cleaned up")
+		}
+
+		// Valid contiguous superseded WAL (seq 1, seq 2 < checkpoint seq 3, mimicking auto-compaction) -> cleaned up!
+		l1Ok, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 1, Op: walOpVelocity, Service: "bank", Timestamp: now})
+		l2Ok, _ := encodeWALRecord(walRecord{Epoch: 0, Seq: 2, Op: walOpVelocity, Service: "bank", Timestamp: now + 1})
+		_ = os.WriteFile(walPath, append(l1Ok, l2Ok...), 0o600)
+		reopened, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("valid contiguous superseded WAL should clean up: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		if got := reopened.DailySpendSnapshot("bank"); got != 70 {
+			t.Fatalf("expected checkpoint spend=70, got %d", got)
+		}
+		if _, err := os.Stat(walPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected valid superseded WAL removed, stat err=%v", err)
+		}
+	})
+}
+
+// TestV040R2P101ExternalWALRotationAndReplacementFailClosed verifies that moving,
+// deleting, or replacing an active <state>.wal externally triggers immediate
+// Fail-Closed BrokenErr rather than writing to an orphaned fd or silently
+// creating a fresh replacement WAL (closing V040-P1-01).
+func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
+	t.Run("rotated_after_cached_fd", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		walPath := statePath + ".wal"
+		st, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// 2 ops so s.walFile handle is open and cached.
+		_, _ = st.CheckAndRecordVelocity("bank", 10)
+		id, _, _, err := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 45, 100)
+		if err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		if st.walFile == nil {
+			t.Fatal("expected cached open WAL fd after 2nd op")
+		}
+
+		// Simulate external log rotation moving state.json.wal -> state.json.wal.1.
+		if err := os.Rename(walPath, walPath+".1"); err != nil {
+			t.Fatalf("rename WAL: %v", err)
+		}
+		if err := st.MarkDispatched("bank", id); err == nil {
+			t.Fatal("V040-P1-01 REGRESSION: append succeeded after active WAL was rotated away")
+		}
+		if st.BrokenErr() == nil || !errors.Is(st.CheckWritable(), ErrStateBroken) {
+			t.Fatalf("expected ErrStateBroken after WAL rotation, got %v", st.BrokenErr())
+		}
+	})
+
+	t.Run("rotated_after_first_atomic_op_no_cached_fd", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		walPath := statePath + ".wal"
+		st, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Op 1 creates WAL atomically without keeping s.walFile open.
+		if _, err := st.CheckAndRecordVelocity("bank", 10); err != nil {
+			t.Fatalf("op 1 velocity: %v", err)
+		}
+		if err := os.Rename(walPath, walPath+".1"); err != nil {
+			t.Fatalf("rename WAL: %v", err)
+		}
+		// Op 2 MUST fail closed instead of silently creating a brand-new WAL file!
+		if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
+			t.Fatal("V040-P1-01 REGRESSION: op 2 silently recreated missing active WAL")
+		}
+		if _, err := os.Stat(walPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no replacement WAL created on disk, stat err=%v", err)
+		}
+		if st.BrokenErr() == nil {
+			t.Fatal("expected BrokenErr set after missing active WAL")
+		}
+	})
+
+	t.Run("replaced_with_same_size_different_inode", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		walPath := statePath + ".wal"
+		st, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		_, _ = st.CheckAndRecordVelocity("bank", 10)
+		_, _ = st.CheckAndRecordVelocity("bank", 10)
+		raw, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatalf("read WAL: %v", err)
+		}
+		// Replace file with a brand-new inode having identical bytes/size!
+		tmp := walPath + ".copy"
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			t.Fatalf("write copy: %v", err)
+		}
+		if err := os.Rename(tmp, walPath); err != nil {
+			t.Fatalf("replace WAL: %v", err)
+		}
+		if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
+			t.Fatal("V040-P1-01 REGRESSION: append succeeded after active WAL inode was replaced")
+		}
+		if st.BrokenErr() == nil {
+			t.Fatal("expected BrokenErr after WAL inode replacement")
+		}
+	})
+}
+
+type emptyResIDBackend struct {
+	stubStateBackend
+}
+
+func (b *emptyResIDBackend) ReserveDailySpendWithUnit(service, _, _ string, amountMinor, dailyLimit int64) (string, int64, bool, error) {
+	b.reserveCalls++
+	if amountMinor > dailyLimit {
+		return "", 0, false, nil
+	}
+	return "", amountMinor, true, nil // intentionally violates contract for amountMinor > 0
+}
+
+// TestV040R2P104AndP105NilStateBackendAndEmptyReservationID verifies that nil /
+// typed-nil StateBackends fail closed with STATE_PERSISTENCE_ERROR (zero panic)
+// and that positive-amount reservations returning an empty reservation ID are
+// rejected fail-closed (closing V040-P1-04 and V040-P1-05).
+func TestV040R2P104AndP105NilStateBackendAndEmptyReservationID(t *testing.T) {
+	dailyCfg, err := Parse([]byte(`version: 1
+services:
+  - name: "bank-daily"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/v1/pay"
+    methods: ["POST"]
+    extract:
+      format: json
+      amount: "amount"
+      amount_scale: 1
+      currency_default: "USD"
+    rules:
+      auto_allow_max: 100
+      daily_limit: 100
+`))
+	if err != nil {
+		t.Fatalf("Parse dailyCfg: %v", err)
+	}
+	velCfg, err := Parse([]byte(`version: 1
+services:
+  - name: "bank-vel"
+    host: "api.bank.example.com"
+    port: 443
+    path_prefix: "/v1/pay"
+    methods: ["POST"]
+    rules:
+      max_requests_per_minute: 5
+`))
+	if err != nil {
+		t.Fatalf("Parse velCfg: %v", err)
+	}
+
+	var nilStore *StateStore
+	var nilStub *stubStateBackend
+	backends := []struct {
+		name string
+		be   StateBackend
+	}{
+		{"untyped_nil", nil},
+		{"typed_nil_StateStore", nilStore},
+		{"typed_nil_custom", nilStub},
+	}
+
+	for _, tc := range backends {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CheckReloadLedgerCompatibility(dailyCfg, dailyCfg, tc.be); err == nil {
+				t.Fatalf("CheckReloadLedgerCompatibility(dailyCfg, %s) expected error", tc.name)
+			}
+			if err := CheckReloadLedgerCompatibility(velCfg, velCfg, tc.be); err == nil {
+				t.Fatalf("CheckReloadLedgerCompatibility(velCfg, %s) expected error", tc.name)
+			}
+
+			resDaily := NewEngine(dailyCfg, tc.be).EvaluateRequest(EvalInput{
+				RequestID: "r-daily", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true,
+				Path: "/v1/pay", Body: []byte(`{"amount":40}`),
+			})
+			if resDaily.Decision != DecisionDeny || !resDaily.StateError || resDaily.ReasonCode != "STATE_PERSISTENCE_ERROR" {
+				t.Fatalf("daily nil backend expected STATE_PERSISTENCE_ERROR, got %+v", resDaily)
+			}
+
+			resVel := NewEngine(velCfg, tc.be).EvaluateRequest(EvalInput{
+				RequestID: "r-vel", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true,
+				Path: "/v1/pay",
+			})
+			if resVel.Decision != DecisionDeny || !resVel.StateError || resVel.ReasonCode != "STATE_PERSISTENCE_ERROR" {
+				t.Fatalf("velocity nil backend expected STATE_PERSISTENCE_ERROR, got %+v", resVel)
+			}
+		})
+	}
+
+	// P1-05: positive amount with empty reservation ID MUST be rejected fail-closed!
+	badBE := &emptyResIDBackend{}
+	eng := NewEngine(dailyCfg, badBE)
+	resPos := eng.EvaluateRequest(EvalInput{
+		RequestID: "req-empty-id", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true,
+		Path: "/v1/pay", Body: []byte(`{"amount":40}`),
+	})
+	if resPos.Decision != DecisionDeny || !resPos.StateError || resPos.ReasonCode != "STATE_PERSISTENCE_ERROR" || !strings.Contains(resPos.Message, "req-empty-id") {
+		t.Fatalf("V040-P1-05 REGRESSION: empty reservation ID on positive spend was not blocked: %+v", resPos)
+	}
+	// Zero amount with empty reservation ID remains legitimately allowed!
+	resZero := eng.EvaluateRequest(EvalInput{
+		RequestID: "req-zero", Method: "POST", Host: "api.bank.example.com", Port: 443, UseTLS: true,
+		Path: "/v1/pay", Body: []byte(`{"amount":0}`),
+	})
+	if resZero.Decision != DecisionAllow {
+		t.Fatalf("zero-amount reservation should remain allowed with empty resID, got %+v", resZero)
+	}
+}
+
+// TestV040R2P202ClockRewindWALMatchesCompactedCheckpoint verifies that WAL
+// replay mirrors online per-bucket rolling pruning so a clock rewind produces
+// identical spend and velocity counts between pure WAL replay and compacted
+// checkpoints (closing V040-P2-02).
+func TestV040R2P202ClockRewindWALMatchesCompactedCheckpoint(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+
+	runScenario := func(t *testing.T, compactEveryOp bool) (spend int64, velAllowedAfterReopen bool) {
+		t.Helper()
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		cur := base
+		st, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		st.now = func() time.Time { return cur }
+		if compactEveryOp {
+			st.SetCompactionThresholds(1, 1024*1024)
+		}
+
+		// Record old spend 70 at T-24h+30s and old velocity at T-30s.
+		cur = base.Add(-24*time.Hour + 30*time.Second)
+		id70, _, ok, err := st.ReserveDailySpendWithUnit("bank", "old-70", "u1", 70, 200)
+		if err != nil || !ok {
+			t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+		}
+		_ = st.MarkDispatched("bank", id70)
+		_ = st.MarkCommitted("bank", id70)
+
+		cur = base.Add(-30 * time.Second)
+		if ok, err := st.CheckAndRecordVelocity("bank", 2); err != nil || !ok {
+			t.Fatalf("old velocity: ok=%v err=%v", ok, err)
+		}
+
+		// Advance to T+31s: online writes prune old 70 (>24h old) and old velocity (>60s old).
+		cur = base.Add(31 * time.Second)
+		id40, _, ok, err := st.ReserveDailySpendWithUnit("bank", "new-40", "u1", 40, 200)
+		if err != nil || !ok {
+			t.Fatalf("reserve 40: ok=%v err=%v", ok, err)
+		}
+		_ = st.MarkDispatched("bank", id40)
+		_ = st.MarkCommitted("bank", id40)
+		if ok, err := st.CheckAndRecordVelocity("bank", 2); err != nil || !ok {
+			t.Fatalf("new velocity: ok=%v err=%v", ok, err)
+		}
+
+		if compactEveryOp {
+			_ = st.Close()
+		} else {
+			abortWithoutCompactionForTest(st)
+		}
+
+		// Rewind wall clock back to T and reopen!
+		reopened, err := OpenState(statePath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		reopened.now = func() time.Time { return base }
+
+		gotSpend := reopened.DailySpendSnapshot("bank")
+		// With maxPerMin=2 and 1 active velocity point, 2nd call MUST be allowed.
+		okVel, err := reopened.CheckAndRecordVelocity("bank", 2)
+		if err != nil {
+			t.Fatalf("post-reopen velocity: %v", err)
+		}
+		return gotSpend, okVel
+	}
+
+	walSpend, walVelOK := runScenario(t, false)
+	ckptSpend, ckptVelOK := runScenario(t, true)
+	if walSpend != 40 || ckptSpend != 40 || !walVelOK || !ckptVelOK {
+		t.Fatalf("V040-P2-02 REGRESSION: rewind divergence wal=(spend=%d velOK=%v) ckpt=(spend=%d velOK=%v), want (40, true)",
+			walSpend, walVelOK, ckptSpend, ckptVelOK)
+	}
+}
+
+// TestV040R2P301LegacyUpgradeSpendSeqHighWaterMark verifies that reservation
+// sequence high-water marks never regress across legacy v0.3.0 upgrades,
+// released reservations, or crash-discarded RESERVED WAL entries (closing V040-P3-01).
+func TestV040R2P301LegacyUpgradeSpendSeqHighWaterMark(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	fixed := time.Now().UTC().Truncate(time.Second)
+	fixedNano := fixed.UnixNano()
+
+	// Seed v0.3.0 checkpoint without wal_epoch/wal_seq/last_spend_seq, holding suffix 987.
+	legacyJSON := fmt.Sprintf(`{
+  "version": 2,
+  "spends": {
+    "bank": [{"id":"bank-%d-987","status":"committed","ts":%d,"committed_at":%d,"amount_minor":17,"unit":"u1"}]
+  }
+}`, fixedNano, fixedNano, fixedNano)
+	if err := os.WriteFile(statePath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	st, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("OpenState: %v", err)
+	}
+	st.now = func() time.Time { return fixed }
+
+	id988, _, ok, err := st.ReserveDailySpendWithUnit("bank", "r1", "u1", 10, 100)
+	if err != nil || !ok {
+		t.Fatalf("reserve 1: ok=%v err=%v", ok, err)
+	}
+	want988 := fmt.Sprintf("bank-%d-988", fixedNano)
+	if id988 != want988 {
+		t.Fatalf("expected first upgraded resID %q, got %q", want988, id988)
+	}
+	if err := st.ReleaseSpend("bank", id988); err != nil {
+		t.Fatalf("ReleaseSpend: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen with identical frozen nanosecond clock -> MUST allocate 989, never reuse 988!
+	st2, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	st2.now = func() time.Time { return fixed }
+	id989, _, ok, err := st2.ReserveDailySpendWithUnit("bank", "r2", "u1", 10, 100)
+	if err != nil || !ok {
+		t.Fatalf("reserve 2: ok=%v err=%v", ok, err)
+	}
+	want989 := fmt.Sprintf("bank-%d-989", fixedNano)
+	if id989 != want989 {
+		t.Fatalf("V040-P3-01 REGRESSION: reused reservation ID %q (want %q)", id989, want989)
+	}
+	// Crash while 989 is RESERVED in WAL -> recovery discards 989 but MUST advance high-water mark to >= 989!
+	abortWithoutCompactionForTest(st2)
+
+	st3, err := OpenState(statePath)
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	defer func() { _ = st3.Close() }()
+	st3.now = func() time.Time { return fixed }
+	id990, _, ok, err := st3.ReserveDailySpendWithUnit("bank", "r3", "u1", 10, 100)
+	if err != nil || !ok {
+		t.Fatalf("reserve 3: ok=%v err=%v", ok, err)
+	}
+	want990 := fmt.Sprintf("bank-%d-990", fixedNano)
+	if id990 != want990 {
+		t.Fatalf("V040-P3-01 REGRESSION after crash discard: got %q want %q", id990, want990)
 	}
 }

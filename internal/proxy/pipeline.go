@@ -494,8 +494,8 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 	if tx.secrets != nil {
 		redactor = tx.secrets.Redactor()
 	}
-	if redactor == nil && len(extraInjected) > 0 {
-		redactor = secrets.NewRedactor(extraInjected)
+	if len(extraInjected) > 0 {
+		redactor = redactor.WithExtra(extraInjected)
 	}
 	if !redactor.Empty() {
 		outReq.Header.Set("Accept-Encoding", "identity")
@@ -975,7 +975,7 @@ func (tx *txContext) recordAudit(evType, decision, reason string, httpStatus int
 			ev.FXRate = tx.eval.FXRate
 		}
 	}
-	_, err := tx.srv.audit.Record(ev)
+	_, err := tx.srv.audit.Record(audit.CloneEvent(ev))
 	if err != nil {
 		tx.srv.logger.Error("audit log write failed", "request_id", tx.requestID, "event", evType, "err", err)
 	}

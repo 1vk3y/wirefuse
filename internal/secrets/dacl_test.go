@@ -61,3 +61,31 @@ func TestV040EvaluateWindowsDACLPolicy(t *testing.T) {
 		t.Fatal("expected unsupported callback allow ACE to fail closed")
 	}
 }
+
+func TestV040R2P107RedactorWithExtraMergesImmutably(t *testing.T) {
+	base := NewRedactor([]string{"base-secret-token-1111"})
+
+	// Fast path: extra already covered by base returns the exact same pointer.
+	if got := base.WithExtra([]string{"base-secret-token-1111"}); got != base {
+		t.Fatal("expected WithExtra fast path to reuse base Redactor when no new secrets are added")
+	}
+
+	// Merging a new dynamic signing token scrubs BOTH base and dynamic tokens without mutating base.
+	merged := base.WithExtra([]string{"dynamic-ephemeral-token-9999"})
+	if merged == base {
+		t.Fatal("expected distinct Redactor instance when adding dynamic secret")
+	}
+	out, changed := merged.RedactBytes([]byte(`{"a":"base-secret-token-1111","b":"dynamic-ephemeral-token-9999"}`))
+	if !changed || strings.Contains(string(out), "base-secret-token-1111") || strings.Contains(string(out), "dynamic-ephemeral-token-9999") {
+		t.Fatalf("merged Redactor did not scrub both secrets: %s", out)
+	}
+
+	// Base redactor remains completely unmutated for subsequent requests!
+	baseOut, _ := base.RedactBytes([]byte(`{"a":"base-secret-token-1111","b":"dynamic-ephemeral-token-9999"}`))
+	if strings.Contains(string(baseOut), "base-secret-token-1111") {
+		t.Fatalf("base Redactor lost base token: %s", baseOut)
+	}
+	if !strings.Contains(string(baseOut), "dynamic-ephemeral-token-9999") {
+		t.Fatalf("WithExtra mutated shared base Redactor: %s", baseOut)
+	}
+}

@@ -24,8 +24,10 @@ var (
 // response headers and bodies can be scrubbed with minimal per-request
 // allocations.
 type Redactor struct {
-	targets [][]byte
-	masked  []*regexp.Regexp
+	rawValues []string
+	rawSet    map[string]struct{}
+	targets   [][]byte
+	masked    []*regexp.Regexp
 }
 
 // NewRedactor precompiles a 5-layer immutable Redactor for secretValues:
@@ -35,15 +37,68 @@ type Redactor struct {
 //  4. Base64-encoded forms (standard, raw-standard, URL-safe, raw-URL-safe)
 //  5. Partial leaks (first 2/3 prefix, last 2/3 suffix, and masked first4***last4)
 func NewRedactor(secretValues []string) *Redactor {
-	targets, masked := buildRedactionTargets(secretValues)
+	rawSet := make(map[string]struct{}, len(secretValues))
+	rawValues := make([]string, 0, len(secretValues))
+	for _, s := range secretValues {
+		if s == "" {
+			continue
+		}
+		if _, dup := rawSet[s]; dup {
+			continue
+		}
+		rawSet[s] = struct{}{}
+		rawValues = append(rawValues, s)
+	}
+	targets, masked := buildRedactionTargets(rawValues)
 	tb := make([][]byte, len(targets))
 	for i, s := range targets {
 		tb[i] = []byte(s)
 	}
 	return &Redactor{
-		targets: tb,
-		masked:  masked,
+		rawValues: rawValues,
+		rawSet:    rawSet,
+		targets:   tb,
+		masked:    masked,
 	}
+}
+
+// WithExtra returns a Redactor covering both r's base secrets and any newly
+// introduced dynamic secrets in extra (such as ephemeral signing material
+// returned by a custom RequestSigner), without mutating r (fixes V040-P1-07).
+// When extra contains no secrets outside r's precompiled set, r is returned
+// directly with zero allocations.
+func (r *Redactor) WithExtra(extra []string) *Redactor {
+	if len(extra) == 0 {
+		return r
+	}
+	if r == nil || len(r.rawValues) == 0 {
+		return NewRedactor(extra)
+	}
+	var added []string
+	var addedSet map[string]struct{}
+	for _, s := range extra {
+		if s == "" {
+			continue
+		}
+		if _, ok := r.rawSet[s]; ok {
+			continue
+		}
+		if addedSet == nil {
+			addedSet = make(map[string]struct{}, len(extra))
+		}
+		if _, dup := addedSet[s]; dup {
+			continue
+		}
+		addedSet[s] = struct{}{}
+		added = append(added, s)
+	}
+	if len(added) == 0 {
+		return r
+	}
+	merged := make([]string, 0, len(r.rawValues)+len(added))
+	merged = append(merged, r.rawValues...)
+	merged = append(merged, added...)
+	return NewRedactor(merged)
 }
 
 // Empty reports whether the redactor has no secrets configured.

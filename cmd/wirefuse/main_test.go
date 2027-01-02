@@ -2905,3 +2905,84 @@ services:
 		t.Fatalf("V030-P2-08 REGRESSION: expected exact non-overflowing sum %q in /metrics:\n%s", want, metricsBody)
 	}
 }
+
+// TestV040R2P204CancelDuringReadyWaitExitsPromptly verifies that cancelling
+// runServeContext while a ReadyApprovalChannel (Telegram) has not finished
+// startup sync interrupts the 10-second readiness wait immediately, cleanly
+// shuts down the bot goroutine, and releases the ledger file lock (closing V040-P2-04).
+func TestV040R2P204CancelDuringReadyWaitExitsPromptly(t *testing.T) {
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	statePath := filepath.Join(tmp, "state.json")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	caDir := filepath.Join(tmp, "ca")
+
+	if err := os.WriteFile(policyPath, []byte(`version: 1
+services:
+  - name: "svc"
+    host: "api.bank.example.com"
+    port: 443
+    methods: ["POST"]
+`), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	firstReq := make(chan struct{}, 1)
+	mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case firstReq <- struct{}{}:
+		default:
+		}
+		http.Error(w, "telegram temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	defer mockProxy.Close()
+
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
+
+	start := time.Now()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- runServeContext(serveCtx, []string{
+			"-c", policyPath,
+			"--listen", freeLocalAddr(t),
+			"--admin", freeLocalAddr(t),
+			"--ca-dir", caDir,
+			"--audit", auditPath,
+			"--state", statePath,
+			"--telegram-token", "123456:TESTTOKEN",
+			"--telegram-chat-ids", "11111",
+			"--telegram-proxy", mockProxy.URL,
+		})
+	}()
+
+	select {
+	case <-firstReq:
+	case err := <-serveDone:
+		t.Fatalf("runServeContext exited prematurely before Telegram startup request: %v", err)
+	case <-time.After(5 * time.Second):
+		serveCancel()
+		t.Fatal("timed out waiting for Telegram startup request")
+	}
+
+	cancelAt := time.Now()
+	serveCancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("runServeContext returned error on cancel during readiness wait: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("V040-P2-04 REGRESSION: runServeContext took >4s to exit after cancellation (total elapsed=%v)", time.Since(start))
+	}
+	if elapsed := time.Since(cancelAt); elapsed > 2*time.Second {
+		t.Fatalf("V040-P2-04 REGRESSION: cancel-to-exit latency=%v exceeds 2s", elapsed)
+	}
+
+	// Verify state lock was cleanly released so a new process can open statePath immediately.
+	st, err := policy.OpenState(statePath)
+	if err != nil {
+		t.Fatalf("state lock not released after early cancel: %v", err)
+	}
+	_ = st.Close()
+}

@@ -157,8 +157,9 @@ export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
 
 ### 7. 高吞吐追加式 WAL 账本、核心扩展接口与 Windows DACL 加固（`v0.4.0`）
 
-- **追加式 WAL 账本与原子压缩**：`StateStore` 升级为带 CRC32 校验与单调 `epoch`/`seq` 栅栏的追加式日志 `<state>.wal`（单次变更 `O(1)` 追加 + `fsync`，默认每 `512` 次变更或 `256 KiB` 自动执行单次原子快照压缩并删除旧 WAL，优雅停机亦自动压缩），完整保留原有崩溃恢复语义（丢弃孤立 `RESERVED`、将 `DISPATCHING` 保守提升为 `UNKNOWN`）并无缝兼容 `v0.1.x`–`v0.3.x` 存量 `state.json`。
-- **4 大核心可插拔 Go 扩展接口（零新增外部依赖）**：运行时管道已原生面向接口解耦，包括 `policy.StateBackend`、`hitl.ApprovalChannel`（及 `RunnableApprovalChannel` / `ReadyApprovalChannel`）、`signing.RequestSigner`（含 `SignerRegistry`）与 `audit.AuditExporter`（含主从扇出 `MultiExporter`）。
+- **追加式 WAL 账本与原子压缩**：`StateStore` 升级为带 CRC32 校验与严格连续 `epoch`/`seq` 栅栏的追加式日志 `<state>.wal`（单次稳态变更执行定长 `O(1)` 追加写入 + `fsync`，整体吞吐与尾延迟仍受单桶滚动窗口扫描、单写者互斥锁及磁盘 `fsync` 延迟约束；默认每 `512` 次变更或 `256 KiB` 自动执行单次原子快照压缩并删除旧 WAL，优雅停机亦自动压缩），保留进程中断恢复语义（丢弃孤立 `RESERVED`、将 `DISPATCHING` 保守提升为 `UNKNOWN`）、对序号缺口及外部 WAL 轮转/替换即时 Fail-Closed，并无缝兼容读取 `v0.1.x`–`v0.3.x` 存量 `state.json`。
+  - **备份、升级与回退说明**：升级前请先备份 `state.json`；运行中备份必须一致性地同时备份 `state.json` 与 `state.json.wal`，并务必将 `state.json.wal` 排除在 `logrotate` 等外部日志轮转之外。如需回退至 `v0.3.x`，请先停止写入并完成一次健康 `Close()` 压缩（确认 `.wal` 已清理），因旧版不会读取 `.wal`。上述恢复保证针对已同步文件的进程中断场景；若发生介质掉电、整份文件丢失或尾部完整帧静默截断，仍需依赖外部对账，且 Windows 平台目录 `fsync` 为空操作。
+- **4 大核心可插拔 Go 扩展接口（零新增外部依赖）**：运行时管道已在 Go 装配层解耦 `policy.StateBackend`、`hitl.ApprovalChannel`（及 `RunnableApprovalChannel` / `ReadyApprovalChannel`）、`signing.RequestSigner`（含 `SignerRegistry` 与 `policy.ParseWithOptions` 自定义签名类型校验扩展）与 `audit.AuditExporter`（含主链优先有序扇出、事件深拷贝隔离与优雅排空关闭的 `MultiExporter`）。
 - **Windows 原生 Win32 DACL 权限校验**：纯 Go 标准库调用 `advapi32.dll`（`CGO_ENABLED=0`）校验 `secrets.from_file`、上游 mTLS `client_key_file` 与 `ca.key` 的 NTFS 安全描述符，严格拒绝 `NULL` DACL、非信任所有者及面向 `Everyone`/`BUILTIN\Users`/`Authenticated Users`/其他非管理员用户的授权 ACE，并在 Windows 生成 Root CA 私钥时自动施加受保护的所有者/SYSTEM/Administrators 专用 DACL。
 
 ---

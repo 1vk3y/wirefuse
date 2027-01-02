@@ -750,9 +750,12 @@ func runServeContext(runCtx context.Context, args []string) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	botCtx, botCancel := context.WithCancel(context.Background())
+	botCtx, botCancel := context.WithCancel(runCtx)
 	var botWG sync.WaitGroup
 	tgReadyStatus := "ready"
+
+	// Start all event-loop channels concurrently first so one channel's
+	// readiness wait cannot delay launching another channel (fixes V040-P2-04).
 	for _, ch := range channels {
 		ch := ch
 		if runnable, ok := ch.(hitl.RunnableApprovalChannel); ok && runnable.HasEventLoop() {
@@ -764,21 +767,82 @@ func runServeContext(runCtx context.Context, args []string) error {
 				}
 			}()
 		}
-		if readyCh, ok := ch.(hitl.ReadyApprovalChannel); ok {
-			// Wait briefly for channel startup sync (e.g. Telegram update-offset drain) before exposing proxy traffic (F-P1-06).
+	}
+
+	shutdownChannelsAndStores := func(ctx context.Context) []error {
+		var errs []error
+		botCancel()
+		for i := len(channels) - 1; i >= 0; i-- {
+			ch := channels[i]
+			if err := ch.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("%s shutdown: %w", ch.Name(), err))
+			}
+		}
+		botsDone := make(chan struct{})
+		go func() {
+			botWG.Wait()
+			close(botsDone)
+		}()
+		select {
+		case <-botsDone:
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("bot shutdown timed out: %w", ctx.Err()))
+		}
+		gate.Close()
+		if err := stateStore.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("state close: %w", err))
+		}
+		if err := auditLog.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("audit close: %w", err))
+		}
+		return errs
+	}
+
+	// Share one 10s startup readiness budget across all ReadyApprovalChannels
+	// while honoring runCtx cancellation immediately (fixes V040-P2-04).
+	readyTimer := time.NewTimer(10 * time.Second)
+	readyTimedOut := false
+	for _, ch := range channels {
+		readyCh, ok := ch.(hitl.ReadyApprovalChannel)
+		if !ok {
+			continue
+		}
+		if readyTimedOut {
 			select {
 			case <-readyCh.Ready():
 				if ch.Name() == "telegram" {
 					tgReadyStatus = "ready"
 				}
-			case <-time.After(10 * time.Second):
+			default:
 				if ch.Name() == "telegram" {
 					tgReadyStatus = "initializing (retrying startup sync in background)"
 				}
 				logger.Warn("approval channel did not finish startup sync within 10s; continuing in background", "channel", ch.Name())
 			}
+			continue
+		}
+		select {
+		case <-readyCh.Ready():
+			if ch.Name() == "telegram" {
+				tgReadyStatus = "ready"
+			}
+		case <-runCtx.Done():
+			readyTimer.Stop()
+			botsOwnedByShutdown = true
+			shuttingDown.Store(true)
+			logger.Info("shutting down during startup readiness wait", "reason", runCtx.Err().Error())
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return errors.Join(shutdownChannelsAndStores(ctx)...)
+		case <-readyTimer.C:
+			readyTimedOut = true
+			if ch.Name() == "telegram" {
+				tgReadyStatus = "initializing (retrying startup sync in background)"
+			}
+			logger.Warn("approval channel did not finish startup sync within 10s; continuing in background", "channel", ch.Name())
 		}
 	}
+	readyTimer.Stop()
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -807,30 +871,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		// Ensure any in-flight reloadPolicy finishes before closing state/audit stores (V020-P3-02).
 		reloadMu.Lock()
 		reloadMu.Unlock()
-		botCancel()
-		for i := len(channels) - 1; i >= 0; i-- {
-			ch := channels[i]
-			if err := ch.Shutdown(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("%s shutdown: %w", ch.Name(), err))
-			}
-		}
-		botsDone := make(chan struct{})
-		go func() {
-			botWG.Wait()
-			close(botsDone)
-		}()
-		select {
-		case <-botsDone:
-		case <-ctx.Done():
-			errs = append(errs, fmt.Errorf("bot shutdown timed out: %w", ctx.Err()))
-		}
-		gate.Close()
-		if err := stateStore.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("state close: %w", err))
-		}
-		if err := auditLog.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("audit close: %w", err))
-		}
+		errs = append(errs, shutdownChannelsAndStores(ctx)...)
 		return errors.Join(errs...)
 	}
 

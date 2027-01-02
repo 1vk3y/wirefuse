@@ -150,14 +150,14 @@ func New(addr string, opts Options) *Server {
 	}
 
 	auditExp := opts.Audit
-	if cl, ok := auditExp.(*audit.ChainLogger); ok && cl == nil {
-		auditExp = nil
+	if auditExp != nil && audit.IsNilExporter(auditExp) {
+		// Distinguish omitted optional audit (untyped nil) from an explicitly
+		// supplied typed-nil concrete exporter, which must fail closed
+		// (fixes V040-P1-02).
+		auditExp = audit.NewMisconfiguredExporter(fmt.Errorf("%w: typed-nil audit exporter passed to proxy.Options", audit.ErrAuditMisconfigured))
 	}
 	reqSigner := opts.Signer
-	if sr, ok := reqSigner.(*signing.SignerRegistry); ok && sr == nil {
-		reqSigner = nil
-	}
-	if reqSigner == nil {
+	if signing.IsNilSigner(reqSigner) {
 		reqSigner = signing.DefaultSigner()
 	}
 
@@ -237,6 +237,9 @@ func (s *Server) Engine() *policy.Engine {
 func (s *Server) ReloadValidated(engine *policy.Engine, store *secrets.Store) error {
 	if engine == nil {
 		return errors.New("proxy: reload engine is nil")
+	}
+	if engine.Config() != nil && engine.State() == nil && policy.ConfigRequiresStatefulBackend(engine.Config()) {
+		return errors.New("proxy: reload policy requires a non-nil StateBackend for enforced daily_limit or max_requests_per_minute rules")
 	}
 	var agentAuth *AgentAuthenticator
 	var svcTransports map[string]*http.Transport

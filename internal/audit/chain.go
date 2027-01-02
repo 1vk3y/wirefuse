@@ -63,6 +63,22 @@ type Event struct {
 	Hash                string `json:"hash"`
 }
 
+// CloneEvent returns a defensive copy of ev with independent copies of all
+// pointer fields (AmountMinor, LedgerAmountMinor) so downstream exporters,
+// callbacks, and callers cannot mutate shared audit payload state
+// (fixes V040-P1-03).
+func CloneEvent(ev Event) Event {
+	if ev.AmountMinor != nil {
+		v := *ev.AmountMinor
+		ev.AmountMinor = &v
+	}
+	if ev.LedgerAmountMinor != nil {
+		v := *ev.LedgerAmountMinor
+		ev.LedgerAmountMinor = &v
+	}
+	return ev
+}
+
 // ComputeHash deterministically hashes an Event with its Hash field zeroed.
 func ComputeHash(ev Event) (string, error) {
 	ev.Hash = ""
@@ -166,8 +182,9 @@ func verifyTrailingNewline(path string, size int64) error {
 // broken state after a prior persistence failure.
 func (l *ChainLogger) Record(ev Event) (Event, error) {
 	if l == nil {
-		return ev, nil
+		return CloneEvent(ev), nil
 	}
+	ev = CloneEvent(ev)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -211,7 +228,7 @@ func (l *ChainLogger) Record(ev Event) (Event, error) {
 			return Event{}, fmt.Errorf("audit: %w", l.brokenErr)
 		}
 	} else {
-		l.mem = append(l.mem, ev)
+		l.mem = append(l.mem, CloneEvent(ev))
 	}
 
 	l.lastSeq = ev.Seq
@@ -222,7 +239,7 @@ func (l *ChainLogger) Record(ev Event) (Event, error) {
 		}
 		l.migrationIDs[ev.RequestID] = struct{}{}
 	}
-	return ev, nil
+	return CloneEvent(ev), nil
 }
 
 // HasMigrationAudit reports whether a STATE_LEGACY_UNITS_MIGRATED audit event

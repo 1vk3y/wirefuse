@@ -529,6 +529,17 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 		if shadow {
 			allowed = e.shadow.checkAndRecordVelocity(velKey, svc.Rules.MaxRequestsPerMinute, e.now)
 		} else {
+			if e.state == nil {
+				return &EvalResult{
+					Decision:       DecisionDeny,
+					ReasonCode:     "STATE_PERSISTENCE_ERROR",
+					Message:        fmt.Sprintf("velocity enforcement for service %q requires a non-nil StateBackend (fail-closed)", svc.Name),
+					Service:        svc,
+					AgentID:        in.AgentID,
+					StateError:     true,
+					NormalizedPath: normPath,
+				}
+			}
 			var verr error
 			allowed, verr = e.state.CheckAndRecordVelocity(velKey, svc.Rules.MaxRequestsPerMinute)
 			if verr != nil {
@@ -794,6 +805,19 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 				})
 			}
 		} else {
+			if e.state == nil {
+				return withLedgerMeta(&EvalResult{
+					Decision:       DecisionDeny,
+					ReasonCode:     "STATE_PERSISTENCE_ERROR",
+					Message:        fmt.Sprintf("daily_limit enforcement for service %q requires a non-nil StateBackend (fail-closed)", svc.Name),
+					Service:        svc,
+					AgentID:        in.AgentID,
+					LedgerKey:      spendLedgerKey,
+					StateError:     true,
+					NormalizedPath: normPath,
+					Intent:         intent,
+				})
+			}
 			var ok bool
 			var serr error
 			reserveID, dailyAfter, ok, serr = e.state.ReserveDailySpendWithUnit(spendLedgerKey, in.RequestID, spendUnit, *effAmountMinor, *effDailyLimit)
@@ -838,6 +862,24 @@ func (e *Engine) EvaluateRequest(in EvalInput) *EvalResult {
 					AgentID:           in.AgentID,
 					LedgerKey:         spendLedgerKey,
 					LedgerAmountMinor: effAmountMinor,
+					NormalizedPath:    normPath,
+					Intent:            intent,
+				})
+			}
+			// Enforce StateBackend contract: positive-amount reservations MUST
+			// return a trackable non-empty reservation ID so the pipeline can
+			// durably mark DISPATCHING/COMMITTED/UNKNOWN or release on rejection
+			// (fixes V040-P1-05).
+			if *effAmountMinor > 0 && strings.TrimSpace(reserveID) == "" {
+				return withLedgerMeta(&EvalResult{
+					Decision:          DecisionDeny,
+					ReasonCode:        "STATE_PERSISTENCE_ERROR",
+					Message:           fmt.Sprintf("state backend returned empty reservation ID for positive spend %d on service %q (request_id=%s); upstream dispatch blocked for reconciliation", *effAmountMinor, svc.Name, in.RequestID),
+					Service:           svc,
+					AgentID:           in.AgentID,
+					LedgerKey:         spendLedgerKey,
+					LedgerAmountMinor: effAmountMinor,
+					StateError:        true,
 					NormalizedPath:    normPath,
 					Intent:            intent,
 				})

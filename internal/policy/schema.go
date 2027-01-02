@@ -80,6 +80,10 @@ type SignConfig struct {
 	SessionTokenSecret string `yaml:"session_token_secret,omitempty"`
 	Region             string `yaml:"region,omitempty"`
 	Service            string `yaml:"service,omitempty"`
+
+	// Optional extension parameters for custom registered sign.type handlers
+	// (disallowed on built-in "hmac" and "aws_sigv4" signers).
+	Params map[string]string `yaml:"params,omitempty"`
 }
 
 // ServiceRule defines matching, credential injection, semantic extraction, and
@@ -184,18 +188,43 @@ type GuardrailRules struct {
 	parsedFXRates map[string]FXRate // normalized in NormalizeAndValidate
 }
 
+// SignTypeValidator validates a custom services[].sign configuration for a
+// caller-registered sign.type (paired with a matching signing.SignerRegistry).
+// Returning a non-nil error rejects the policy fail-closed.
+type SignTypeValidator func(svcName string, cfg *SignConfig, declaredSecrets map[string]secrets.Spec, strict bool) error
+
+// ParseOptions configures optional extension validators during strict policy
+// parsing. Zero value enforces WireFuse's strict built-in allowlists only.
+type ParseOptions struct {
+	// CustomSignValidators enables explicit non-built-in services[].sign.type
+	// values (keyed case-insensitively) with mandatory schema validation.
+	CustomSignValidators map[string]SignTypeValidator
+}
+
 // LoadFile reads, parses strictly (rejecting unknown YAML fields and
 // multi-document streams), normalizes, and validates a WireFuse YAML policy file.
 func LoadFile(path string) (*Config, error) {
+	return LoadFileWithOptions(path, ParseOptions{})
+}
+
+// LoadFileWithOptions behaves like LoadFile while applying opts (such as
+// custom SignTypeValidators paired with a custom signing.SignerRegistry).
+func LoadFileWithOptions(path string, opts ParseOptions) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("policy: read %s: %w", path, err)
 	}
-	return Parse(raw)
+	return ParseWithOptions(raw, opts)
 }
 
 // Parse strictly decodes a single YAML document into a validated Config.
 func Parse(raw []byte) (*Config, error) {
+	return ParseWithOptions(raw, ParseOptions{})
+}
+
+// ParseWithOptions strictly decodes a single YAML document into a validated
+// Config using opts for any custom registered sign.type validators.
+func ParseWithOptions(raw []byte, opts ParseOptions) (*Config, error) {
 	var cfg Config
 	cfg.strictSecretRefs = true
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
@@ -210,7 +239,7 @@ func Parse(raw []byte) (*Config, error) {
 		}
 		return nil, fmt.Errorf("policy: trailing YAML document error: %w", err)
 	}
-	if err := cfg.NormalizeAndValidate(); err != nil {
+	if err := cfg.NormalizeAndValidateWithOptions(opts); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -232,6 +261,12 @@ func (c *Config) ApprovalTTLDuration() time.Duration {
 // static secret references, glob patterns, numeric threshold invariants, and
 // route conflicts.
 func (c *Config) NormalizeAndValidate() error {
+	return c.NormalizeAndValidateWithOptions(ParseOptions{})
+}
+
+// NormalizeAndValidateWithOptions behaves like NormalizeAndValidate while
+// permitting explicit custom sign.type validators provided in opts.
+func (c *Config) NormalizeAndValidateWithOptions(opts ParseOptions) error {
 	if c == nil {
 		return errors.New("policy: config is nil")
 	}
@@ -400,9 +435,9 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 		}
 
-		// Validate proxy-side dynamic request signing configuration (v0.3.0).
+		// Validate proxy-side dynamic request signing configuration (v0.3.0 / v0.4.0).
 		if svc.Sign != nil {
-			if err := validateServiceSign(svc, c.Secrets, c.strictSecretRefs); err != nil {
+			if err := validateServiceSign(svc, c.Secrets, c.strictSecretRefs, opts.CustomSignValidators); err != nil {
 				return err
 			}
 		}
@@ -692,6 +727,25 @@ func EnforcedLedgerSpecs(cfg *Config) map[string]ServiceLedgerSpec {
 	return specs
 }
 
+// ConfigRequiresStatefulBackend reports whether cfg declares any enforced
+// (non-shadow) service that requires a durable StateBackend for daily_limit or
+// max_requests_per_minute enforcement (fixes V040-P1-04).
+func ConfigRequiresStatefulBackend(cfg *Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for i := range cfg.Services {
+		svc := &cfg.Services[i]
+		if svc.IsShadow() {
+			continue
+		}
+		if svc.Rules.MaxRequestsPerMinute > 0 || svc.Rules.HasDailyLimit() {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckReloadLedgerCompatibility verifies in sorted O(K log K + E + S log S)
 // time (eliminating O(S * K) repeated ledger scans) that hot-reloading from
 // oldCfg to newCfg will not mix incompatible monetary accounting units,
@@ -704,6 +758,9 @@ func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state StateBackend) 
 	}
 	if isNilStateBackend(state) {
 		state = nil
+	}
+	if state == nil && ConfigRequiresStatefulBackend(newCfg) {
+		return errors.New("policy: state backend is required (got nil) for enforced daily_limit or max_requests_per_minute rules")
 	}
 	oldUnits := EnforcedServiceUnits(oldCfg)
 	newSpecs := EnforcedLedgerSpecs(newCfg)
@@ -966,7 +1023,7 @@ func ParseSignTemplateTokens(tmpl string) (map[string]bool, error) {
 	}
 }
 
-func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, strict bool) error {
+func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, strict bool, customValidators map[string]SignTypeValidator) error {
 	sc := svc.Sign
 	sc.Type = strings.ToLower(strings.TrimSpace(sc.Type))
 	checkSec := func(field, ref string) error {
@@ -981,6 +1038,9 @@ func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, str
 
 	switch sc.Type {
 	case "hmac":
+		if len(sc.Params) > 0 {
+			return fmt.Errorf("policy: service %q sign(type=hmac) cannot set custom params", svc.Name)
+		}
 		if sc.AccessKeySecret != "" || sc.SecretKeySecret != "" || sc.SessionTokenSecret != "" || sc.Region != "" || sc.Service != "" {
 			return fmt.Errorf("policy: service %q sign(type=hmac) cannot set aws_sigv4 fields", svc.Name)
 		}
@@ -1076,6 +1136,9 @@ func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, str
 			return fmt.Errorf("policy: service %q sign.payload_template references {{nonce}} without setting sign.nonce_header", svc.Name)
 		}
 	case "aws_sigv4":
+		if len(sc.Params) > 0 {
+			return fmt.Errorf("policy: service %q sign(type=aws_sigv4) cannot set custom params", svc.Name)
+		}
 		if sc.Secret != "" || sc.Algorithm != "" || sc.Encoding != "" || sc.Header != "" || sc.QueryParam != "" || sc.HeaderPrefix != "" || sc.TimestampHeader != "" || sc.TimestampQueryParam != "" || sc.TimestampFormat != "" || sc.NonceHeader != "" || sc.PayloadTemplate != "" {
 			return fmt.Errorf("policy: service %q sign(type=aws_sigv4) cannot set hmac-only fields", svc.Name)
 		}
@@ -1102,7 +1165,22 @@ func validateServiceSign(svc *ServiceRule, declared map[string]secrets.Spec, str
 			}
 		}
 	default:
-		return fmt.Errorf("policy: service %q sign.type must be 'hmac' or 'aws_sigv4', got %q", svc.Name, sc.Type)
+		if sc.Type == "" {
+			return fmt.Errorf("policy: service %q sign.type must be 'hmac' or 'aws_sigv4', got %q", svc.Name, sc.Type)
+		}
+		var validator SignTypeValidator
+		for k, fn := range customValidators {
+			if strings.ToLower(strings.TrimSpace(k)) == sc.Type {
+				validator = fn
+				break
+			}
+		}
+		if validator == nil {
+			return fmt.Errorf("policy: service %q sign.type must be 'hmac' or 'aws_sigv4', got %q", svc.Name, sc.Type)
+		}
+		if err := validator(svc.Name, sc, declared, strict); err != nil {
+			return fmt.Errorf("policy: service %q custom sign(type=%s): %w", svc.Name, sc.Type, err)
+		}
 	}
 	return nil
 }

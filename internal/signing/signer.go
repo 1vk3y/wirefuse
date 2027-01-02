@@ -12,6 +12,7 @@ import (
 	"hash"
 	"net/http"
 	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,7 +34,26 @@ type RequestSigner interface {
 // RequestSignerFunc adapts a plain signing function into a RequestSigner.
 type RequestSignerFunc func(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error)
 
+// IsNilSigner reports whether s is either an untyped nil interface or a
+// typed-nil RequestSigner implementation (e.g. RequestSignerFunc(nil),
+// (*SignerRegistry)(nil), or a nil custom pointer).
+func IsNilSigner(s RequestSigner) bool {
+	if s == nil {
+		return true
+	}
+	v := reflect.ValueOf(s)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Slice, reflect.Map, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func (f RequestSignerFunc) SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	if f == nil {
+		return nil, errors.New("signing: nil RequestSignerFunc")
+	}
 	return f(req, body, cfg, store, now)
 }
 
@@ -59,7 +79,8 @@ func NewRegistry() *SignerRegistry {
 	return r
 }
 
-// Register binds signType (case-insensitive) to signer.
+// Register binds signType (case-insensitive) to signer. Safe on zero-value
+// SignerRegistry instances; rejects untyped and typed-nil signers.
 func (r *SignerRegistry) Register(signType string, signer RequestSigner) error {
 	if r == nil {
 		return errors.New("signing: nil SignerRegistry")
@@ -68,10 +89,13 @@ func (r *SignerRegistry) Register(signType string, signer RequestSigner) error {
 	if key == "" {
 		return errors.New("signing: sign type cannot be empty")
 	}
-	if signer == nil {
+	if IsNilSigner(signer) {
 		return fmt.Errorf("signing: nil signer for type %q", key)
 	}
 	r.mu.Lock()
+	if r.signers == nil {
+		r.signers = make(map[string]RequestSigner)
+	}
 	r.signers[key] = signer
 	r.mu.Unlock()
 	return nil
@@ -80,6 +104,9 @@ func (r *SignerRegistry) Register(signType string, signer RequestSigner) error {
 // SignRequest validates common fail-closed preconditions and delegates to the
 // registered signer matching cfg.Type.
 func (r *SignerRegistry) SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	if r == nil {
+		return nil, errors.New("signing: nil SignerRegistry")
+	}
 	if cfg == nil {
 		return nil, nil
 	}
@@ -98,7 +125,7 @@ func (r *SignerRegistry) SignRequest(req *http.Request, body []byte, cfg *policy
 	r.mu.RLock()
 	signer := r.signers[key]
 	r.mu.RUnlock()
-	if signer == nil {
+	if IsNilSigner(signer) {
 		return nil, fmt.Errorf("signing: unsupported sign.type %q", cfg.Type)
 	}
 	return signer.SignRequest(req, body, cfg, store, now)
