@@ -155,6 +155,12 @@ export NODE_EXTRA_CA_CERTS="$(pwd)/.wirefuse/ca/ca.crt"
 - **代理侧动态请求签名（`services[].sign`）**：纯 Go 标准库实现通用 **HMAC**（`sha256`/`sha512`、`hex`/`base64`、Header 或交易所风格尾置 Query 参数、自动时间戳/Nonce、明确区分解码路径 `{{path}}` 与线上编码 `{{escaped_path}}`/`{{request_uri}}`/`{{path_and_query}}`、单遍防递归模板）与 **AWS SigV4（`AWS4-HMAC-SHA256`）**，严格在规范化正文与人工审批放行后、发包前一刻动态签名，Agent 进程零接触签名私钥。AWS SigV4 仅剥离并重建代理拥有的鉴权/时间头（`Authorization`、`X-Amz-Date`、`X-Amz-Content-Sha256`、`X-Amz-Security-Token`），保留业务级 `X-Amz-*` 元数据头（如 `X-Amz-Meta-*`、`X-Amz-Acl`、`X-Amz-Target`、`X-Amz-Storage-Class`）并纳入签名。
 - **多币种风控与 GraphQL 严格校验**：动态提取 `extract.currency` 并配置数值金额规则时，必须显式声明单一 `allowed_currencies`、分币种独立限额 `currency_limits` 或 `base_currency + fx_rates_to_base` 之一（默认 Fail-Closed；从 `v0.1.x`/`v0.2.x` 升级含动态币种的存量活跃账本时，请核实历史币种一致性或等待 24h 窗口自然排空，切勿将已混合的余额直接补标为单一币种）；支持基于 `math/big` 向上取整的纯整数静态汇率换算 `fx_rates_to_base`（零 `float64`、支持热更新汇率且汇率变动需重新人工确认，全量审批/拒绝/终态审计事件均记录当时快照的 `ledger_amount_minor` / `ledger_currency` / `fx_rate`，其中拒绝/审批事件表示拟计账基准币风险敞口，成功终态表示实际入账金额）；`extract.format: graphql` 在受检资金变更上强制要求根字段白名单（`graphql_root_fields`）与 Schema 参数绑定路径（`args.<arg_path>`），支持操作名白名单（`graphql_operations`）与只读禁写（`graphql_deny_mutations`），并 Fail-Closed 拦截伪造 `operationName`、批量数组、别名多字段批量变更、根 Fragment 展开、未绑定/诱饵/历史角色变量、重复参数名以及内联字面量/变量默认值走私。详见 [`examples/policies/multi-agent-gateway.yaml`](examples/policies/multi-agent-gateway.yaml) 与 [`examples/policies/aws-sigv4-and-hmac.yaml`](examples/policies/aws-sigv4-and-hmac.yaml)。
 
+### 7. 高吞吐追加式 WAL 账本、核心扩展接口与 Windows DACL 加固（`v0.4.0`）
+
+- **追加式 WAL 账本与原子压缩**：`StateStore` 升级为带 CRC32 校验与单调 `epoch`/`seq` 栅栏的追加式日志 `<state>.wal`（单次变更 `O(1)` 追加 + `fsync`，默认每 `512` 次变更或 `256 KiB` 自动执行单次原子快照压缩并删除旧 WAL，优雅停机亦自动压缩），完整保留原有崩溃恢复语义（丢弃孤立 `RESERVED`、将 `DISPATCHING` 保守提升为 `UNKNOWN`）并无缝兼容 `v0.1.x`–`v0.3.x` 存量 `state.json`。
+- **4 大核心可插拔 Go 扩展接口（零新增外部依赖）**：运行时管道已原生面向接口解耦，包括 `policy.StateBackend`、`hitl.ApprovalChannel`（及 `RunnableApprovalChannel` / `ReadyApprovalChannel`）、`signing.RequestSigner`（含 `SignerRegistry`）与 `audit.AuditExporter`（含主从扇出 `MultiExporter`）。
+- **Windows 原生 Win32 DACL 权限校验**：纯 Go 标准库调用 `advapi32.dll`（`CGO_ENABLED=0`）校验 `secrets.from_file`、上游 mTLS `client_key_file` 与 `ca.key` 的 NTFS 安全描述符，严格拒绝 `NULL` DACL、非信任所有者及面向 `Everyone`/`BUILTIN\Users`/`Authenticated Users`/其他非管理员用户的授权 ACE，并在 Windows 生成 Root CA 私钥时自动施加受保护的所有者/SYSTEM/Administrators 专用 DACL。
+
 ---
 
 ## 开箱策略模板、真实接入指南与生产防绕过部署

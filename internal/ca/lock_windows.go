@@ -8,6 +8,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"github.com/1vk3y/wirefuse/internal/secrets"
 )
 
 const (
@@ -53,10 +55,11 @@ func isReadOnlyLockErr(err error) bool {
 }
 
 func checkPrivateKeyPermissions(keyPath string, info os.FileInfo) error {
-	// Windows maps non-readonly files to 0666; verify it is a regular file and
-	// rely on Windows NTFS ACLs for user-scoped key protection.
 	if info.IsDir() {
 		return fmt.Errorf("ca: private key %s is a directory", keyPath)
+	}
+	if err := secrets.CheckPrivateFilePermissions("ca.key", keyPath); err != nil {
+		return fmt.Errorf("ca: private key %s failed Windows DACL check: %w", keyPath, err)
 	}
 	return nil
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/1vk3y/wirefuse/internal/metrics"
 	"github.com/1vk3y/wirefuse/internal/policy"
 	"github.com/1vk3y/wirefuse/internal/secrets"
+	"github.com/1vk3y/wirefuse/internal/signing"
 )
 
 const (
@@ -36,7 +37,8 @@ type Options struct {
 	AgentAuth            *AgentAuthenticator        // optional pre-validated multi-agent Proxy-Authorization authenticator
 	ServiceTransports    map[string]*http.Transport // optional pre-validated per-service upstream mTLS transports
 	Gate                 *hitl.Gate
-	Audit                *audit.ChainLogger
+	Audit                audit.AuditExporter   // optional audit exporter (typically *audit.ChainLogger)
+	Signer               signing.RequestSigner // optional dynamic request signer (defaults to signing.DefaultSigner())
 	Metrics              *metrics.Registry
 	Logger               *slog.Logger
 	AllowPrivateUpstream bool
@@ -81,7 +83,8 @@ type Server struct {
 	retiredMu            sync.Mutex
 	retiredRuntimes      map[*runtimeState]struct{}
 	gate                 *hitl.Gate
-	audit                *audit.ChainLogger
+	audit                audit.AuditExporter
+	signer               signing.RequestSigner
 	metrics              *metrics.Registry
 	logger               *slog.Logger
 	upstream             http.RoundTripper
@@ -146,11 +149,24 @@ func New(addr string, opts Options) *Server {
 		svcTransports, mtlsErr = BuildServiceTransports(opts.Engine.Config(), opts.UpstreamTLSConfig, opts.AllowPrivateUpstream)
 	}
 
+	auditExp := opts.Audit
+	if cl, ok := auditExp.(*audit.ChainLogger); ok && cl == nil {
+		auditExp = nil
+	}
+	reqSigner := opts.Signer
+	if sr, ok := reqSigner.(*signing.SignerRegistry); ok && sr == nil {
+		reqSigner = nil
+	}
+	if reqSigner == nil {
+		reqSigner = signing.DefaultSigner()
+	}
+
 	s := &Server{
 		ca:                   opts.CA,
 		retiredRuntimes:      make(map[*runtimeState]struct{}),
 		gate:                 opts.Gate,
-		audit:                opts.Audit,
+		audit:                auditExp,
+		signer:               reqSigner,
 		metrics:              opts.Metrics,
 		logger:               logger,
 		upstream:             rt,

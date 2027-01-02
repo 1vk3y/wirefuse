@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/1vk3y/wirefuse/internal/secrets"
 )
 
 const (
@@ -138,6 +140,12 @@ func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
 	if err := tmp.Chmod(perm); err != nil {
 		cleanup()
 		return err
+	}
+	if perm&0o077 == 0 {
+		if err := secrets.RestrictPrivateFilePermissions(tmpPath); err != nil {
+			cleanup()
+			return err
+		}
 	}
 	if _, err := tmp.Write(data); err != nil {
 		cleanup()

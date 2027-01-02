@@ -312,6 +312,12 @@ func (b *TelegramBot) enqueueCardUpdate(tk Ticket) {
 	}
 }
 
+// Name identifies this ApprovalChannel implementation.
+func (b *TelegramBot) Name() string { return "telegram" }
+
+// HasEventLoop reports that TelegramBot runs a long-polling inbound loop.
+func (b *TelegramBot) HasEventLoop() bool { return true }
+
 // Ready returns a channel closed once startup initialization (including
 // DrainOldUpdatesOnStart when enabled) has succeeded.
 func (b *TelegramBot) Ready() <-chan struct{} {

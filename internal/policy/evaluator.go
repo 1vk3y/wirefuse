@@ -352,20 +352,24 @@ func (st *shadowTracker) checkAndRecordSpend(ledgerKey string, amountMinor, dail
 // Engine evaluates incoming HTTP requests against a validated Config + StateStore.
 type Engine struct {
 	cfg    *Config
-	state  *StateStore
+	state  StateBackend
 	shadow *shadowTracker
 	now    func() time.Time
 }
 
-// NewEngine constructs a policy Engine.
-func NewEngine(cfg *Config, state *StateStore) *Engine {
+// NewEngine constructs a policy Engine backed by state (typically *StateStore,
+// or any custom StateBackend implementation).
+func NewEngine(cfg *Config, state StateBackend) *Engine {
 	return NewEngineWithCarryover(cfg, state, nil)
 }
 
 // NewEngineWithCarryover constructs a policy Engine for hot-reload, carrying
 // over in-memory shadow windows for shadow services whose name and accounting
 // unit remain compatible while dropping windows for removed or changed services.
-func NewEngineWithCarryover(cfg *Config, state *StateStore, prev *Engine) *Engine {
+func NewEngineWithCarryover(cfg *Config, state StateBackend, prev *Engine) *Engine {
+	if isNilStateBackend(state) {
+		state = nil
+	}
 	nowFn := time.Now
 	if prev != nil && prev.now != nil {
 		nowFn = prev.now
@@ -394,8 +398,8 @@ func (e *Engine) ShadowWindowStats(service string) (reqLen, reqCap, spendLen, sp
 // Config returns the underlying policy Config.
 func (e *Engine) Config() *Config { return e.cfg }
 
-// State returns the underlying rolling velocity/spend StateStore.
-func (e *Engine) State() *StateStore { return e.state }
+// State returns the underlying rolling velocity/spend StateBackend.
+func (e *Engine) State() StateBackend { return e.state }
 
 // Evaluate is a convenience wrapper assuming HTTPS (UseTLS: true).
 func (e *Engine) Evaluate(method, host string, port int, reqPath, rawQuery string, body []byte) *EvalResult {

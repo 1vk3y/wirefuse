@@ -698,9 +698,12 @@ func EnforcedLedgerSpecs(cfg *Config) map[string]ServiceLedgerSpec {
 // silently switch between single-currency and per-currency ledger schemas, or
 // silently orphan active spend/velocity buckets across anonymous <-> multi-agent
 // transitions (V030-P0-01, V030-P1-02, V030-P2-10).
-func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state *StateStore) error {
+func CheckReloadLedgerCompatibility(oldCfg, newCfg *Config, state StateBackend) error {
 	if newCfg == nil {
 		return errors.New("policy: new config is nil")
+	}
+	if isNilStateBackend(state) {
+		state = nil
 	}
 	oldUnits := EnforcedServiceUnits(oldCfg)
 	newSpecs := EnforcedLedgerSpecs(newCfg)

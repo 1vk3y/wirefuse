@@ -490,11 +490,10 @@ func TestBrokenLedgerHaltsAllSensitiveServicesIncludingWithoutDailyLimit(t *test
 		t.Fatalf("MarkDispatched: %v", err)
 	}
 
-	// Simulate cross-platform real filesystem failure during MarkCommitted by
-	// replacing state.json with a non-empty directory so os.Rename fails on Unix & Windows (RC-P2-06).
-	if err := os.Remove(statePath); err != nil {
-		t.Fatalf("remove state.json: %v", err)
-	}
+	// Force checkpoint compaction on next write and replace state.json with a
+	// non-empty directory so os.Rename fails with a real OS error on Unix & Windows (RC-P2-06).
+	st.SetCompactionThresholds(1, 0)
+	_ = os.Remove(statePath)
 	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700); err != nil {
 		t.Fatalf("mkdir blocker: %v", err)
 	}
@@ -630,6 +629,10 @@ func TestAllSixLedgerPathsLockBrokenStateOnPersistenceFailure(t *testing.T) {
 				t.Fatalf("OpenState: %v", err)
 			}
 			defer func() { _ = st.Close() }()
+			// Compact on each op so breaking state.json triggers a real OS rename error
+			// on both Unix and Windows across all 6 ledger paths (pure WAL append
+			// failures are tested separately in wal_test.go).
+			st.SetCompactionThresholds(1, 0)
 
 			if err := tc.run(t, st, statePath); err == nil {
 				t.Fatalf("expected persistence error on %s", tc.name)

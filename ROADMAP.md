@@ -43,26 +43,27 @@ Every open-source release preserves four core guarantees:
 - **Zero-Downtime Policy Hot Reload**: Lock-free `atomic.Pointer` runtime swap via `SIGHUP` (Unix), `POST /v1/policy/reload` (Bearer-authenticated Admin API), and `wirefuse policy reload` CLI. Full YAML, secret, and audit validation runs before swap; any failure keeps the previous policy untouched.
 - **Zero-Dependency Observability**: Pure-stdlib Prometheus `GET /metrics` (`wirefuse_requests_total`, `wirefuse_shadow_would_total`, `wirefuse_secrets_redacted_total`, `wirefuse_approval_wait_seconds`, `wirefuse_daily_spend_minor`, `wirefuse_daily_limit_minor`, `wirefuse_ledger_broken`, `wirefuse_audit_broken`, `wirefuse_policy_reloads_total`) plus Kubernetes `GET /healthz` and fail-closed `GET /readyz` probes.
 
-### `v0.3.0` — Multi-Agent Gateway & Signed Financial APIs
+### `v0.3.0` — Multi-Agent Gateway & Signed Financial APIs (Shipped)
 
 *Focus: graduating from single-agent protection to an organization-wide multi-agent gateway and unlocking signed/mTLS financial & cloud APIs.*
 
-- **Multi-Agent Principal Isolation**: Standard HTTP `Proxy-Authorization` authentication assigning `agent_id` identities, enabling `(agent_id, service)` scoped policies, independent rolling 24h spend caps, and per-agent attribution across audit logs and approval cards.
-- **Upstream mTLS Client Certificates**: Per-service client certificate/key injection (`from_file` with strict permissions) while keeping private keys inaccessible to agents.
+- **Multi-Agent Principal Isolation**: Standard HTTP `Proxy-Authorization` authentication assigning `agent_id` identities, enabling `(agent_id, service)` scoped policies, independent rolling 24h spend caps, and per-agent attribution across audit logs, approval cards, and `/metrics`.
+- **Upstream mTLS Client Certificates**: Per-service client certificate/key injection (`from_file` with strict permissions) while keeping private keys inaccessible to agents, with zero-downtime cert rotation and reference-counted idle pool draining.
 - **Proxy-Side Dynamic Request Signing**: Configurable generic **HMAC** and **AWS SigV4** signing computed strictly over the validated canonicalized request right before dispatch (unlocking crypto exchanges, payment gateways, and cloud control-plane APIs without exposing signing keys).
-- **Payload & Currency Enhancements**: Multi-currency guardrails (per-currency caps or explicit static FX reference rates) and GraphQL operation + `variables` field extraction.
+- **Payload & Currency Enhancements**: Multi-currency guardrails (single fixed currency, per-currency caps, or exact `math/big` ceiling-rounded FX reference rates with full audit snapshots & rate-change HITL re-confirmation) and schema-bound GraphQL mutation inspection (`graphql_root_fields` + `args.<arg_path>`).
 
 ### `v0.4.0` — High-Throughput Storage & Extension Architecture
 
 *Focus: removing single-file snapshot throughput limits and formalizing clean Go extension interfaces.*
 
-- **Append-Only WAL Ledger + Compaction**: Upgrade local `StateStore` from full-snapshot JSON rewrites under a global lock to append-only WAL + periodic compaction while preserving identical crash recovery (`RESERVED` discard, `DISPATCHING -> UNKNOWN`) and fail-closed invariants.
+- **Append-Only WAL Ledger + Compaction**: Upgrade local `StateStore` from full-snapshot JSON rewrites under a global lock to CRC32-verified append-only WAL (`<state>.wal`) + automatic/explicit atomic epoch-fenced compaction while preserving identical crash recovery (`RESERVED` discard, `DISPATCHING -> UNKNOWN`) and fail-closed invariants.
 - **Clean Core Extension Interfaces**: Stabilize pluggable Go interfaces inside the Apache-2.0 core without adding external dependencies:
-  - `StateBackend` (default: local WAL file lock)
-  - `ApprovalChannel` (default: Slack, Telegram, Web `/ui`, Webhook, CLI)
-  - `RequestSigner` (default: placeholder injection, generic HMAC/SigV4, upstream mTLS)
-  - `AuditExporter` (default: local SHA-256 JSONL hash chain)
-- **Windows Hardening**: Native Win32 DACL permission verification for secret and key files on multi-user Windows hosts.
+  - `policy.StateBackend` (default: local WAL file-locked `*StateStore`)
+  - `hitl.ApprovalChannel` / `RunnableApprovalChannel` / `ReadyApprovalChannel` (default: Slack, Telegram)
+  - `signing.RequestSigner` & `SignerRegistry` (default: generic HMAC, AWS SigV4)
+  - `audit.AuditExporter` & `MultiExporter` (default: local SHA-256 JSONL hash chain)
+- **Windows Hardening**: Native Win32 DACL permission verification (`advapi32.dll`, pure stdlib, zero CGO) enforcing owner/SYSTEM/Administrators-only NTFS ACLs on secret files, mTLS client keys, and Root CA keys on multi-user Windows hosts.
+- **Ticket Snapshot Isolation**: Deep-copy exported `hitl.Ticket` snapshots across `Authorize`, `Peek`, `Get`, `ListPending`, `Approve`/`Deny`, audit sinks, and decision listeners.
 
 ### `v1.0.0` — Stable Contracts & Open-Core Ecosystem
 

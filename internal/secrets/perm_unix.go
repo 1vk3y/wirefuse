@@ -16,3 +16,10 @@ func checkSecretFilePermissions(name, path string, info os.FileInfo) error {
 	}
 	return nil
 }
+
+// RestrictPrivateFilePermissions enforces strict owner-only permissions on
+// path (mode 0600 on Unix; protected owner/SYSTEM/Administrators NTFS DACL on
+// Windows).
+func RestrictPrivateFilePermissions(path string) error {
+	return os.Chmod(path, 0o600)
+}

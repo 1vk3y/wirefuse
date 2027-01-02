@@ -275,6 +275,16 @@ Verify the SHA-256 audit log offline at any time:
   - `extract.format: graphql` with pure-stdlib operation allowlists (`graphql_operations`), mandatory root-field allowlists (`graphql_root_fields`) and schema-bound argument extraction (`args.<arg_path>`) on financially-inspected mutations, read-only mutation blocking (`graphql_deny_mutations`), and fail-closed defenses against spoofed `operationName`, JSON batch arrays, aliased multi-field batch mutations, root fragment spreads, unbound/decoy/historical-role variables, duplicate argument keys, and inline-literal / variable-default smuggling.
   - See [`examples/policies/multi-agent-gateway.yaml`](examples/policies/multi-agent-gateway.yaml) and [`examples/policies/aws-sigv4-and-hmac.yaml`](examples/policies/aws-sigv4-and-hmac.yaml).
 
+### 8. High-Throughput WAL Storage, Core Extension Interfaces & Windows DACL Hardening (`v0.4.0`)
+
+- **Append-Only WAL Ledger + Atomic Compaction**: `StateStore` appends CRC32-verified, epoch- and sequence-fenced mutation records to `<state>.wal` (`O(1)` append + fsync per operation) and atomically compacts to `state.json` on configurable thresholds (default `512` ops / `256 KiB`) and clean shutdown, while preserving 100% crash recovery (`RESERVED` discarded, `DISPATCHING -> UNKNOWN`) and seamless backward compatibility with existing `v0.1.x`–`v0.3.x` `state.json` files.
+- **Pluggable Core Extension Interfaces (Pure Go Stdlib)**: WireFuse's runtime pipeline cleanly separates four extension contracts with zero new dependencies:
+  - `policy.StateBackend` (default: local WAL-backed `*policy.StateStore`)
+  - `hitl.ApprovalChannel` / `RunnableApprovalChannel` / `ReadyApprovalChannel` (default: `*hitl.SlackBot`, `*hitl.TelegramBot`)
+  - `signing.RequestSigner` & `*signing.SignerRegistry` (default: built-in `"hmac"` & `"aws_sigv4"`)
+  - `audit.AuditExporter` & `*audit.MultiExporter` (default: local SHA-256 JSONL `*audit.ChainLogger`)
+- **Windows Native Win32 DACL Verification**: Pure-stdlib `advapi32.dll` NTFS security-descriptor validation (`CGO_ENABLED=0`) rejects `NULL` DACLs, untrusted owners, and broad `ACCESS_ALLOWED` ACEs (`Everyone`, `BUILTIN\Users`, `Authenticated Users`, or other non-admin users) for `secrets.from_file`, upstream mTLS `client_key_file`, and `ca.key`, and applies protected owner/SYSTEM/Administrators DACLs when minting Root CA keys on Windows.
+
 ---
 
 ## Policy Configuration Example
@@ -349,8 +359,8 @@ services:
 
 We prefer being upfront about what this release is and isn't:
 
-- **Single-node durable ledger**: `state.json` enforces an exclusive single-writer file lock and crash recovery (`RESERVED` discarded, in-flight `DISPATCHING` conservatively promoted to `UNKNOWN`), suitable for single-instance sidecars/gateways. High-availability multi-replica clusters sharing a unified rolling 24h cap (Redis/PostgreSQL backend) are not yet implemented.
-- **Platform maturity**: Linux, macOS, and Windows are tested in GitHub Actions CI (`CGO_ENABLED=0` across all three OSes; `go test -race -shuffle=on` on Linux and macOS). Windows uses native zero-share `CreateFile` file-handle locks for the single-writer ledger and Root CA initialization (Windows ACL hardening beyond single-user environments is still evolving).
+- **Single-node durable WAL ledger**: `state.json` + `state.json.wal` enforce an exclusive single-writer file lock, CRC32-verified append-only WAL writes with atomic epoch-fenced compaction, and crash recovery (`RESERVED` discarded, in-flight `DISPATCHING` conservatively promoted to `UNKNOWN`), suitable for single-instance sidecars/gateways. Distributed multi-replica HA clusters (Redis/PostgreSQL) can plug in via `policy.StateBackend`.
+- **Platform maturity**: Linux, macOS, and Windows are tested in GitHub Actions CI (`CGO_ENABLED=0` across all three OSes; `go test -race -shuffle=on` on Linux and macOS). Windows uses native zero-share `CreateFile` file-handle locks for the single-writer ledger and Root CA initialization, plus pure-stdlib Win32 `advapi32.dll` NTFS DACL verification enforcing owner/SYSTEM/Administrators-only access on secret and private key files.
 - **HTTP/1.1 inside MITM tunnels**: WireFuse negotiates `http/1.1` ALPN inside intercepted `CONNECT` tunnels and disables upstream auto-compression to guarantee deterministic body inspection and redaction.
 - **Open-Core model**: The entire transparent proxy, zero-secret vault/redactor, financial policy engine, single-use HITL gate, self-hosted Slack/Telegram/Web/Webhook/CLI approval channels, SHA-256 audit chain, plus planned OSS Shadow mode, hot reload, Prometheus `/metrics`, multi-agent isolation, generic HMAC/SigV4, and upstream mTLS stay permanently **Apache-2.0 open source** (see [`ROADMAP.md`](ROADMAP.md)). Future commercial enterprise extensions focus on organization-level governance: M-of-N multi-approver quorum workflows, SSO/OIDC RBAC, Feishu/WeCom/DingTalk enterprise multi-sign cards, China bank SM2 / proprietary banking signing & HSM/KMS custody, shared HA cluster ledgers (Redis/PostgreSQL), and SIEM/WORM compliance export.
 - **Security & Threat Model**: See [`docs/threat-model.md`](docs/threat-model.md) for trust boundaries, threat mitigations, and explicit non-goals, and [`SECURITY.md`](SECURITY.md) for private vulnerability reporting.

@@ -131,8 +131,9 @@ func TestTerminalLedgerPersistFailureDoesNotReturn200(t *testing.T) {
 	epCA, _ := ca.NewEphemeral()
 
 	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-		// Replace state.json with a non-empty directory AFTER DISPATCHING was persisted
-		// so MarkCommitted fails with a real OS rename error on Unix AND Windows (RC-P2-06).
+		// Force checkpoint compaction on MarkCommitted and replace state.json with a
+		// non-empty directory so MarkCommitted fails with a real OS rename error on Unix & Windows (RC-P2-06).
+		st.SetCompactionThresholds(1, 0)
 		_ = os.Remove(statePath)
 		_ = os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700)
 		return &http.Response{
@@ -509,11 +510,13 @@ func TestFirstReserveAndVelocityPersistFailureBlocksSubsequentNoLimitService(t *
 				},
 			}
 
-			// Break state.json target before first write.
-			_ = os.Remove(statePath)
-			if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700); err != nil {
-				t.Fatalf("mkdir blocker: %v", err)
+			// Break state.json.wal target before first write so WAL open fails with a real OS error.
+			walPath := statePath + ".wal"
+			_ = os.Remove(walPath)
+			if err := os.MkdirAll(filepath.Join(walPath, "blocker"), 0o700); err != nil {
+				t.Fatalf("mkdir wal blocker: %v", err)
 			}
+			defer func() { _ = os.RemoveAll(walPath) }()
 			resp1, err := client.Post(tc.firstURL, "application/json", strings.NewReader(`{"to":"vendor_ok","amount":10}`))
 			if err != nil {
 				t.Fatalf("first post: %v", err)
@@ -527,7 +530,7 @@ func TestFirstReserveAndVelocityPersistFailureBlocksSubsequentNoLimitService(t *
 			}
 
 			// Restore filesystem -> subsequent single-limit-only service MUST STILL be blocked with 0 upstream calls!
-			_ = os.RemoveAll(statePath)
+			_ = os.RemoveAll(walPath)
 			resp2, err := client.Post("https://api.bank.test/v1/single", "application/json", strings.NewReader(`{"to":"vendor_ok","amount":10}`))
 			if err != nil {
 				t.Fatalf("second post: %v", err)
@@ -592,7 +595,8 @@ func TestManualDenialWithReleaseSpendFailureReturns503AndPreservesReason(t *test
 	var gate *hitl.Gate
 	gate = hitl.NewGate(time.Minute, "hold", hitl.NotifierFunc(func(_ context.Context, tk hitl.Ticket) error {
 		go func() {
-			// Break state.json BEFORE operator denies so ReleaseSpend fails on disk!
+			// Force compaction on ReleaseSpend and break state.json BEFORE operator denies!
+			st.SetCompactionThresholds(1, 0)
 			_ = os.Remove(statePath)
 			_ = os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700)
 			_, _ = gate.Deny(tk.ID, "rejected by cfo")

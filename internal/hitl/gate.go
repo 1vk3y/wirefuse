@@ -107,6 +107,26 @@ type Ticket struct {
 	cancelRequested bool
 }
 
+func (t *Ticket) snapshotLocked() Ticket {
+	if t == nil {
+		return Ticket{}
+	}
+	return cloneTicketSnapshot(*t)
+}
+
+func cloneTicketSnapshot(t Ticket) Ticket {
+	t.AmountMinor = cloneInt64Ptr(t.AmountMinor)
+	t.LedgerAmountMinor = cloneInt64Ptr(t.LedgerAmountMinor)
+	t.DecidedAt = cloneTimePtr(t.DecidedAt)
+	t.ApprovedAt = cloneTimePtr(t.ApprovedAt)
+	t.ConsumedAt = cloneTimePtr(t.ConsumedAt)
+	t.primaryCtx = nil
+	t.done = nil
+	t.decideDone = nil
+	t.holdWaiters = nil
+	return t
+}
+
 func (t *Ticket) addHoldWaiterLocked(ctx context.Context, primary bool) uint64 {
 	t.nextWaiterID++
 	id := t.nextWaiterID
@@ -225,14 +245,14 @@ func (m *MultiNotifier) Notify(ctx context.Context, ticket Ticket) error {
 			continue
 		}
 		wg.Add(1)
-		go func(target Notifier) {
+		go func(target Notifier, snap Ticket) {
 			defer wg.Done()
-			if err := target.Notify(ctx, ticket); err != nil {
+			if err := target.Notify(ctx, snap); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
 			}
-		}(n)
+		}(n, cloneTicketSnapshot(ticket))
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -483,9 +503,8 @@ func (g *Gate) Close() {
 		for _, t := range g.byID {
 			if t.Status == StatusPending && !t.creating && !t.deciding {
 				if g.transitionPendingLocked(t, StatusCancelled, "gate shutting down", now) {
-					cp := *t
-					audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
-					decided = append(decided, cp)
+					audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: t.snapshotLocked()})
+					decided = append(decided, t.snapshotLocked())
 				}
 			}
 		}
@@ -573,9 +592,9 @@ func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, waiterID uint64, n
 				ts := now
 				t.DecidedAt = &ts
 				t.Version++
-				cp := *t
-				ae := auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp}
-				return ErrGateClosed, &ae, &cp
+				ae := auditEmission{eventType: "APPROVAL_CANCELLED", ticket: t.snapshotLocked()}
+				dec := t.snapshotLocked()
+				return ErrGateClosed, &ae, &dec
 			}
 			return ErrGateClosed, nil, nil
 		}
@@ -584,9 +603,9 @@ func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, waiterID uint64, n
 			ts := now
 			t.DecidedAt = &ts
 			t.Version++
-			cp := *t
-			ae := auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp}
-			return ErrGrantExpired, &ae, &cp
+			ae := auditEmission{eventType: "APPROVAL_EXPIRED", ticket: t.snapshotLocked()}
+			dec := t.snapshotLocked()
+			return ErrGrantExpired, &ae, &dec
 		}
 		if t.mode == "hold" {
 			if t.isHoldCancelledLocked() {
@@ -595,12 +614,12 @@ func (g *Gate) consumeApprovedLocked(t *Ticket, reqID string, waiterID uint64, n
 				ts := now
 				t.DecidedAt = &ts
 				t.Version++
-				cp := *t
-				ae := auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp}
+				ae := auditEmission{eventType: "APPROVAL_CANCELLED", ticket: t.snapshotLocked()}
+				dec := t.snapshotLocked()
 				if waiterID != 0 {
-					return context.Canceled, &ae, &cp
+					return context.Canceled, &ae, &dec
 				}
-				return ErrGrantExpired, &ae, &cp
+				return ErrGrantExpired, &ae, &dec
 			}
 			// Hold-mode grants belong strictly to their registered waiting hold callers;
 			// an external caller arriving after approval (even with explicit ApprovalID)
@@ -658,7 +677,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				return Outcome{Err: ErrTicketNotFound}
 			}
 			if t.IntentHash != req.IntentHash {
-				cp := *t
+				cp := t.snapshotLocked()
 				g.mu.Unlock()
 				emitAudits(sink, expiredAudits)
 				notifyListeners(listeners, expiredTickets)
@@ -666,7 +685,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			}
 			if t.Status == StatusPending {
 				if t.mode == "async" {
-					cp := *t
+					cp := t.snapshotLocked()
 					g.mu.Unlock()
 					emitAudits(sink, expiredAudits)
 					notifyListeners(listeners, expiredTickets)
@@ -687,7 +706,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			if expT != nil {
 				expiredTickets = append(expiredTickets, *expT)
 			}
-			cp := *t
+			cp := t.snapshotLocked()
 			g.mu.Unlock()
 			emitAudits(sink, expiredAudits)
 			notifyListeners(listeners, expiredTickets)
@@ -713,7 +732,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 					expiredTickets = append(expiredTickets, *expT)
 				}
 				if err == nil {
-					cp := *t
+					cp := t.snapshotLocked()
 					g.mu.Unlock()
 					emitAudits(sink, expiredAudits)
 					notifyListeners(listeners, expiredTickets)
@@ -749,7 +768,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		for _, t := range g.byIntent[req.IntentHash] {
 			if !t.creating && t.Status == StatusPending {
 				if t.mode == "async" {
-					cp := *t
+					cp := t.snapshotLocked()
 					g.mu.Unlock()
 					emitAudits(sink, expiredAudits)
 					notifyListeners(listeners, expiredTickets)
@@ -822,7 +841,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		g.inflightCreate[req.IntentHash] = ic
 		g.byID[ticket.ID] = ticket
 		g.byIntent[ticket.IntentHash] = append(g.byIntent[ticket.IntentHash], ticket)
-		snapshot := *ticket
+		snapshot := ticket.snapshotLocked()
 		g.mu.Unlock()
 
 		emitAudits(sink, expiredAudits)
@@ -862,7 +881,8 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				retErr = ctx.Err()
 			}
 			g.transitionPendingLocked(ticket, StatusCancelled, reason, g.now().UTC())
-			cp := *ticket
+			auditSnap := ticket.snapshotLocked()
+			cp := ticket.snapshotLocked()
 			ic.err = retErr
 			if g.inflightCreate[req.IntentHash] == ic {
 				delete(g.inflightCreate, req.IntentHash)
@@ -870,7 +890,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			close(ic.done)
 			g.mu.Unlock()
 			if sink != nil {
-				_ = sink("APPROVAL_CANCELLED", cp)
+				_ = sink("APPROVAL_CANCELLED", auditSnap)
 			}
 			return Outcome{Ticket: cp, Err: retErr}
 		}
@@ -880,7 +900,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 		}
 		close(ic.done)
 
-		snapshot = *ticket
+		snapshot = ticket.snapshotLocked()
 		notifier := g.notifier
 		notifyCh := g.notifyCh
 		notifyStop := g.notifyStop
@@ -906,7 +926,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 				return Outcome{Err: ErrGrantExpired}
 			}
 			if cur.Status == StatusPending {
-				latest := *cur
+				latest := cur.snapshotLocked()
 				g.mu.Unlock()
 				emitAudits(sink, moreExpired)
 				notifyListeners(listeners, moreExpTickets)
@@ -919,7 +939,7 @@ func (g *Gate) Authorize(ctx context.Context, req Request) Outcome {
 			if expT != nil {
 				moreExpTickets = append(moreExpTickets, *expT)
 			}
-			latest := *cur
+			latest := cur.snapshotLocked()
 			g.mu.Unlock()
 			emitAudits(sink, moreExpired)
 			notifyListeners(listeners, moreExpTickets)
@@ -1022,11 +1042,11 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, waiterID u
 				if tk.deciding {
 					stillDeciding = true
 				} else if !now.Before(tk.ExpiresAt) && g.transitionPendingLocked(tk, StatusExpired, "approval timed out", now) {
-					cp = *tk
-					audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
-					decided = append(decided, cp)
+					cp = tk.snapshotLocked()
+					audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: tk.snapshotLocked()})
+					decided = append(decided, tk.snapshotLocked())
 				} else {
-					cp = *tk
+					cp = tk.snapshotLocked()
 				}
 			}
 			sink := g.auditSink
@@ -1070,7 +1090,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, waiterID u
 		if t.mode == "hold" && t.Status == StatusApproved {
 			g.revokeApprovedHoldLocked(t, "gate shutting down before grant consumption", now, &revAudits, &revTickets)
 		}
-		cp := *t
+		cp := t.snapshotLocked()
 		sink := g.auditSink
 		listeners := append([]DecisionListener(nil), g.listeners...)
 		g.mu.Unlock()
@@ -1084,7 +1104,7 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, waiterID u
 		if t.mode == "hold" && t.Status == StatusApproved && (isPrimary || t.liveHoldWaitersExcludingLocked(waiterID) == 0) {
 			g.revokeApprovedHoldLocked(t, "caller cancelled hold request before grant consumption", now, &revAudits, &revTickets)
 		}
-		cp := *t
+		cp := t.snapshotLocked()
 		sink := g.auditSink
 		listeners := append([]DecisionListener(nil), g.listeners...)
 		g.mu.Unlock()
@@ -1093,17 +1113,17 @@ func (g *Gate) waitForDecision(ctx context.Context, id, reqID string, waiterID u
 		return Outcome{Ticket: cp, Err: ctx.Err()}
 	}
 	if t.Status == StatusCancelled {
-		cp := *t
+		cp := t.snapshotLocked()
 		g.mu.Unlock()
 		return Outcome{Ticket: cp, Err: context.Canceled}
 	}
 	if t.Status == StatusExpired {
-		cp := *t
+		cp := t.snapshotLocked()
 		g.mu.Unlock()
 		return Outcome{Ticket: cp, Err: ErrApprovalTimeout}
 	}
 	err, expA, expT := g.consumeApprovedLocked(t, reqID, waiterID, now)
-	cp := *t
+	cp := t.snapshotLocked()
 	sink := g.auditSink
 	listeners := append([]DecisionListener(nil), g.listeners...)
 	g.mu.Unlock()
@@ -1128,9 +1148,8 @@ func (g *Gate) revokeApprovedHoldLocked(t *Ticket, note string, now time.Time, a
 	ts := now
 	t.DecidedAt = &ts
 	t.Version++
-	cp := *t
-	*audits = append(*audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
-	*decided = append(*decided, cp)
+	*audits = append(*audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: t.snapshotLocked()})
+	*decided = append(*decided, t.snapshotLocked())
 }
 
 func (g *Gate) handleWaiterCancel(ctx context.Context, id string, waiterID uint64, isPrimary bool) Outcome {
@@ -1148,9 +1167,8 @@ func (g *Gate) handleWaiterCancel(ctx context.Context, id string, waiterID uint6
 				if tk.deciding {
 					tk.cancelRequested = true
 				} else if g.transitionPendingLocked(tk, StatusCancelled, "caller cancelled request", now) {
-					cp = *tk
-					audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
-					decided = append(decided, cp)
+					audits = append(audits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: tk.snapshotLocked()})
+					decided = append(decided, tk.snapshotLocked())
 				}
 			case StatusApproved:
 				if tk.mode == "hold" {
@@ -1158,7 +1176,7 @@ func (g *Gate) handleWaiterCancel(ctx context.Context, id string, waiterID uint6
 				}
 			}
 		}
-		cp = *tk
+		cp = tk.snapshotLocked()
 	}
 	sink := g.auditSink
 	listeners := append([]DecisionListener(nil), g.listeners...)
@@ -1201,14 +1219,14 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 		return Ticket{}, ErrTicketNotFound
 	}
 	if t.Status != StatusPending {
-		cp := *t
+		cp := t.snapshotLocked()
 		g.mu.Unlock()
 		emitAudits(sink, expiredAudits)
 		notifyListeners(listeners, expiredTickets)
 		return cp, fmt.Errorf("hitl: ticket %s is already %s", id, cp.Status)
 	}
 	if t.deciding {
-		cp := *t
+		cp := t.snapshotLocked()
 		g.mu.Unlock()
 		emitAudits(sink, expiredAudits)
 		notifyListeners(listeners, expiredTickets)
@@ -1219,7 +1237,7 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 	t.deciding = true
 	decideDone := make(chan struct{})
 	t.decideDone = decideDone
-	candidate := *t
+	candidate := t.snapshotLocked()
 	candidate.Status = next
 	if note != "" {
 		candidate.DecisionNote = note
@@ -1227,7 +1245,8 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 	ts := now
 	candidate.DecidedAt = &ts
 	if next == StatusApproved {
-		candidate.ApprovedAt = &ts
+		tsApp := now
+		candidate.ApprovedAt = &tsApp
 	}
 	candidate.Version++
 	g.mu.Unlock()
@@ -1252,21 +1271,18 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 				switch {
 				case g.closed:
 					if g.transitionPendingLocked(t, StatusCancelled, "gate shutting down", nowAfter) {
-						cp := *t
-						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
-						postDecided = append(postDecided, cp)
+						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: t.snapshotLocked()})
+						postDecided = append(postDecided, t.snapshotLocked())
 					}
 				case !nowAfter.Before(t.ExpiresAt):
 					if g.transitionPendingLocked(t, StatusExpired, "approval timed out", nowAfter) {
-						cp := *t
-						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
-						postDecided = append(postDecided, cp)
+						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: t.snapshotLocked()})
+						postDecided = append(postDecided, t.snapshotLocked())
 					}
 				case t.cancelRequested || t.isHoldCancelledLocked():
 					if g.transitionPendingLocked(t, StatusCancelled, "caller cancelled request", nowAfter) {
-						cp := *t
-						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: cp})
-						postDecided = append(postDecided, cp)
+						postAudits = append(postAudits, auditEmission{eventType: "APPROVAL_CANCELLED", ticket: t.snapshotLocked()})
+						postDecided = append(postDecided, t.snapshotLocked())
 					}
 				}
 			}
@@ -1297,27 +1313,30 @@ func (g *Gate) decide(id string, next Status, auditEvent, note string) (Ticket, 
 			retErr = context.Canceled
 		}
 		g.transitionPendingLocked(t, StatusCancelled, reason, nowAfter)
-		cp := *t
+		auditSnap := t.snapshotLocked()
+		listenerSnap := t.snapshotLocked()
+		cp := t.snapshotLocked()
 		postListeners := append([]DecisionListener(nil), g.listeners...)
 		g.mu.Unlock()
 
 		if sink != nil {
-			_ = sink("APPROVAL_CANCELLED", cp)
+			_ = sink("APPROVAL_CANCELLED", auditSnap)
 		}
-		notifyListeners(postListeners, []Ticket{cp})
+		notifyListeners(postListeners, []Ticket{listenerSnap})
 		return cp, retErr
 	}
 
 	if !g.transitionPendingLocked(t, next, note, now) {
-		cp := *t
+		cp := t.snapshotLocked()
 		g.mu.Unlock()
 		return cp, fmt.Errorf("hitl: ticket %s is already %s", id, cp.Status)
 	}
-	cp := *t
+	listenerSnap := t.snapshotLocked()
+	cp := t.snapshotLocked()
 	listeners = append([]DecisionListener(nil), g.listeners...)
 	g.mu.Unlock()
 
-	notifyListeners(listeners, []Ticket{cp})
+	notifyListeners(listeners, []Ticket{listenerSnap})
 	return cp, nil
 }
 
@@ -1351,7 +1370,7 @@ func (g *Gate) Peek(id string) (Ticket, bool) {
 	if !ok || t.creating {
 		return Ticket{}, false
 	}
-	return *t, true
+	return t.snapshotLocked(), true
 }
 
 // Get returns a snapshot of a ticket by ID with expiration evaluated.
@@ -1363,7 +1382,7 @@ func (g *Gate) Get(id string) (Ticket, bool) {
 	t, ok := g.byID[id]
 	var cp Ticket
 	if ok && !t.creating {
-		cp = *t
+		cp = t.snapshotLocked()
 	} else {
 		ok = false
 	}
@@ -1382,7 +1401,7 @@ func (g *Gate) ListPending() []Ticket {
 	var out []Ticket
 	for _, t := range g.byID {
 		if !t.creating && t.Status == StatusPending {
-			out = append(out, *t)
+			out = append(out, t.snapshotLocked())
 		}
 	}
 	g.mu.Unlock()
@@ -1447,18 +1466,16 @@ func (g *Gate) pruneLocked(now time.Time) ([]auditEmission, []Ticket) {
 		if (t.Status == StatusPending || t.Status == StatusApproved) && !now.Before(t.ExpiresAt) {
 			if t.Status == StatusPending {
 				if g.transitionPendingLocked(t, StatusExpired, "approval expired", now) {
-					cp := *t
-					audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
-					expired = append(expired, cp)
+					audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: t.snapshotLocked()})
+					expired = append(expired, t.snapshotLocked())
 				}
 			} else {
 				t.Status = StatusExpired
 				ts := now
 				t.DecidedAt = &ts
 				t.Version++
-				cp := *t
-				audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: cp})
-				expired = append(expired, cp)
+				audits = append(audits, auditEmission{eventType: "APPROVAL_EXPIRED", ticket: t.snapshotLocked()})
+				expired = append(expired, t.snapshotLocked())
 			}
 		}
 		if t.isTerminal() && t.waiters == 0 {
@@ -1526,7 +1543,7 @@ func notifyListeners(listeners []DecisionListener, tickets []Ticket) {
 	}
 	for _, tk := range tickets {
 		for _, fn := range listeners {
-			fn(tk)
+			fn(cloneTicketSnapshot(tk))
 		}
 	}
 }
@@ -1665,6 +1682,14 @@ func (wn *WebhookNotifier) Notify(ctx context.Context, ticket Ticket) error {
 }
 
 func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneTimePtr(p *time.Time) *time.Time {
 	if p == nil {
 		return nil
 	}

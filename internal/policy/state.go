@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -172,6 +173,8 @@ func newMigrationID() (string, error) {
 
 type persistedState struct {
 	Version          int                     `json:"version"`
+	WALEpoch         uint64                  `json:"wal_epoch,omitempty"`
+	WALSeq           uint64                  `json:"wal_seq,omitempty"`
 	Requests         map[string][]int64      `json:"requests,omitempty"`
 	Spends           map[string][]spendEntry `json:"spends,omitempty"`
 	PendingMigration *PendingMigration       `json:"pending_migration,omitempty"`
@@ -234,6 +237,15 @@ type StateStore struct {
 	mu               sync.Mutex
 	path             string
 	lock             *fileLock
+	walFile          *os.File
+	walOpenedPath    string
+	walEpoch         uint64
+	walSeq           uint64
+	walOps           int
+	walBytes         int64
+	compactions      uint64
+	compactMaxOps    int
+	compactMaxBytes  int64
 	closed           bool
 	brokenErr        error
 	now              func() time.Time
@@ -245,24 +257,28 @@ type StateStore struct {
 	pendingMigration *PendingMigration            // non-nil until STATE_LEGACY_UNITS_MIGRATED is durably audited
 	seq              uint64
 
-	// Optional fault-injection hook for tests (runs inside persistSnapshotLocked).
+	// Optional fault-injection hook for tests (runs inside appendWALLocked and writeCheckpointLocked).
 	persistHook func(path string, data []byte) error
 }
 
-// OpenState creates an in-memory or exclusively-locked file-backed StateStore.
+// OpenState creates an in-memory or exclusively-locked WAL-backed StateStore.
 // On restart recovery:
-//   - Pre-existing zero-byte state files fail closed as corrupt.
+//   - Pre-existing zero-byte state files or corrupt WAL records fail closed.
+//   - Valid <path>.wal records for the active checkpoint epoch are strictly
+//     CRC32-verified and replayed in monotonic sequence order.
 //   - Orphaned RESERVED entries (never dispatched before crash) are discarded.
 //   - Orphaned DISPATCHING entries (in-flight during crash) are conservatively
 //     promoted to UNKNOWN so they remain counted against 24h caps until reconciled.
 func OpenState(path string) (*StateStore, error) {
 	st := &StateStore{
-		path:        path,
-		now:         time.Now,
-		requests:    make(map[string][]int64),
-		spends:      make(map[string][]spendEntry),
-		activeUnits: make(map[string]string),
-		activeSpecs: make(map[string]ServiceLedgerSpec),
+		path:            path,
+		now:             time.Now,
+		compactMaxOps:   defaultWALCompactMaxOps,
+		compactMaxBytes: defaultWALCompactMaxBytes,
+		requests:        make(map[string][]int64),
+		spends:          make(map[string][]spendEntry),
+		activeUnits:     make(map[string]string),
+		activeSpecs:     make(map[string]ServiceLedgerSpec),
 	}
 	if path == "" {
 		return st, nil
@@ -277,8 +293,14 @@ func OpenState(path string) (*StateStore, error) {
 	}
 	st.lock = fl
 
+	rawReqs := make(map[string][]int64)
+	rawSpends := make(map[string][]spendEntry)
+	hasCheckpoint := false
+	var checkpointEpoch, checkpointSeq uint64
+
 	info, statErr := os.Stat(path)
 	if statErr == nil {
+		hasCheckpoint = true
 		if info.Size() == 0 {
 			_ = fl.Close()
 			return nil, fmt.Errorf("policy: corrupt empty (0-byte) state file %s", path)
@@ -304,11 +326,36 @@ func OpenState(path string) (*StateStore, error) {
 			}
 			st.pendingMigration = clonePendingMigration(ps.PendingMigration)
 		}
+		checkpointEpoch = ps.WALEpoch
+		checkpointSeq = ps.WALSeq
+		for svc, tsList := range ps.Requests {
+			rawReqs[svc] = append([]int64(nil), tsList...)
+		}
+		for svc, entries := range ps.Spends {
+			rawSpends[svc] = append([]spendEntry(nil), entries...)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		_ = fl.Close()
+		return nil, fmt.Errorf("policy: stat state file %s: %w", path, statErr)
+	}
+
+	replayedOps, lastSeq, walBytes, walErr := replayWALFile(st.walPath(), hasCheckpoint, checkpointEpoch, checkpointSeq, rawReqs, rawSpends)
+	if walErr != nil {
+		_ = fl.Close()
+		return nil, walErr
+	}
+	st.walEpoch = checkpointEpoch
+	st.walSeq = lastSeq
+	st.seq = maxLoadedSpendSeq(lastSeq, rawSpends)
+	st.walOps = replayedOps
+	st.walBytes = walBytes
+
+	if hasCheckpoint || replayedOps > 0 {
 		now := st.now().UnixNano()
 		reqCutoff := now - int64(time.Minute)
 		spendCutoff := now - int64(24*time.Hour)
 
-		for svc, tsList := range ps.Requests {
+		for svc, tsList := range rawReqs {
 			var kept []int64
 			for _, ts := range tsList {
 				if ts >= reqCutoff {
@@ -321,7 +368,7 @@ func OpenState(path string) (*StateStore, error) {
 		}
 
 		needsRecoveryPersist := false
-		for svc, entries := range ps.Spends {
+		for svc, entries := range rawSpends {
 			var kept []spendEntry
 			var sum int64
 			for _, e := range entries {
@@ -365,21 +412,20 @@ func OpenState(path string) (*StateStore, error) {
 				st.spends[svc] = kept
 			}
 		}
-		if needsRecoveryPersist {
-			if err := st.persistSnapshotLocked(st.requests, st.spends, st.pendingMigration); err != nil {
+		if needsRecoveryPersist || st.walOps >= st.compactMaxOps || st.walBytes >= st.compactMaxBytes {
+			if err := st.writeCheckpointLocked(st.walEpoch+1, st.walSeq, st.requests, st.spends, st.pendingMigration); err != nil {
 				_ = fl.Close()
 				return nil, fmt.Errorf("policy: persist recovered state %s: %w", path, err)
 			}
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		_ = fl.Close()
-		return nil, fmt.Errorf("policy: stat state file %s: %w", path, statErr)
 	}
 
 	return st, nil
 }
 
-// Close releases the exclusive state file lock and prevents further mutations.
+// Close flushes any pending WAL entries into a clean compacted checkpoint (when
+// healthy), closes the WAL file, releases the exclusive state file lock, and
+// prevents further mutations.
 func (s *StateStore) Close() error {
 	if s == nil {
 		return nil
@@ -389,13 +435,31 @@ func (s *StateStore) Close() error {
 	if s.closed {
 		return nil
 	}
+	var errs []error
+	if s.path != "" && s.brokenErr == nil && s.walOps > 0 {
+		prunedReqs, prunedSpends := s.pruneForCheckpointLocked(s.requests, s.spends, s.now().UnixNano())
+		if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, prunedReqs, prunedSpends, s.pendingMigration); err != nil {
+			errs = append(errs, err)
+		} else {
+			s.requests = prunedReqs
+			s.spends = prunedSpends
+		}
+	}
+	if s.walFile != nil {
+		if err := s.walFile.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.walFile = nil
+		s.walOpenedPath = ""
+	}
 	s.closed = true
 	if s.lock != nil {
-		err := s.lock.Close()
+		if err := s.lock.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		s.lock = nil
-		return err
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // CheckAndRecordVelocity enforces rolling 60-second request rate limits and
@@ -438,10 +502,16 @@ func (s *StateStore) CheckAndRecordVelocity(service string, maxPerMin int) (bool
 	kept = append(kept, now)
 
 	nextReqs := cloneRequestsWith(s.requests, service, kept)
-	if err := s.persistSnapshotLocked(nextReqs, s.spends, s.pendingMigration); err != nil {
+	outReqs, outSpends, err := s.persistMutationLocked(walRecord{
+		Op:        walOpVelocity,
+		Service:   service,
+		Timestamp: now,
+	}, nextReqs, s.spends, s.pendingMigration)
+	if err != nil {
 		return false, err
 	}
-	s.requests = nextReqs
+	s.requests = outReqs
+	s.spends = outSpends
 	return true, nil
 }
 
@@ -561,7 +631,7 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 
 	nextSeq := s.seq + 1
 	resID := fmt.Sprintf("%s-%d-%d", service, now, nextSeq)
-	kept = append(kept, spendEntry{
+	entry := spendEntry{
 		ID:          resID,
 		RequestID:   requestID,
 		Status:      SpendReserved,
@@ -569,14 +639,22 @@ func (s *StateStore) ReserveDailySpendWithUnit(service, requestID, unit string, 
 		ReservedAt:  now,
 		AmountMinor: amountMinor,
 		Unit:        unit,
-	})
+	}
+	kept = append(kept, entry)
 
 	nextSpends := cloneSpendsWith(s.spends, service, kept)
-	if err := s.persistSnapshotLocked(s.requests, nextSpends, s.pendingMigration); err != nil {
+	outReqs, outSpends, err := s.persistMutationLocked(walRecord{
+		Op:        walOpReserve,
+		Service:   service,
+		Timestamp: now,
+		Entry:     &entry,
+	}, s.requests, nextSpends, s.pendingMigration)
+	if err != nil {
 		return "", current, false, err
 	}
 	s.seq = nextSeq
-	s.spends = nextSpends
+	s.requests = outReqs
+	s.spends = outSpends
 	return resID, nextTotal, true, nil
 }
 
@@ -694,7 +772,7 @@ func (s *StateStore) ClearPendingMigration(migrationID string) error {
 	if migrationID == "" || s.pendingMigration.ID != migrationID {
 		return fmt.Errorf("policy: pending migration ID mismatch: active=%q clear=%q", s.pendingMigration.ID, migrationID)
 	}
-	if err := s.persistSnapshotLocked(s.requests, s.spends, nil); err != nil {
+	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.requests, s.spends, nil); err != nil {
 		return err
 	}
 	s.pendingMigration = nil
@@ -991,7 +1069,7 @@ func (s *StateStore) MigrateLegacyUnitsWithSpecs(specs map[string]ServiceLedgerS
 		Services:  migratedServices,
 		CreatedAt: now,
 	}
-	if err := s.persistSnapshotLocked(s.requests, nextSpends, pm); err != nil {
+	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.requests, nextSpends, pm); err != nil {
 		return nil, err
 	}
 	s.spends = nextSpends
@@ -1073,10 +1151,18 @@ func (s *StateStore) transitionSpend(service, reservationID string, nextStatus S
 	}
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
-	if err := s.persistSnapshotLocked(s.requests, nextSpends, s.pendingMigration); err != nil {
+	outReqs, outSpends, err := s.persistMutationLocked(walRecord{
+		Op:            walOpTransition,
+		Service:       service,
+		Timestamp:     now,
+		ReservationID: reservationID,
+		Status:        nextStatus,
+	}, s.requests, nextSpends, s.pendingMigration)
+	if err != nil {
 		return err
 	}
-	s.spends = nextSpends
+	s.requests = outReqs
+	s.spends = outSpends
 	return nil
 }
 
@@ -1113,10 +1199,16 @@ func (s *StateStore) ReleaseSpend(service, reservationID string) error {
 	updated = append(updated, existing[idx+1:]...)
 
 	nextSpends := cloneSpendsWith(s.spends, service, updated)
-	if err := s.persistSnapshotLocked(s.requests, nextSpends, s.pendingMigration); err != nil {
+	outReqs, outSpends, err := s.persistMutationLocked(walRecord{
+		Op:            walOpRelease,
+		Service:       service,
+		ReservationID: reservationID,
+	}, s.requests, nextSpends, s.pendingMigration)
+	if err != nil {
 		return err
 	}
-	s.spends = nextSpends
+	s.requests = outReqs
+	s.spends = outSpends
 	return nil
 }
 
@@ -1209,78 +1301,8 @@ func (s *StateStore) checkWritableLocked() error {
 	return nil
 }
 
-func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry, pm *PendingMigration) (err error) {
-	if s.path == "" && s.persistHook == nil {
-		return nil
-	}
-	// Centralize fail-closed ledger lock-out across ALL persistence paths
-	// (CheckAndRecordVelocity, ReserveDailySpend, MarkDispatched, MarkCommitted,
-	// MarkUnknown, ReleaseSpend, MigrateLegacyUnits, ClearPendingMigration) on
-	// any real persistence failure (fixes RC-P0-01).
-	// Ignorable platform dir-sync errors (e.g. ENOTSUP/EINVAL) already return nil
-	// from syncDirectory and do not trip brokenErr.
-	defer func() {
-		if err != nil && s.brokenErr == nil {
-			s.brokenErr = err
-		}
-	}()
-
-	data, err := json.MarshalIndent(persistedState{
-		Version:          2,
-		Requests:         reqs,
-		Spends:           spends,
-		PendingMigration: pm,
-	}, "", "  ")
-	if err != nil {
-		return fmt.Errorf("policy: marshal state: %w", err)
-	}
-	if s.persistHook != nil {
-		if err := s.persistHook(s.path, data); err != nil {
-			return err
-		}
-		if s.path == "" {
-			return nil
-		}
-	}
-
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("policy: create state dir: %w", err)
-	}
-
-	tmpFile, err := os.CreateTemp(dir, ".wirefuse-state-*.tmp")
-	if err != nil {
-		return fmt.Errorf("policy: create temp state file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
-	if err := tmpFile.Chmod(0o600); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("policy: chmod temp state file: %w", err)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("policy: write temp state file: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("policy: sync temp state file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("policy: close temp state file: %w", err)
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("policy: rename state file: %w", err)
-	}
-	if err := syncDirectory(dir); err != nil {
-		return err
-	}
-	return nil
+func (s *StateStore) persistSnapshotLocked(reqs map[string][]int64, spends map[string][]spendEntry, pm *PendingMigration) error {
+	return s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, reqs, spends, pm)
 }
 
 func cloneRequestsWith(src map[string][]int64, svc string, entries []int64) map[string][]int64 {
@@ -1307,6 +1329,25 @@ func cloneSpendsWith(src map[string][]spendEntry, svc string, entries []spendEnt
 		dst[svc] = entries
 	}
 	return dst
+}
+
+func maxLoadedSpendSeq(minSeq uint64, spends map[string][]spendEntry) uint64 {
+	maxSeq := minSeq
+	var total uint64
+	for _, entries := range spends {
+		for _, e := range entries {
+			total++
+			if idx := strings.LastIndexByte(e.ID, '-'); idx >= 0 && idx+1 < len(e.ID) {
+				if parsed, err := strconv.ParseUint(e.ID[idx+1:], 10, 64); err == nil && parsed > maxSeq {
+					maxSeq = parsed
+				}
+			}
+		}
+	}
+	if total > maxSeq {
+		maxSeq = total
+	}
+	return maxSeq
 }
 
 func checkedAddInt64(a, b int64) (int64, bool) {

@@ -309,20 +309,19 @@ func runServeContext(runCtx context.Context, args []string) error {
 	var (
 		tgBot               *hitl.TelegramBot
 		slackBot            *hitl.SlackBot
+		channels            []hitl.ApprovalChannel
 		botsOwnedByShutdown bool
 	)
-	// Ensure any already-constructed Bot background loops (e.g. Telegram
-	// cardSyncLoop / deferredFlushLoop) are cleanly shut down on partial
-	// startup failures before shutdownAll takes ownership (fixes V030-P2-06).
+	// Ensure any already-constructed ApprovalChannel background loops (e.g.
+	// Telegram cardSyncLoop / deferredFlushLoop or Slack workers) are cleanly
+	// shut down on partial startup failures before shutdownAll takes ownership
+	// (fixes V030-P2-06).
 	defer func() {
 		if !botsOwnedByShutdown {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if slackBot != nil {
-				_ = slackBot.Shutdown(ctx)
-			}
-			if tgBot != nil {
-				_ = tgBot.Shutdown(ctx)
+			for i := len(channels) - 1; i >= 0; i-- {
+				_ = channels[i].Shutdown(ctx)
 			}
 		}
 	}()
@@ -352,6 +351,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("serve: init telegram bot: %w", err)
 		}
+		channels = append(channels, tgBot)
 		notifiers = append(notifiers, hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
 			if terr := tgBot.Notify(ctx, t); terr != nil {
 				logger.Warn("telegram approval notification failed", "ticket_id", t.ID, "err", terr)
@@ -377,6 +377,7 @@ func runServeContext(runCtx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("serve: init slack bot: %w", err)
 		}
+		channels = append(channels, slackBot)
 		notifiers = append(notifiers, hitl.NotifierFunc(func(ctx context.Context, t hitl.Ticket) error {
 			if serr := slackBot.Notify(ctx, t); serr != nil {
 				logger.Warn("slack approval notification failed", "ticket_id", t.ID, "err", serr)
@@ -752,31 +753,31 @@ func runServeContext(runCtx context.Context, args []string) error {
 	botCtx, botCancel := context.WithCancel(context.Background())
 	var botWG sync.WaitGroup
 	tgReadyStatus := "ready"
-	if tgBot != nil {
-		botWG.Add(1)
-		go func() {
-			defer botWG.Done()
-			if err := tgBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn("telegram bot loop exited", "err", err)
-			}
-		}()
-		// Wait briefly for Telegram startup update-offset drain before exposing proxy traffic (F-P1-06).
-		select {
-		case <-tgBot.Ready():
-			tgReadyStatus = "ready"
-		case <-time.After(10 * time.Second):
-			tgReadyStatus = "initializing (retrying startup sync in background)"
-			logger.Warn("telegram bot did not finish startup drain within 10s; continuing in background")
+	for _, ch := range channels {
+		ch := ch
+		if runnable, ok := ch.(hitl.RunnableApprovalChannel); ok && runnable.HasEventLoop() {
+			botWG.Add(1)
+			go func() {
+				defer botWG.Done()
+				if err := runnable.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
+					logger.Warn("approval channel loop exited", "channel", ch.Name(), "err", err)
+				}
+			}()
 		}
-	}
-	if slackBot != nil && slackBot.HasSocketMode() {
-		botWG.Add(1)
-		go func() {
-			defer botWG.Done()
-			if err := slackBot.Run(botCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn("slack socket mode loop exited", "err", err)
+		if readyCh, ok := ch.(hitl.ReadyApprovalChannel); ok {
+			// Wait briefly for channel startup sync (e.g. Telegram update-offset drain) before exposing proxy traffic (F-P1-06).
+			select {
+			case <-readyCh.Ready():
+				if ch.Name() == "telegram" {
+					tgReadyStatus = "ready"
+				}
+			case <-time.After(10 * time.Second):
+				if ch.Name() == "telegram" {
+					tgReadyStatus = "initializing (retrying startup sync in background)"
+				}
+				logger.Warn("approval channel did not finish startup sync within 10s; continuing in background", "channel", ch.Name())
 			}
-		}()
+		}
 	}
 
 	errCh := make(chan error, 2)
@@ -807,14 +808,10 @@ func runServeContext(runCtx context.Context, args []string) error {
 		reloadMu.Lock()
 		reloadMu.Unlock()
 		botCancel()
-		if tgBot != nil {
-			if err := tgBot.Shutdown(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("telegram shutdown: %w", err))
-			}
-		}
-		if slackBot != nil {
-			if err := slackBot.Shutdown(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("slack shutdown: %w", err))
+		for i := len(channels) - 1; i >= 0; i-- {
+			ch := channels[i]
+			if err := ch.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("%s shutdown: %w", ch.Name(), err))
 			}
 		}
 		botsDone := make(chan struct{})

@@ -698,3 +698,171 @@ func TestActiveCapCoversApprovedAndClosedGateAndAsyncNotifyBurst(t *testing.T) {
 		t.Fatalf("expected 400 on trailing JSON in AdminHandler, got %d", resp.StatusCode)
 	}
 }
+
+func TestV040TicketSnapshotsDeepCopiedAcrossAllViews(t *testing.T) {
+	gate := NewGate(5*time.Minute, "async", nil)
+	defer gate.Close()
+
+	origAmt := int64(80)
+	origLedger := int64(88)
+	var auditSnaps []Ticket
+	gate.SetAuditSink(func(_ string, tk Ticket) error {
+		auditSnaps = append(auditSnaps, tk)
+		// Deliberately mutate caller-visible pointers inside AuditSink!
+		if tk.AmountMinor != nil {
+			*tk.AmountMinor = 777777
+		}
+		if tk.LedgerAmountMinor != nil {
+			*tk.LedgerAmountMinor = 888888
+		}
+		return nil
+	})
+	var listenerSnaps []Ticket
+	gate.AddDecisionListener(func(tk Ticket) {
+		listenerSnaps = append(listenerSnaps, tk)
+		if tk.LedgerAmountMinor != nil {
+			*tk.LedgerAmountMinor = 999999
+		}
+	})
+
+	out := gate.Authorize(context.Background(), Request{
+		RequestID:         "req-snap-1",
+		Service:           "fx-bank",
+		Method:            "POST",
+		Host:              "api.bank.test:443",
+		Path:              "/v1/pay",
+		IntentHash:        "sha256:snap" + strings.Repeat("a", 60),
+		AmountMinor:       &origAmt,
+		Currency:          "EUR",
+		LedgerAmountMinor: &origLedger,
+		LedgerCurrency:    "USD",
+		FXRate:            "1.10",
+	})
+	if !out.Pending || out.Ticket.ID == "" {
+		t.Fatalf("Authorize expected pending ticket, got %+v", out)
+	}
+	// Mutate caller input pointers and Authorize's returned snapshot pointers!
+	origAmt = 1
+	origLedger = 2
+	*out.Ticket.AmountMinor = 3
+	*out.Ticket.LedgerAmountMinor = 4
+
+	peek1, ok := gate.Peek(out.Ticket.ID)
+	if !ok {
+		t.Fatal("Peek returned not found")
+	}
+	get1, ok := gate.Get(out.Ticket.ID)
+	if !ok {
+		t.Fatal("Get returned not found")
+	}
+	pending := gate.ListPending()
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending ticket, got %d", len(pending))
+	}
+
+	// Verify distinct pointer addresses across Authorize, Peek, Get, ListPending!
+	if peek1.LedgerAmountMinor == out.Ticket.LedgerAmountMinor ||
+		peek1.LedgerAmountMinor == get1.LedgerAmountMinor ||
+		peek1.LedgerAmountMinor == pending[0].LedgerAmountMinor ||
+		get1.LedgerAmountMinor == pending[0].LedgerAmountMinor {
+		t.Fatal("V040 REGRESSION: exported Ticket snapshots alias the same LedgerAmountMinor pointer")
+	}
+	if *peek1.AmountMinor != 80 || *peek1.LedgerAmountMinor != 88 ||
+		*get1.AmountMinor != 80 || *get1.LedgerAmountMinor != 88 ||
+		*pending[0].AmountMinor != 80 || *pending[0].LedgerAmountMinor != 88 {
+		t.Fatalf("snapshot mutation leaked into Gate internal state: peek=(%d,%d) get=(%d,%d) list=(%d,%d)",
+			*peek1.AmountMinor, *peek1.LedgerAmountMinor,
+			*get1.AmountMinor, *get1.LedgerAmountMinor,
+			*pending[0].AmountMinor, *pending[0].LedgerAmountMinor)
+	}
+
+	// Mutate Peek/Get/ListPending pointers, then Approve and verify Approve & Listener still see clean (80, 88)!
+	*peek1.LedgerAmountMinor = 111
+	*get1.LedgerAmountMinor = 222
+	*pending[0].LedgerAmountMinor = 333
+
+	approved, err := gate.Approve(out.Ticket.ID, "ok")
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if approved.ApprovedAt == nil || approved.DecidedAt == nil {
+		t.Fatal("expected ApprovedAt and DecidedAt set on approved ticket")
+	}
+	if *approved.AmountMinor != 80 || *approved.LedgerAmountMinor != 88 {
+		t.Fatalf("Approve saw mutated values: (%d, %d)", *approved.AmountMinor, *approved.LedgerAmountMinor)
+	}
+	// Mutating ApprovedAt on approved snapshot must not alter internal Gate state!
+	*approved.ApprovedAt = time.Unix(0, 0)
+	peek2, _ := gate.Peek(out.Ticket.ID)
+	if peek2.ApprovedAt == nil || peek2.ApprovedAt.Equal(time.Unix(0, 0)) {
+		t.Fatal("mutating ApprovedAt on returned Ticket leaked into Gate state")
+	}
+	if len(auditSnaps) < 2 || len(listenerSnaps) != 1 {
+		t.Fatalf("expected >=2 audit snapshots and 1 listener snapshot, got %d / %d", len(auditSnaps), len(listenerSnaps))
+	}
+
+	// Verify MultiNotifier isolates each concurrent notifier with its own deep-copied Ticket.
+	var mnAmt int64 = 500
+	var mnLedger int64 = 550
+	mnTime := time.Now().UTC()
+	mn := &MultiNotifier{
+		Notifiers: []Notifier{
+			NotifierFunc(func(_ context.Context, tk Ticket) error {
+				*tk.AmountMinor = 11
+				*tk.LedgerAmountMinor = 22
+				*tk.DecidedAt = time.Unix(1, 0)
+				return nil
+			}),
+			NotifierFunc(func(_ context.Context, tk Ticket) error {
+				if *tk.AmountMinor != 500 || *tk.LedgerAmountMinor != 550 {
+					return errors.New("concurrent notifier observed mutated pointer fields")
+				}
+				*tk.AmountMinor = 33
+				return nil
+			}),
+		},
+	}
+	if err := mn.Notify(context.Background(), Ticket{
+		ID:                "mn-1",
+		AmountMinor:       &mnAmt,
+		LedgerAmountMinor: &mnLedger,
+		DecidedAt:         &mnTime,
+	}); err != nil {
+		t.Fatalf("MultiNotifier isolation failed: %v", err)
+	}
+	if mnAmt != 500 || mnLedger != 550 || mnTime.Equal(time.Unix(1, 0)) {
+		t.Fatalf("MultiNotifier mutated caller ticket pointers: amt=%d ledger=%d time=%v", mnAmt, mnLedger, mnTime)
+	}
+}
+
+func TestV040ApprovalChannelInterfaceCompliance(t *testing.T) {
+	gate := NewGate(time.Minute, "async", nil)
+	defer gate.Close()
+
+	tg, err := NewTelegramBot(gate, TelegramConfig{
+		Token:          "123456:TESTTOKEN",
+		AllowedChatIDs: []int64{1001},
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramBot: %v", err)
+	}
+	defer tg.Close()
+
+	sl, err := NewSlackBot(gate, SlackConfig{
+		BotToken:          "xoxb-test",
+		SigningSecret:     "sec-test",
+		AllowedChannelIDs: []string{"C123"},
+	})
+	if err != nil {
+		t.Fatalf("NewSlackBot: %v", err)
+	}
+	defer sl.Close()
+
+	channels := []RunnableApprovalChannel{tg, sl}
+	if channels[0].Name() != "telegram" || !channels[0].HasEventLoop() {
+		t.Fatalf("unexpected Telegram ApprovalChannel metadata: name=%q loop=%v", channels[0].Name(), channels[0].HasEventLoop())
+	}
+	if channels[1].Name() != "slack" || channels[1].HasEventLoop() {
+		t.Fatalf("unexpected Slack HTTP-only ApprovalChannel metadata: name=%q loop=%v", channels[1].Name(), channels[1].HasEventLoop())
+	}
+}

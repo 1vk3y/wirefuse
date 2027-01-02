@@ -473,7 +473,11 @@ func (tx *txContext) buildOutboundRequest(rawBody []byte) (*http.Request, *secre
 		// Compute proxy-side dynamic cryptographic signature (generic HMAC or AWS SigV4)
 		// strictly AFTER canonical body stabilization, HITL approval, and injection.
 		if tx.eval.Service.Sign != nil {
-			signUsed, serr := signing.SignRequest(outReq, outBody, tx.eval.Service.Sign, tx.secrets, time.Now().UTC())
+			reqSigner := tx.srv.signer
+			if reqSigner == nil {
+				reqSigner = signing.DefaultSigner()
+			}
+			signUsed, serr := reqSigner.SignRequest(outReq, outBody, tx.eval.Service.Sign, tx.secrets, time.Now().UTC())
 			if serr != nil {
 				if strings.Contains(serr.Error(), "cannot safely rewrite query string") {
 					tx.rejectPreDispatch("REQUEST_DENIED", http.StatusBadRequest, "INVALID_QUERY", serr.Error(), serr.Error(), nil)

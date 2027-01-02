@@ -301,6 +301,12 @@ func (s *SlackBot) clearInFlightDecision(ticketID string) {
 	s.mu.Unlock()
 }
 
+// Name identifies this ApprovalChannel implementation.
+func (s *SlackBot) Name() string { return "slack" }
+
+// HasEventLoop reports whether SlackBot runs an outbound Socket Mode loop.
+func (s *SlackBot) HasEventLoop() bool { return s.HasSocketMode() }
+
 // FailedDecisions returns the number of asynchronous Slack decision tasks that
 // returned an error (e.g. audit failure, expiration, queue overflow, closing
 // rejection, or shutdown drop).

@@ -15,19 +15,71 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/1vk3y/wirefuse/internal/policy"
 	"github.com/1vk3y/wirefuse/internal/secrets"
 )
 
-// SignRequest computes and attaches a dynamic cryptographic request signature
-// (generic HMAC or AWS SigV4) to req using secrets resolved strictly inside
-// WireFuse. Returns the list of secret values resolved (for response redaction).
-//
-// Callers MUST invoke SignRequest strictly AFTER policy evaluation, canonical
-// body stabilization, HITL single-use approval, and credential injection.
-func SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+// RequestSigner dynamically signs an outbound HTTP request strictly AFTER
+// canonical body stabilization, HITL single-use approval, and credential
+// injection. Implementations return any resolved secret values that MUST be
+// registered with WireFuse's 5-layer response redactor.
+type RequestSigner interface {
+	SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error)
+}
+
+// RequestSignerFunc adapts a plain signing function into a RequestSigner.
+type RequestSignerFunc func(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error)
+
+func (f RequestSignerFunc) SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	return f(req, body, cfg, store, now)
+}
+
+// SignerRegistry dispatches services[].sign.type values to registered
+// RequestSigner implementations. Custom or enterprise signers (e.g. HSM/SM2
+// or proprietary banking protocols) can register additional sign types without
+// altering the proxy pipeline.
+type SignerRegistry struct {
+	mu      sync.RWMutex
+	signers map[string]RequestSigner
+}
+
+var _ RequestSigner = (*SignerRegistry)(nil)
+
+// NewRegistry returns a new SignerRegistry pre-populated with WireFuse's
+// built-in pure-stdlib "hmac" and "aws_sigv4" signers.
+func NewRegistry() *SignerRegistry {
+	r := &SignerRegistry{
+		signers: make(map[string]RequestSigner, 2),
+	}
+	r.signers["hmac"] = RequestSignerFunc(signGenericHMAC)
+	r.signers["aws_sigv4"] = RequestSignerFunc(signAWSSigV4)
+	return r
+}
+
+// Register binds signType (case-insensitive) to signer.
+func (r *SignerRegistry) Register(signType string, signer RequestSigner) error {
+	if r == nil {
+		return errors.New("signing: nil SignerRegistry")
+	}
+	key := strings.ToLower(strings.TrimSpace(signType))
+	if key == "" {
+		return errors.New("signing: sign type cannot be empty")
+	}
+	if signer == nil {
+		return fmt.Errorf("signing: nil signer for type %q", key)
+	}
+	r.mu.Lock()
+	r.signers[key] = signer
+	r.mu.Unlock()
+	return nil
+}
+
+// SignRequest validates common fail-closed preconditions and delegates to the
+// registered signer matching cfg.Type.
+func (r *SignerRegistry) SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -42,15 +94,32 @@ func SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *
 	} else {
 		now = now.UTC()
 	}
-
-	switch cfg.Type {
-	case "hmac":
-		return signGenericHMAC(req, body, cfg, store, now)
-	case "aws_sigv4":
-		return signAWSSigV4(req, body, cfg, store, now)
-	default:
+	key := strings.ToLower(strings.TrimSpace(cfg.Type))
+	r.mu.RLock()
+	signer := r.signers[key]
+	r.mu.RUnlock()
+	if signer == nil {
 		return nil, fmt.Errorf("signing: unsupported sign.type %q", cfg.Type)
 	}
+	return signer.SignRequest(req, body, cfg, store, now)
+}
+
+var defaultSigner = NewRegistry()
+
+// DefaultSigner returns the built-in pure-stdlib RequestSigner supporting
+// generic "hmac" and "aws_sigv4".
+func DefaultSigner() RequestSigner {
+	return defaultSigner
+}
+
+// SignRequest computes and attaches a dynamic cryptographic request signature
+// (generic HMAC or AWS SigV4) to req using secrets resolved strictly inside
+// WireFuse. Returns the list of secret values resolved (for response redaction).
+//
+// Callers MUST invoke SignRequest strictly AFTER policy evaluation, canonical
+// body stabilization, HITL single-use approval, and credential injection.
+func SignRequest(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+	return defaultSigner.SignRequest(req, body, cfg, store, now)
 }
 
 func signGenericHMAC(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {

@@ -434,3 +434,38 @@ func TestV030P304AWSSigV4PreservesBusinessAmzMetadataHeaders(t *testing.T) {
 		t.Fatalf("business X-Amz-* headers missing from SignedHeaders: %s", auth)
 	}
 }
+
+func TestV040CustomRequestSignerRegistry(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.Register("custom_hsm", RequestSignerFunc(func(req *http.Request, body []byte, cfg *policy.SignConfig, store *secrets.Store, now time.Time) ([]string, error) {
+		val, ok := store.Resolve(cfg.Secret)
+		if !ok {
+			return nil, http.ErrNoCookie
+		}
+		req.Header.Set("X-HSM-Sig", "hsm:"+val+":"+string(body))
+		return []string{val}, nil
+	})); err != nil {
+		t.Fatalf("Register custom_hsm: %v", err)
+	}
+	if err := reg.Register("", nil); err == nil {
+		t.Fatal("expected error registering empty type")
+	}
+
+	store := secrets.NewFromMap(map[string]string{"HSM_KEY": "super-hsm-secret"})
+	req, _ := http.NewRequest(http.MethodPost, "https://bank.example.com/wire", nil)
+	used, err := reg.SignRequest(req, []byte(`{"amt":1}`), &policy.SignConfig{Type: "custom_hsm", Secret: "HSM_KEY"}, store, time.Now())
+	if err != nil {
+		t.Fatalf("SignRequest custom_hsm: %v", err)
+	}
+	if got := req.Header.Get("X-HSM-Sig"); got != `hsm:super-hsm-secret:{"amt":1}` {
+		t.Fatalf("unexpected custom signature header: %q", got)
+	}
+	if len(used) != 1 || used[0] != "super-hsm-secret" {
+		t.Fatalf("expected custom secret returned for redaction, got %v", used)
+	}
+
+	// Built-in hmac still works on the same registry, unknown type fails closed!
+	if _, err := reg.SignRequest(req, nil, &policy.SignConfig{Type: "unknown_algo"}, store, time.Now()); err == nil {
+		t.Fatal("expected fail-closed error for unknown sign.type")
+	}
+}

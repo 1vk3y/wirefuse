@@ -182,10 +182,13 @@ func TestShadowModeSimulatesAllRulesWithoutPollutingLedgerOrBreakingFailClosed(t
 	}
 
 	// 3. Broken ledger MUST still fail closed even for shadow services.
-	_ = os.Remove(statePath)
-	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o700); err != nil {
-		t.Fatalf("mkdir blocker: %v", err)
+	// Block state.json.wal with a directory so first WAL open fails with a real OS error.
+	walPath := statePath + ".wal"
+	_ = os.Remove(walPath)
+	if err := os.MkdirAll(filepath.Join(walPath, "blocker"), 0o700); err != nil {
+		t.Fatalf("mkdir wal blocker: %v", err)
 	}
+	defer func() { _ = os.RemoveAll(walPath) }()
 	_, _, _, _ = st.ReserveDailySpend("other", "req_trip", 100, 1000)
 	if st.BrokenErr() == nil {
 		t.Fatal("expected state store to enter broken state")
