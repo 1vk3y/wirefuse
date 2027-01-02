@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -805,9 +804,9 @@ func TestV040R2P002AndP201WALContiguousSequenceFencing(t *testing.T) {
 func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 	// Helper: replace walPath with a distinct file holding identical bytes.
 	// On Windows while an open handle exists without FILE_SHARE_DELETE, NTFS
-	// itself may block external rename/replacement (osBlocked=true); in that
-	// case callers verify the OS prevented external tampering while uncached-fd
-	// subtests always verify WireFuse's handle-backed SameFile enforcement.
+	// itself may reject os.Rename with ERROR_SHARING_VIOLATION /
+	// ERROR_LOCK_VIOLATION (osBlocked=true); any unrelated error fails the test
+	// immediately, and uncached-fd subtests always execute real replacement.
 	rotateOrReplace := func(t *testing.T, walPath string, replaceSameBytes bool) (origBytes []byte, osBlocked bool) {
 		t.Helper()
 		raw, err := os.ReadFile(walPath)
@@ -815,10 +814,14 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 			t.Fatalf("read WAL before rotate/replace: %v", err)
 		}
 		if err := os.Rename(walPath, walPath+".rotated"); err != nil {
-			if runtime.GOOS == "windows" {
+			if isWindowsSharingConflict(err) {
+				after, rerr := os.ReadFile(walPath)
+				if rerr != nil || !bytes.Equal(after, raw) {
+					t.Fatalf("OS sharing conflict returned (%v) but WAL changed on disk: rerr=%v", err, rerr)
+				}
 				return raw, true
 			}
-			t.Fatalf("rename WAL: %v", err)
+			t.Fatalf("rename WAL failed with non-sharing error: %v", err)
 		}
 		if replaceSameBytes {
 			if err := os.WriteFile(walPath, raw, 0o600); err != nil {
@@ -848,12 +851,13 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 
 		_, osBlocked := rotateOrReplace(t, walPath, false)
 		if osBlocked {
-			// NTFS sharing lock blocked external rename: original WAL and store stay intact.
+			t.Log("branch=windows_ntfs_sharing_blocked: verifying original WAL and store remain healthy")
 			if err := st.MarkDispatched("bank", id); err != nil {
 				t.Fatalf("expected healthy store after OS-blocked rename, got %v", err)
 			}
 			return
 		}
+		t.Log("branch=external_wal_rotated_detected_fail_closed")
 		if err := st.MarkDispatched("bank", id); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: append succeeded after active WAL was rotated away")
 		}
@@ -878,6 +882,7 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 		if err := os.Rename(walPath, walPath+".1"); err != nil {
 			t.Fatalf("rename uncached WAL: %v", err)
 		}
+		t.Log("branch=external_wal_rotated_detected_fail_closed")
 		if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: op 2 silently recreated missing active WAL")
 		}
@@ -917,6 +922,7 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 				if osBlocked {
 					t.Fatal("expected uncached WAL replacement to succeed even on Windows")
 				}
+				t.Log("branch=external_wal_replaced_detected_fail_closed")
 				if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
 					t.Fatal("V040-P1-01 REGRESSION: append succeeded after uncached WAL was replaced with equal-size file")
 				}
@@ -943,11 +949,13 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 		_, _ = st.CheckAndRecordVelocity("bank", 10)
 		origBytes, osBlocked := rotateOrReplace(t, walPath, true)
 		if osBlocked {
+			t.Log("branch=windows_ntfs_sharing_blocked: verifying original WAL and store remain healthy")
 			if _, err := st.CheckAndRecordVelocity("bank", 10); err != nil {
 				t.Fatalf("expected healthy store after OS-blocked replace, got %v", err)
 			}
 			return
 		}
+		t.Log("branch=external_wal_replaced_detected_fail_closed")
 		if _, err := st.CheckAndRecordVelocity("bank", 10); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: append succeeded after active WAL inode was replaced")
 		}
@@ -991,11 +999,13 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 
 		origBytes, osBlocked := rotateOrReplace(t, walPath, true)
 		if osBlocked {
+			t.Log("branch=windows_ntfs_sharing_blocked: verifying 511->512 compaction still succeeds on intact WAL")
 			if err := st.MarkDispatched("bank", id20); err != nil {
 				t.Fatalf("expected healthy store after OS-blocked replace, got %v", err)
 			}
 			return
 		}
+		t.Log("branch=external_wal_replaced_detected_fail_closed")
 		// Op #512 (MarkDispatched) triggers auto-compaction -> MUST fail closed and preserve replacement file!
 		if err := st.MarkDispatched("bank", id20); err == nil {
 			t.Fatal("V040-P1-01 REGRESSION: 511->512 auto-compaction MarkDispatched succeeded after WAL replacement")
@@ -1040,9 +1050,16 @@ func TestV040R2P101ExternalWALRotationAndReplacementFailClosed(t *testing.T) {
 
 				origBytes, osBlocked := rotateOrReplace(t, walPath, replace)
 				if osBlocked {
-					_ = st.Close()
+					t.Logf("branch=windows_ntfs_sharing_blocked (%s/%s): verifying intact WAL and healthy close", op, mode)
+					if st.BrokenErr() != nil || st.DailySpendSnapshot("bank") != 70 {
+						t.Fatalf("expected healthy store with spend=70 after OS-blocked %s/%s", op, mode)
+					}
+					if cerr := st.Close(); cerr != nil {
+						t.Fatalf("expected clean Close after OS-blocked %s/%s: %v", op, mode, cerr)
+					}
 					return
 				}
+				t.Logf("branch=external_wal_%s_detected_fail_closed (%s)", mode, op)
 
 				var opErr error
 				switch op {
@@ -1528,4 +1545,352 @@ func TestV040R3P202StartupPruneAndCrossBucketRewindConsistency(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestV040R4P202CleanCloseReadAndBindRewindConsistency closes all remaining
+// Round 3 V040-P2-02 scenarios: clean Close() with PendingOps==0 (both default
+// 512 threshold and threshold 1/4), read-only snapshots followed by rewind,
+// spec rebinding relying on expiry followed by rewind (plus bind persistence
+// fault rollback), and preservation of >24h RESERVED entries across Close().
+func TestV040R4P202CleanCloseReadAndBindRewindConsistency(t *testing.T) {
+	base := time.Unix(1795000000, 0).UTC()
+
+	// 1. Exact Codex Round 3 Appendix A reproducer (maxOps=4, PendingOps==0, direct Close vs Compact+Close).
+	t.Run("clean_close_public_threshold_4", func(t *testing.T) {
+		for _, compact := range []bool{false, true} {
+			p := filepath.Join(t.TempDir(), "state.json")
+			now := base.Add(-24*time.Hour + 30*time.Second)
+			clock := func() time.Time { return now }
+
+			s, err := OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			s.SetCompactionThresholds(4, 0)
+			id, _, ok, err := s.ReserveDailySpendWithUnit("a", "one", "U", 70, 100)
+			if err != nil || !ok {
+				t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+			}
+			if err := s.MarkDispatched("a", id); err != nil {
+				t.Fatalf("MarkDispatched: %v", err)
+			}
+			if err := s.MarkCommitted("a", id); err != nil {
+				t.Fatalf("MarkCommitted: %v", err)
+			}
+			now = base.Add(-30 * time.Second)
+			if ok, err := s.CheckAndRecordVelocity("v", 1); err != nil || !ok {
+				t.Fatalf("vel: ok=%v err=%v", ok, err)
+			}
+			if s.WALStats().PendingOps != 0 {
+				t.Fatalf("expected PendingOps=0 after 4th op, got %d", s.WALStats().PendingOps)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatalf("seed Close: %v", err)
+			}
+
+			s, err = OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("reopen before expiry: %v", err)
+			}
+			now = base.Add(31 * time.Second)
+			if got := s.DailySpendSnapshot("a"); got != 0 {
+				t.Fatalf("expected 0 at T+31s, got %d", got)
+			}
+			if compact {
+				if err := s.Compact(); err != nil {
+					t.Fatalf("Compact: %v", err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatalf("Close(compact=%v): %v", compact, err)
+			}
+
+			now = base
+			r, err := OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("reopen at T: %v", err)
+			}
+			sum := r.DailySpendSnapshot("a")
+			_, _, allowed, err := r.ReserveDailySpendWithUnit("a", "two", "U", 40, 100)
+			if err != nil {
+				t.Fatalf("reserve 40: %v", err)
+			}
+			rate, err := r.CheckAndRecordVelocity("v", 1)
+			if err != nil {
+				t.Fatalf("vel at T: %v", err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatalf("final Close: %v", err)
+			}
+			if sum != 0 || !allowed || !rate {
+				t.Fatalf("V040-P2-02 REGRESSION (compact=%t): sum=%d allowed=%v rate=%v want 0/true/true", compact, sum, allowed, rate)
+			}
+		}
+	})
+
+	// 2. Exact Codex Round 3 Section 2.1 default 512-op checkpoint experiment (PendingOps==0, Compactions==1).
+	t.Run("default_512_clean_close_vs_compact", func(t *testing.T) {
+		tmp := t.TempDir()
+		p1 := filepath.Join(tmp, "direct.json")
+		p2 := filepath.Join(tmp, "compact.json")
+		now := base.Add(-24*time.Hour + 30*time.Second)
+		clock := func() time.Time { return now }
+
+		s1, err := OpenStateWithClock(p1, clock)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		id, _, ok, err := s1.ReserveDailySpendWithUnit("a", "r70", "U", 70, 100)
+		if err != nil || !ok {
+			t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+		}
+		_ = s1.MarkDispatched("a", id)
+		_ = s1.MarkCommitted("a", id)
+		now = base.Add(-30 * time.Second)
+		for i := 0; i < 508; i++ {
+			if ok, err := s1.CheckAndRecordVelocity("other", 1000); err != nil || !ok {
+				t.Fatalf("other vel %d: ok=%v err=%v", i, ok, err)
+			}
+		}
+		if ok, err := s1.CheckAndRecordVelocity("v", 1); err != nil || !ok {
+			t.Fatalf("target vel: ok=%v err=%v", ok, err)
+		}
+		stats := s1.WALStats()
+		if stats.Seq != 512 || stats.PendingOps != 0 || stats.Compactions != 1 {
+			t.Fatalf("unexpected 512-op checkpoint stats: %+v", stats)
+		}
+		rawCkpt, err := os.ReadFile(p1)
+		if err != nil {
+			t.Fatalf("read checkpoint: %v", err)
+		}
+		if err := os.WriteFile(p2, rawCkpt, 0o600); err != nil {
+			t.Fatalf("mirror checkpoint: %v", err)
+		}
+		s2, err := OpenStateWithClock(p2, clock)
+		if err != nil {
+			t.Fatalf("open mirror: %v", err)
+		}
+
+		// Advance to T+31s: both see 0; s1 closes directly, s2 calls Compact()+Close().
+		now = base.Add(31 * time.Second)
+		if s1.DailySpendSnapshot("a") != 0 || s2.DailySpendSnapshot("a") != 0 {
+			t.Fatalf("expected 0 snapshots at T+31s, got s1=%d s2=%d", s1.DailySpendSnapshot("a"), s2.DailySpendSnapshot("a"))
+		}
+		if err := s1.Close(); err != nil {
+			t.Fatalf("s1 direct Close: %v", err)
+		}
+		if err := s2.Compact(); err != nil {
+			t.Fatalf("s2 Compact: %v", err)
+		}
+		if err := s2.Close(); err != nil {
+			t.Fatalf("s2 Close: %v", err)
+		}
+
+		// Rewind to T and verify BOTH yield identical 0 / allowed / allowed!
+		now = base
+		for name, path := range map[string]string{"direct_close": p1, "compact_close": p2} {
+			r, err := OpenStateWithClock(path, clock)
+			if err != nil {
+				t.Fatalf("reopen %s: %v", name, err)
+			}
+			sum := r.DailySpendSnapshot("a")
+			_, _, allowed, err := r.ReserveDailySpendWithUnit("a", "r40", "U", 40, 100)
+			if err != nil {
+				t.Fatalf("%s reserve 40: %v", name, err)
+			}
+			rate, err := r.CheckAndRecordVelocity("v", 1)
+			if err != nil {
+				t.Fatalf("%s vel: %v", name, err)
+			}
+			_ = r.Close()
+			if sum != 0 || !allowed || !rate {
+				t.Fatalf("V040-P2-02 REGRESSION (%s default-512): sum=%d allowed=%v rate=%v want 0/true/true", name, sum, allowed, rate)
+			}
+		}
+	})
+
+	// 3. Threshold 1 vs 512 direct Close & read-only snapshot rewind (no writes before rewind).
+	for _, maxOps := range []int{1, 512} {
+		t.Run(fmt.Sprintf("readonly_and_direct_close_maxOps=%d", maxOps), func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "state.json")
+			now := base.Add(-24*time.Hour + 30*time.Second)
+			clock := func() time.Time { return now }
+
+			s, err := OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			s.SetCompactionThresholds(maxOps, 1024*1024)
+			id, _, ok, err := s.ReserveDailySpendWithUnit("a", "r70", "U", 70, 100)
+			if err != nil || !ok {
+				t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+			}
+			_ = s.MarkDispatched("a", id)
+			_ = s.MarkCommitted("a", id)
+			now = base.Add(-30 * time.Second)
+			if ok, err := s.CheckAndRecordVelocity("v", 1); err != nil || !ok {
+				t.Fatalf("vel: ok=%v err=%v", ok, err)
+			}
+
+			// Observe expiry at T+31s via read-only snapshots, then immediately rewind to T!
+			now = base.Add(31 * time.Second)
+			if s.DailySpendSnapshot("a") != 0 || s.ActiveSpendSnapshots()["a"] != 0 {
+				t.Fatal("expected 0 snapshots at T+31s")
+			}
+			now = base
+			if s.DailySpendSnapshot("a") != 0 || s.ActiveSpendSnapshots()["a"] != 0 {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): read-only snapshot regressed from 0 after rewind", maxOps)
+			}
+			// Direct Close() after observing expiry (even after clock rewound to T!) MUST persist pruning!
+			if err := s.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			r, err := OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("reopen at T: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			if got := r.DailySpendSnapshot("a"); got != 0 {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): reopened spend=%d want 0", maxOps, got)
+			}
+			if _, _, ok, err := r.ReserveDailySpendWithUnit("a", "r40", "U", 40, 100); err != nil || !ok {
+				t.Fatalf("expected 40 allowed at T, got ok=%v err=%v", ok, err)
+			}
+			if ok, err := r.CheckAndRecordVelocity("v", 1); err != nil || !ok {
+				t.Fatalf("expected vel allowed at T, got ok=%v err=%v", ok, err)
+			}
+		})
+	}
+
+	// 4. Spec rebinding relying on expiry (unit U -> unit V) survives rewind and restart; failed prune preserves old spec.
+	for _, maxOps := range []int{1, 512} {
+		t.Run(fmt.Sprintf("spec_bind_expiry_then_rewind_maxOps=%d", maxOps), func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "state.json")
+			now := base.Add(-24*time.Hour + 30*time.Second)
+			clock := func() time.Time { return now }
+
+			specU := map[string]ServiceLedgerSpec{
+				"a": {HasDailyLimit: true, ScopeUnits: map[string]string{"a": "U"}},
+			}
+			specV := map[string]ServiceLedgerSpec{
+				"a": {HasDailyLimit: true, ScopeUnits: map[string]string{"a": "V"}},
+			}
+
+			s, err := OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("OpenState: %v", err)
+			}
+			s.SetCompactionThresholds(maxOps, 1024*1024)
+			if err := s.BindEnforcedSpecs(specU); err != nil {
+				t.Fatalf("BindEnforcedSpecs(U): %v", err)
+			}
+			id, _, ok, err := s.ReserveDailySpendWithUnit("a", "r70", "U", 70, 100)
+			if err != nil || !ok {
+				t.Fatalf("reserve 70 under U: ok=%v err=%v", ok, err)
+			}
+			_ = s.MarkDispatched("a", id)
+			_ = s.MarkCommitted("a", id)
+
+			// At T+31s old U entry expires -> spec V becomes compatible and binds durably!
+			now = base.Add(31 * time.Second)
+			if err := s.CheckSpecsCompatibility(specV, nil); err != nil {
+				t.Fatalf("CheckSpecsCompatibility(V) at T+31s: %v", err)
+			}
+			if err := s.BindEnforcedSpecs(specV); err != nil {
+				t.Fatalf("BindEnforcedSpecs(V) at T+31s: %v", err)
+			}
+
+			// Rewind back to T: spec V MUST stay compatible, snapshot 0, and reserve 40 under V MUST succeed!
+			now = base
+			if err := s.CheckSpecsCompatibility(specV, nil); err != nil {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): CheckSpecsCompatibility(V) failed after rewind: %v", maxOps, err)
+			}
+			if got := s.DailySpendSnapshot("a"); got != 0 {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): snapshot=%d want 0 after bind+rewind", maxOps, got)
+			}
+			id40V, _, ok, err := s.ReserveDailySpendWithUnit("a", "r40-V", "V", 40, 100)
+			if err != nil || !ok {
+				t.Fatalf("V040-P2-02 REGRESSION (maxOps=%d): reserve 40 under V failed after rewind: ok=%v err=%v", maxOps, ok, err)
+			}
+			if err := s.MarkDispatched("a", id40V); err != nil {
+				t.Fatalf("MarkDispatched V: %v", err)
+			}
+			if err := s.MarkCommitted("a", id40V); err != nil {
+				t.Fatalf("MarkCommitted V: %v", err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Reopen at T: spec V STILL binds cleanly and carries the 40 under V!
+			r, err := OpenStateWithClock(p, clock)
+			if err != nil {
+				t.Fatalf("reopen at T: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			if err := r.BindEnforcedSpecs(specV); err != nil {
+				t.Fatalf("reopened BindEnforcedSpecs(V) failed: %v", err)
+			}
+			if got := r.DailySpendSnapshot("a"); got != 40 {
+				t.Fatalf("expected reopened V spend=40, got %d", got)
+			}
+		})
+	}
+
+	// 5. Failed persistence during bind pruning preserves previous activeSpecs (does not publish V).
+	t.Run("bind_prune_failure_preserves_old_specs", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		now := base.Add(-24*time.Hour + 30*time.Second)
+		clock := func() time.Time { return now }
+		specU := map[string]ServiceLedgerSpec{"a": {HasDailyLimit: true, ScopeUnits: map[string]string{"a": "U"}}}
+		specV := map[string]ServiceLedgerSpec{"a": {HasDailyLimit: true, ScopeUnits: map[string]string{"a": "V"}}}
+
+		s, err := OpenStateWithClock(p, clock)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		if err := s.BindEnforcedSpecs(specU); err != nil {
+			t.Fatalf("bind U: %v", err)
+		}
+		id, _, _, _ := s.ReserveDailySpendWithUnit("a", "r70", "U", 70, 100)
+		_ = s.MarkDispatched("a", id)
+		_ = s.MarkCommitted("a", id)
+
+		now = base.Add(31 * time.Second)
+		s.persistHook = func(_ string, _ []byte) error {
+			return errors.New("simulated bind prune disk failure")
+		}
+		if err := s.BindEnforcedSpecs(specV); err == nil {
+			t.Fatal("expected BindEnforcedSpecs(V) to fail when prune persistence fails")
+		}
+		if s.activeUnits["a"] != "U" {
+			t.Fatalf("failed bind overwrote active unit: got %q want U", s.activeUnits["a"])
+		}
+	})
+
+	// 6. Pending RESERVED entry >24h is NEVER pruned by Close() (P0-01 preserved).
+	t.Run("in_flight_reserved_not_pruned_by_close", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		now := base
+		clock := func() time.Time { return now }
+
+		s, err := OpenStateWithClock(p, clock)
+		if err != nil {
+			t.Fatalf("OpenState: %v", err)
+		}
+		s.SetCompactionThresholds(1, 1024*1024)
+		_, _, ok, err := s.ReserveDailySpendWithUnit("a", "hold-70", "U", 70, 100)
+		if err != nil || !ok {
+			t.Fatalf("reserve 70: ok=%v err=%v", ok, err)
+		}
+		now = base.Add(25 * time.Hour)
+		if got := s.DailySpendSnapshot("a"); got != 70 {
+			t.Fatalf("RESERVED entry past 24h must remain 70, got %d", got)
+		}
+		if _, _, ok, err := s.ReserveDailySpendWithUnit("a", "try-40", "U", 40, 100); err != nil || ok {
+			t.Fatalf("40 must still be denied while RESERVED 70 pending past 24h: ok=%v err=%v", ok, err)
+		}
+		_ = s.Close()
+	})
 }

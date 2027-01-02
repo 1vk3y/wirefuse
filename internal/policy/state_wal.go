@@ -419,12 +419,12 @@ func (s *StateStore) Compact() error {
 		}
 		return err
 	}
-	now := s.effectiveNowLocked()
+	now := s.observeNowLocked()
 	prunedReqs, prunedSpends := s.pruneForCheckpointLocked(s.requests, s.spends, now)
 	if err := s.writeCheckpointLocked(s.walEpoch+1, s.walSeq, s.seq, now, prunedReqs, prunedSpends, s.pendingMigration); err != nil {
 		return err
 	}
-	s.maxLogicalTS = now
+	s.markPersistedTSLocked(now)
 	s.requests = prunedReqs
 	s.spends = prunedSpends
 	return nil
